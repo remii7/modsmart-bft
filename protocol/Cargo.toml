@@ -1,0 +1,14 @@
+[package]
+name = "protocol"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+quinn = "0.11.9"
+rcgen = "0.14.8"
+async-trait = { version = "0.1.89", doctest = false }
+tokio = { version = "1.52.3", features = ["macros", "sync"] }
+tokio-util = { version = "0.7.18", features = ["rt"] }
+
+[lints]
+workspace = true
