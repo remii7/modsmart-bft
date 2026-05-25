@@ -54,7 +54,7 @@ async fn send_after_establishing_connection() {
     peer1.connect(peer2.address(), "localhost").await.unwrap();
     tokio::task::yield_now().await;
     peer1.send(peer2.address(), TEST_STRING.as_bytes().to_vec()).await.unwrap();
-    assert_eq!(String::from_utf8(rx2.recv().await.unwrap()).unwrap(), TEST_STRING);
+    assert_eq!(String::from_utf8(rx2.recv().await.unwrap().data).unwrap(), TEST_STRING);
 }
 
 #[tokio::test]
@@ -80,8 +80,8 @@ async fn broadcast_after_establishing_connection() {
 
     let errors = peer1.broadcast(TEST_STRING.as_bytes().to_vec()).await.unwrap();
     assert!(errors.await.unwrap().is_empty());
-    assert_eq!(String::from_utf8(rx2.recv().await.unwrap()).unwrap(), TEST_STRING);
-    assert_eq!(String::from_utf8(rx3.recv().await.unwrap()).unwrap(), TEST_STRING);
+    assert_eq!(String::from_utf8(rx2.recv().await.unwrap().data).unwrap(), TEST_STRING);
+    assert_eq!(String::from_utf8(rx3.recv().await.unwrap().data).unwrap(), TEST_STRING);
 }
 
 mod helpers {
@@ -98,7 +98,7 @@ mod helpers {
     use tokio::sync::mpsc;
 
     use crate::p2p::{
-        peer::{Message, Peer},
+        peer::{ForwardedMessage, Peer},
         quic::QuicPeer,
     };
 
@@ -122,13 +122,13 @@ mod helpers {
 
     pub(crate) fn local_peer(
         certs: &Vec<(CertificateDer<'static>, PrivatePkcs8KeyDer<'static>)>, idx: usize,
-    ) -> Result<(mpsc::Receiver<Message>, impl Peer), Box<dyn Error>> {
+    ) -> Result<(mpsc::Receiver<ForwardedMessage>, impl Peer), Box<dyn Error>> {
         local_peer_with_port(BASE_PORT + idx as u16, certs, idx)
     }
 
     pub(crate) fn local_peer_with_port(
         port: u16, certs: &Vec<(CertificateDer<'static>, PrivatePkcs8KeyDer<'static>)>, idx: usize,
-    ) -> Result<(mpsc::Receiver<Message>, impl Peer), Box<dyn Error>> {
+    ) -> Result<(mpsc::Receiver<ForwardedMessage>, impl Peer), Box<dyn Error>> {
         let addr = SocketAddr::new(IpAddr::V4(HOST), port);
         let roots = {
             let mut out = rustls::RootCertStore::empty();

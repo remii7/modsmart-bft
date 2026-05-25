@@ -1,7 +1,8 @@
 // TODO Maybe move this module into its own library so there's no dependency on quinn
 
 use crate::p2p::peer::{
-    BroadcastResultHandle, Message, Peer, SendResultHandle, TaskError, UnknownPeerError,
+    BroadcastResultHandle, ForwardedMessage, Message, Peer, SendResultHandle, TaskError,
+    UnknownPeerError,
 };
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -13,7 +14,7 @@ use tokio::sync::{mpsc, oneshot};
 const QUINN_RECV_BOUND: usize = 64 * 1024;
 const PEER_CHANNEL_BUFFER: usize = 64;
 
-/// `Peer` implementation based on the QUIC protocol. Uses the `quinn` library.
+/// [`Peer`] implementation based on the QUIC protocol. Uses the `quinn` library.
 pub struct QuicPeer {
     addr: SocketAddr,
     endpoint: Arc<quinn::Endpoint>,
@@ -21,18 +22,18 @@ pub struct QuicPeer {
 }
 
 impl QuicPeer {
-    /// Creates a new `QuicPeer` instance whose endpoint will be bound to `bind_addr`.
+    /// Creates a new [`QuicPeer`] instance whose endpoint will be bound to `bind_addr`.
     ///
     /// Two async tasks will be spawned: a receiver task that listens for incoming connections
-    /// and routes received messages to `to_handle`, and a sender task for transmitting messages 
+    /// and routes received messages to `to_handle`, and a sender task for transmitting messages
     /// to other peers.
     ///
     /// # Errors
     ///
-    /// This function will return an error if the `quinn::Endpoint` configuration fails.
+    /// This function will return an error if the [`quinn::Endpoint`] configuration fails.
     pub fn new(
         bind_addr: SocketAddr, server_config: quinn::ServerConfig,
-        client_config: quinn::ClientConfig, to_handle: mpsc::Sender<Message>,
+        client_config: quinn::ClientConfig, to_handle: mpsc::Sender<ForwardedMessage>,
     ) -> Result<Self, Box<dyn Error>> {
         let mut endpoint = quinn::Endpoint::server(server_config, bind_addr)?;
         endpoint.set_default_client_config(client_config);
@@ -132,7 +133,7 @@ async fn run_sender_actor(mut actor: SenderActor) {
 }
 
 async fn run_receiver_actor(
-    to_handle: mpsc::Sender<Message>, endpoint: Arc<quinn::Endpoint>,
+    to_handle: mpsc::Sender<ForwardedMessage>, endpoint: Arc<quinn::Endpoint>,
 ) -> Result<(), TaskError> {
     let mut known_peers = HashSet::<SocketAddr>::new();
     let (tx_remove, mut rx_remove) = mpsc::channel::<SocketAddr>(PEER_CHANNEL_BUFFER);
@@ -143,7 +144,7 @@ async fn run_receiver_actor(
                 known_peers.remove(&addr);
             }
             Some(incoming) = endpoint.accept() => {
-                let Ok(connection) = incoming.await.inspect_err(|e| eprintln!("{e}")) else {
+                let Ok(connection) = incoming.await.inspect_err(|e| log::error!("{e}")) else {
                     continue;
                 };
                 if !known_peers.insert(connection.remote_address()) {
@@ -154,22 +155,21 @@ async fn run_receiver_actor(
                 let tx_remove_ = tx_remove.clone();
                 tokio::spawn(async move {
                     let addr = connection.remote_address();
-                    let _ = listen(connection, to_handle).await;
+                    let _: Result<(), TaskError> = async move {
+                        while let Ok(mut recv) = connection.accept_uni().await {
+                            let data = recv.read_to_end(QUINN_RECV_BOUND).await?;
+                            to_handle.send(ForwardedMessage {
+                                data,
+                                source: connection.remote_address()
+                            }).await?;
+                        }
+                        Ok(())
+                    }.await;
                     let _ = tx_remove_.send(addr).await;
                 });
             }
             else => break,
         }
-    }
-    Ok(())
-}
-
-async fn listen(
-    connection: quinn::Connection, to_handle: mpsc::Sender<Message>,
-) -> Result<(), TaskError> {
-    while let Ok(mut recv) = connection.accept_uni().await {
-        let data = recv.read_to_end(QUINN_RECV_BOUND).await?;
-        to_handle.send(data).await?;
     }
     Ok(())
 }
