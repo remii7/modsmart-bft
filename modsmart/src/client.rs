@@ -148,7 +148,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn timeout_if_no_majority() {
+    async fn timeout_if_no_replies_received() {
         let (mut client, _, _) = fixture(REPLICA_COUNT);
         assert!(client.invoke(Vec::new()).await.is_err());
     }
