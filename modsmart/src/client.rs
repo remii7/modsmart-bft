@@ -109,32 +109,30 @@ mod tests {
     };
 
     const REPLICA_COUNT: usize = 4;
-    const TEST_COMMAND: &str = "test";
+    const TEST_REP: &str = "test";
     const RECV_TIMEOUT: Duration = Duration::from_secs(1);
 
     #[tokio::test]
     async fn receive_f_plus_1_replies_from_different_replicas() {
         let (mut client, replicas, tx) = fixture(REPLICA_COUNT);
-        let command =
-            serde_bare::to_vec(&Reply { sequence: 1, result: TEST_COMMAND.as_bytes().to_vec() })
-                .unwrap();
+        let rep = serde_bare::to_vec(&Reply { sequence: 1, result: TEST_REP.as_bytes().to_vec() })
+            .unwrap();
         for source in replicas {
-            tx.send(ForwardedMessage { data: command.clone(), source }).await.unwrap();
+            tx.send(ForwardedMessage { data: rep.clone(), source }).await.unwrap();
         }
         let res = client.invoke(Vec::new()).await.unwrap();
         assert_eq!(res.sequence, 1);
-        assert_eq!(res.result, TEST_COMMAND.as_bytes().to_vec());
+        assert_eq!(res.result, TEST_REP.as_bytes().to_vec());
     }
 
     #[tokio::test]
     async fn discard_already_received_replies() {
         let (mut client, replicas, tx) = fixture(REPLICA_COUNT);
-        let command =
-            serde_bare::to_vec(&Reply { sequence: 1, result: TEST_COMMAND.as_bytes().to_vec() })
-                .unwrap();
+        let rep = serde_bare::to_vec(&Reply { sequence: 1, result: TEST_REP.as_bytes().to_vec() })
+            .unwrap();
         let source = replicas[0];
         for _ in 0..REPLICA_COUNT {
-            tx.send(ForwardedMessage { data: command.clone(), source }).await.unwrap();
+            tx.send(ForwardedMessage { data: rep.clone(), source }).await.unwrap();
         }
         assert!(client.invoke(Vec::new()).await.is_err());
     }
@@ -142,7 +140,7 @@ mod tests {
     #[tokio::test]
     async fn discard_replies_that_cannot_be_deserialized() {
         let (mut client, replicas, tx) = fixture(REPLICA_COUNT);
-        let wrong_format = TEST_COMMAND.as_bytes().to_vec();
+        let wrong_format = TEST_REP.as_bytes().to_vec();
         for source in replicas {
             tx.send(ForwardedMessage { data: wrong_format.clone(), source }).await.unwrap();
         }
