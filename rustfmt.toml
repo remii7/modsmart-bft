@@ -3,4 +3,5 @@ fn_params_layout = "Compressed"
 newline_style = "Unix"
 # single_line_if_else_max_width = 80
 # single_line_let_else_max_width = 80
+use_field_init_shorthand = true
 use_small_heuristics = "Max"
