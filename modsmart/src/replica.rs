@@ -114,8 +114,12 @@ impl<TPeer: Peer, TCons: VPConsensus> Replica<TPeer, TCons> {
     }
 
     fn try_propose(&mut self) {
+        if self.to_order.is_empty() || self.current_instance.is_some() || self.stopped {
+            return;
+        }
         let batch = (self.fairness_predicate)(&self.to_order);
         if batch.is_empty() {
+            log::error!("Selected an empty batch while there are still pending requests");
             return;
         }
         let highest_instance = self.decision_log.last_key_value().map_or(0, |it| *it.0);
@@ -134,7 +138,7 @@ mod tests {
         net::{IpAddr, Ipv4Addr, SocketAddr}, time::Duration,
     };
 
-    use tokio::{sync::{mpsc, oneshot}, time::timeout};
+    use tokio::sync::{mpsc, oneshot};
 
     use crate::{
         p2p::peer::{ForwardedMessage, MockPeer},
@@ -143,14 +147,35 @@ mod tests {
         vpconsensus::{Decision, MockVPConsensus},
     };
 
-    const REPLICA_COUNT: usize = 4;
+    const REPLICA_ID_COUNT: usize = 4;
     const CLIENT_ID: SocketAddr = ClientId::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 6000);
 
     #[tokio::test]
-    async fn propose_batch() {
-        let mut fixture =
-            Fixture::new(REPLICA_COUNT, mock_client_front(), mock_replica_front(), mock_vp());
-        fixture.replica.consensus.0.expect_propose().return_once(|_, _, _| ());
+    async fn discard_empty_batch() {
+        // max_batch = 0
+        let mut fixture = Fixture::new(REPLICA_ID_COUNT, mock_fair(0));
+        fixture.replica.consensus.0.expect_propose().never();
+        let task = tokio::spawn(async move { fixture.replica.run().await; });
+
+        let command = Vec::new();
+        let data = serde_bare::to_vec(&Request { next_sequence: 1, command }).unwrap();
+        fixture
+            .tx_client
+            .send(ForwardedMessage { data, source: CLIENT_ID })
+            .await
+            .unwrap();
+
+        assert_task_does_not_panic(task).await;
+    }
+
+    #[tokio::test]
+    async fn propose_correctly_selected_batch() {
+        let mut fixture = Fixture::new(REPLICA_ID_COUNT, mock_fair(100));
+        fixture.replica.consensus.0.expect_propose().return_once(|seq, _, batch| {
+            assert!(!batch.is_empty());
+            assert_eq!(batch[0].1, CLIENT_ID);
+            assert_eq!(seq, 1);
+        });
         let task = tokio::spawn(async move { fixture.replica.run().await; });
 
         let command = Vec::new();
@@ -166,8 +191,7 @@ mod tests {
 
     #[tokio::test]
     async fn ignore_request_with_unexpected_seq_number() {
-        let mut fixture =
-            Fixture::new(REPLICA_COUNT, mock_client_front(), mock_replica_front(), mock_vp());
+        let mut fixture = Fixture::new(REPLICA_ID_COUNT, mock_fair(100));
         fixture.replica.consensus.0.expect_propose().never();
         let task = tokio::spawn(async move { fixture.replica.run().await; });
 
@@ -185,8 +209,7 @@ mod tests {
 
     #[tokio::test]
     async fn ignore_client_message_if_it_is_not_a_request() {
-        let mut fixture =
-            Fixture::new(REPLICA_COUNT, mock_client_front(), mock_replica_front(), mock_vp());
+        let mut fixture = Fixture::new(REPLICA_ID_COUNT, mock_fair(100));
         fixture.replica.consensus.0.expect_propose().never();
         let task = tokio::spawn(async move { fixture.replica.run().await; });
 
@@ -210,8 +233,8 @@ mod tests {
 
     impl Fixture {
         fn new(
-            replica_count: usize, client_front: MockPeer, repl_front: MockPeer,
-            cons: MockVPConsensus,
+            replica_count: usize,
+            fairness_predicate: Box<FairnessPredicate>,
         ) -> Self {
             let _ =
                 env_logger::builder().filter_level(log::LevelFilter::Info).is_test(true).try_init();
@@ -225,10 +248,10 @@ mod tests {
             Fixture {
                 replica: Replica::new(
                     replica_ids.clone(),
-                    (client_front, rx_client),
-                    (repl_front, rx_replica),
-                    (cons, rx_cons),
-                    mock_fair(100),
+                    (mock_client_front(), rx_client),
+                    (mock_replica_front(), rx_replica),
+                    (mock_vp(), rx_cons),
+                    fairness_predicate,
                 ),
                 replica_ids,
                 tx_client,
@@ -268,13 +291,17 @@ mod tests {
         peer
     }
     
-    fn mock_fair(_max_batch: usize) -> Box<FairnessPredicate> {
-        Box::new(move |_| {
-            Vec::new()
+    fn mock_fair(max_batch: usize) -> Box<FairnessPredicate> {
+        Box::new(move |to_order| {
+            to_order.iter().take(max_batch).cloned().collect()
         })
     }
 
     async fn assert_task_does_not_panic(handle: tokio::task::JoinHandle<()>) {
-        if let Ok(res) = timeout(Duration::from_millis(500), handle).await { res.unwrap() }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        handle.abort();
+        if let Err(e) = handle.await && e.is_panic() {
+            std::panic::resume_unwind(e.into_panic())
+        }
     }
 }

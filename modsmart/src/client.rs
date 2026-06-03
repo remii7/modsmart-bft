@@ -99,7 +99,7 @@ mod tests {
 
     const REPLICA_COUNT: usize = 4;
     const TEST_REP: &str = "test";
-    const RECV_TIMEOUT: Duration = Duration::from_secs(1);
+    const RECV_TIMEOUT: Duration = Duration::from_millis(500);
 
     #[tokio::test]
     async fn receive_f_plus_1_replies_from_different_replicas() {
