@@ -47,7 +47,7 @@ pub trait Peer {
     fn address(&self) -> SocketAddr;
 }
 
-pub struct ForwardedMessage {
+pub struct MessageWithSource {
     pub data: Message,
     pub source: SocketAddr,
 }

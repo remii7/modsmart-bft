@@ -4,8 +4,8 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use crate::{
-    p2p::peer::{ForwardedMessage, Peer},
-    types::{ReplicaId, Request, Reply, Sequence},
+    p2p::peer::{MessageWithSource, Peer},
+    types::{ReplicaId, Reply, Request, Sequence},
 };
 
 /// Models a client as described in the Mod-SMaRt paper. Can be used to send a
@@ -13,7 +13,7 @@ use crate::{
 pub struct Client<P: Peer> {
     replicas: Vec<ReplicaId>,
     next_sequence: Sequence,
-    replica_front: (P, mpsc::Receiver<ForwardedMessage>),
+    replica_front: (P, mpsc::Receiver<MessageWithSource>),
     recv_timeout: Duration,
 }
 
@@ -25,7 +25,7 @@ impl<P: Peer> Client<P> {
     /// `recv_timeout` specifies how long this Client should wait for the next
     /// reply from any replica after calling [`Client<P>::invoke`].
     pub fn new(
-        replicas: Vec<ReplicaId>, replica_front: (P, mpsc::Receiver<ForwardedMessage>),
+        replicas: Vec<ReplicaId>, replica_front: (P, mpsc::Receiver<MessageWithSource>),
         recv_timeout: Duration,
     ) -> Self {
         Client { replicas, next_sequence: 0, replica_front, recv_timeout }
@@ -107,7 +107,7 @@ mod tests {
         let rep = serde_bare::to_vec(&Reply { sequence: 1, result: TEST_REP.as_bytes().to_vec() })
             .unwrap();
         for source in replicas {
-            tx.send(ForwardedMessage { data: rep.clone(), source }).await.unwrap();
+            tx.send(MessageWithSource { data: rep.clone(), source }).await.unwrap();
         }
         let res = client.invoke(Vec::new()).await.unwrap();
         assert_eq!(res.sequence, 1);
@@ -121,7 +121,7 @@ mod tests {
             .unwrap();
         let source = replicas[0];
         for _ in 0..REPLICA_COUNT {
-            tx.send(ForwardedMessage { data: rep.clone(), source }).await.unwrap();
+            tx.send(MessageWithSource { data: rep.clone(), source }).await.unwrap();
         }
         assert!(client.invoke(Vec::new()).await.is_err());
     }
@@ -131,7 +131,7 @@ mod tests {
         let (mut client, replicas, tx) = fixture(REPLICA_COUNT);
         let wrong_format = TEST_REP.as_bytes().to_vec();
         for source in replicas {
-            tx.send(ForwardedMessage { data: wrong_format.clone(), source }).await.unwrap();
+            tx.send(MessageWithSource { data: wrong_format.clone(), source }).await.unwrap();
         }
         assert!(client.invoke(Vec::new()).await.is_err());
     }
@@ -144,7 +144,7 @@ mod tests {
 
     fn fixture(
         replica_count: usize,
-    ) -> (Client<MockPeer>, Vec<ReplicaId>, mpsc::Sender<ForwardedMessage>) {
+    ) -> (Client<MockPeer>, Vec<ReplicaId>, mpsc::Sender<MessageWithSource>) {
         let _ = env_logger::builder().filter_level(log::LevelFilter::Info).is_test(true).try_init();
 
         let mut replica_front = MockPeer::new();

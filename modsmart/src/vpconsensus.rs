@@ -1,8 +1,6 @@
 use std::net::SocketAddr;
 
-use crate::{
-    types::{ClientId, ConsensusInstance, Proof, Request, ReplicaId},
-};
+use crate::types::{ClientId, ConsensusInstance, Proof, ReplicaId, Request};
 
 #[cfg(test)]
 use mockall::automock;

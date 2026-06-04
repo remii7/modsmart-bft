@@ -98,7 +98,7 @@ mod helpers {
     use tokio::sync::mpsc;
 
     use crate::p2p::{
-        peer::{ForwardedMessage, Peer},
+        peer::{MessageWithSource, Peer},
         quic::QuicPeer,
     };
 
@@ -122,13 +122,13 @@ mod helpers {
 
     pub(crate) fn local_peer(
         certs: &Vec<(CertificateDer<'static>, PrivatePkcs8KeyDer<'static>)>, idx: usize,
-    ) -> Result<(mpsc::Receiver<ForwardedMessage>, impl Peer), Box<dyn Error>> {
+    ) -> Result<(mpsc::Receiver<MessageWithSource>, impl Peer), Box<dyn Error>> {
         local_peer_with_port(BASE_PORT + idx as u16, certs, idx)
     }
 
     pub(crate) fn local_peer_with_port(
         port: u16, certs: &Vec<(CertificateDer<'static>, PrivatePkcs8KeyDer<'static>)>, idx: usize,
-    ) -> Result<(mpsc::Receiver<ForwardedMessage>, impl Peer), Box<dyn Error>> {
+    ) -> Result<(mpsc::Receiver<MessageWithSource>, impl Peer), Box<dyn Error>> {
         let addr = SocketAddr::new(IpAddr::V4(HOST), port);
         let roots = {
             let mut out = rustls::RootCertStore::empty();

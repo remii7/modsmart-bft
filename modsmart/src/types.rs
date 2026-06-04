@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 pub type ClientId = SocketAddr;
 pub type ReplicaId = SocketAddr;
 
-pub type FairnessPredicate = dyn FnMut(&Vec<(Request, ClientId)>) -> Vec<(Request, ClientId)> + Send;
+pub type FairnessPredicate =
+    dyn FnMut(&Vec<(Request, ClientId)>) -> Vec<(Request, ClientId)> + Send;
 
 pub type ConsensusInstance = u64;
 pub type Proof = Vec<u8>;

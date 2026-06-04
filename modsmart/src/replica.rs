@@ -6,7 +6,7 @@ use std::{
 use tokio::sync::mpsc;
 
 use crate::{
-    p2p::peer::{ForwardedMessage, Peer},
+    p2p::peer::{MessageWithSource, Peer},
     timer::Timer,
     types::{ClientId, ConsensusInstance, FairnessPredicate, ReplicaId, Request, Sequence},
     vpconsensus::{Decision, VPConsensus},
@@ -19,8 +19,8 @@ type Regency = usize;
 
 pub struct Replica<TPeer: Peer, TCons: VPConsensus> {
     replicas: Vec<ReplicaId>,
-    client_front: (TPeer, mpsc::Receiver<ForwardedMessage>),
-    repl_front: (TPeer, mpsc::Receiver<ForwardedMessage>),
+    client_front: (TPeer, mpsc::Receiver<MessageWithSource>),
+    repl_front: (TPeer, mpsc::Receiver<MessageWithSource>),
     consensus: (TCons, mpsc::Receiver<Decision>),
     fairness_predicate: Box<FairnessPredicate>,
     regency: Regency,
@@ -35,8 +35,8 @@ pub struct Replica<TPeer: Peer, TCons: VPConsensus> {
 
 impl<TPeer: Peer, TCons: VPConsensus> Replica<TPeer, TCons> {
     pub fn new(
-        replicas: Vec<ReplicaId>, client_front: (TPeer, mpsc::Receiver<ForwardedMessage>),
-        repl_front: (TPeer, mpsc::Receiver<ForwardedMessage>),
+        replicas: Vec<ReplicaId>, client_front: (TPeer, mpsc::Receiver<MessageWithSource>),
+        repl_front: (TPeer, mpsc::Receiver<MessageWithSource>),
         consensus: (TCons, mpsc::Receiver<Decision>), fairness_predicate: Box<FairnessPredicate>,
     ) -> Self {
         Self {
@@ -135,13 +135,14 @@ impl<TPeer: Peer, TCons: VPConsensus> Replica<TPeer, TCons> {
 #[cfg(test)]
 mod tests {
     use std::{
-        net::{IpAddr, Ipv4Addr, SocketAddr}, time::Duration,
+        net::{IpAddr, Ipv4Addr, SocketAddr},
+        time::Duration,
     };
 
     use tokio::sync::{mpsc, oneshot};
 
     use crate::{
-        p2p::peer::{ForwardedMessage, MockPeer},
+        p2p::peer::{MessageWithSource, MockPeer},
         replica::Replica,
         types::{ClientId, FairnessPredicate, ReplicaId, Request},
         vpconsensus::{Decision, MockVPConsensus},
@@ -155,15 +156,13 @@ mod tests {
         // max_batch = 0
         let mut fixture = Fixture::new(REPLICA_ID_COUNT, mock_fair(0));
         fixture.replica.consensus.0.expect_propose().never();
-        let task = tokio::spawn(async move { fixture.replica.run().await; });
+        let task = tokio::spawn(async move {
+            fixture.replica.run().await;
+        });
 
         let command = Vec::new();
         let data = serde_bare::to_vec(&Request { next_sequence: 1, command }).unwrap();
-        fixture
-            .tx_client
-            .send(ForwardedMessage { data, source: CLIENT_ID })
-            .await
-            .unwrap();
+        fixture.tx_client.send(MessageWithSource { data, source: CLIENT_ID }).await.unwrap();
 
         assert_task_does_not_panic(task).await;
     }
@@ -176,15 +175,13 @@ mod tests {
             assert_eq!(batch[0].1, CLIENT_ID);
             assert_eq!(seq, 1);
         });
-        let task = tokio::spawn(async move { fixture.replica.run().await; });
+        let task = tokio::spawn(async move {
+            fixture.replica.run().await;
+        });
 
         let command = Vec::new();
         let data = serde_bare::to_vec(&Request { next_sequence: 1, command }).unwrap();
-        fixture
-            .tx_client
-            .send(ForwardedMessage { data, source: CLIENT_ID })
-            .await
-            .unwrap();
+        fixture.tx_client.send(MessageWithSource { data, source: CLIENT_ID }).await.unwrap();
 
         assert_task_does_not_panic(task).await;
     }
@@ -193,16 +190,14 @@ mod tests {
     async fn ignore_request_with_unexpected_seq_number() {
         let mut fixture = Fixture::new(REPLICA_ID_COUNT, mock_fair(100));
         fixture.replica.consensus.0.expect_propose().never();
-        let task = tokio::spawn(async move { fixture.replica.run().await; });
+        let task = tokio::spawn(async move {
+            fixture.replica.run().await;
+        });
 
         let wrong_seq = 10;
         let command = Vec::new();
         let data = serde_bare::to_vec(&Request { next_sequence: wrong_seq, command }).unwrap();
-        fixture
-            .tx_client
-            .send(ForwardedMessage { data, source: CLIENT_ID })
-            .await
-            .unwrap();
+        fixture.tx_client.send(MessageWithSource { data, source: CLIENT_ID }).await.unwrap();
 
         assert_task_does_not_panic(task).await;
     }
@@ -211,12 +206,14 @@ mod tests {
     async fn ignore_client_message_if_it_is_not_a_request() {
         let mut fixture = Fixture::new(REPLICA_ID_COUNT, mock_fair(100));
         fixture.replica.consensus.0.expect_propose().never();
-        let task = tokio::spawn(async move { fixture.replica.run().await; });
+        let task = tokio::spawn(async move {
+            fixture.replica.run().await;
+        });
 
         let wrong_req_format = Vec::new();
         fixture
             .tx_client
-            .send(ForwardedMessage { data: wrong_req_format, source: CLIENT_ID })
+            .send(MessageWithSource { data: wrong_req_format, source: CLIENT_ID })
             .await
             .unwrap();
 
@@ -226,16 +223,13 @@ mod tests {
     struct Fixture {
         replica: Replica<MockPeer, MockVPConsensus>,
         replica_ids: Vec<ReplicaId>,
-        tx_client: mpsc::Sender<ForwardedMessage>,
-        tx_replica: mpsc::Sender<ForwardedMessage>,
+        tx_client: mpsc::Sender<MessageWithSource>,
+        tx_replica: mpsc::Sender<MessageWithSource>,
         tx_cons: mpsc::Sender<Decision>,
     }
 
     impl Fixture {
-        fn new(
-            replica_count: usize,
-            fairness_predicate: Box<FairnessPredicate>,
-        ) -> Self {
+        fn new(replica_count: usize, fairness_predicate: Box<FairnessPredicate>) -> Self {
             let _ =
                 env_logger::builder().filter_level(log::LevelFilter::Info).is_test(true).try_init();
 
@@ -290,17 +284,17 @@ mod tests {
         });
         peer
     }
-    
+
     fn mock_fair(max_batch: usize) -> Box<FairnessPredicate> {
-        Box::new(move |to_order| {
-            to_order.iter().take(max_batch).cloned().collect()
-        })
+        Box::new(move |to_order| to_order.iter().take(max_batch).cloned().collect())
     }
 
     async fn assert_task_does_not_panic(handle: tokio::task::JoinHandle<()>) {
         tokio::time::sleep(Duration::from_millis(500)).await;
         handle.abort();
-        if let Err(e) = handle.await && e.is_panic() {
+        if let Err(e) = handle.await
+            && e.is_panic()
+        {
             std::panic::resume_unwind(e.into_panic())
         }
     }

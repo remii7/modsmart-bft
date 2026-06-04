@@ -1,7 +1,7 @@
 // TODO Maybe move this module into its own library so there's no dependency on quinn
 
 use crate::p2p::peer::{
-    BroadcastResultHandle, ForwardedMessage, Message, Peer, SendResultHandle, TaskError,
+    BroadcastResultHandle, Message, MessageWithSource, Peer, SendResultHandle, TaskError,
     UnknownPeerError,
 };
 use std::collections::hash_map::Entry;
@@ -33,7 +33,7 @@ impl QuicPeer {
     /// This function will return an error if the [`quinn::Endpoint`] configuration fails.
     pub fn new(
         bind_addr: SocketAddr, server_config: quinn::ServerConfig,
-        client_config: quinn::ClientConfig, tx_handle: mpsc::Sender<ForwardedMessage>,
+        client_config: quinn::ClientConfig, tx_handle: mpsc::Sender<MessageWithSource>,
     ) -> Result<Self, Box<dyn Error>> {
         let (tx_sender, rx_sender) = mpsc::channel(PEER_CHANNEL_BUFFER);
         let mut endpoint = quinn::Endpoint::server(server_config, bind_addr)?;
@@ -140,12 +140,12 @@ impl SenderActor {
 
 struct ReceiverActor {
     known_peers: HashSet<SocketAddr>,
-    tx_handle: mpsc::Sender<ForwardedMessage>,
+    tx_handle: mpsc::Sender<MessageWithSource>,
     endpoint: Arc<quinn::Endpoint>,
 }
 
 impl ReceiverActor {
-    fn new(tx_handle: mpsc::Sender<ForwardedMessage>, endpoint: Arc<quinn::Endpoint>) -> Self {
+    fn new(tx_handle: mpsc::Sender<MessageWithSource>, endpoint: Arc<quinn::Endpoint>) -> Self {
         ReceiverActor { known_peers: HashSet::default(), tx_handle, endpoint }
     }
 
@@ -173,7 +173,7 @@ impl ReceiverActor {
     }
 
     async fn on_connection(
-        connection: quinn::Connection, tx_handle: mpsc::Sender<ForwardedMessage>,
+        connection: quinn::Connection, tx_handle: mpsc::Sender<MessageWithSource>,
         tx_forget: mpsc::Sender<SocketAddr>,
     ) {
         let addr = connection.remote_address();
@@ -181,7 +181,7 @@ impl ReceiverActor {
             while let Ok(mut recv) = connection.accept_uni().await {
                 let data = recv.read_to_end(QUINN_RECV_BOUND).await?;
                 tx_handle
-                    .send(ForwardedMessage { data, source: connection.remote_address() })
+                    .send(MessageWithSource { data, source: connection.remote_address() })
                     .await?;
             }
             Ok(())
