@@ -15,6 +15,6 @@ pub trait VPConsensus {
 
 pub struct Decision {
     pub instance: ConsensusInstance,
-    pub value: Vec<Request>,
+    pub value: Vec<(Request, ClientId)>,
     pub proof: Proof,
 }

@@ -1,14 +1,16 @@
 use std::{
-    collections::{BTreeMap, HashMap, hash_map::Entry},
+    collections::{BTreeMap, HashMap},
     time::Duration,
 };
 
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use crate::{
     p2p::peer::{MessageWithSource, Peer},
+    state::State,
     timer::Timer,
-    types::{ClientId, ConsensusInstance, FairnessPredicate, ReplicaId, Request, Sequence},
+    types::{ClientId, ConsensusInstance, FairnessPredicate, ReplicaId, Reply, Request, Sequence},
     vpconsensus::{Decision, VPConsensus},
 };
 
@@ -17,8 +19,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
 
 type Regency = usize;
 
-pub struct Replica<TPeer: Peer, TCons: VPConsensus> {
+pub struct Replica<TState: State, TPeer: Peer, TCons: VPConsensus> {
     replicas: Vec<ReplicaId>,
+    state: TState,
     client_front: (TPeer, mpsc::Receiver<MessageWithSource>),
     repl_front: (TPeer, mpsc::Receiver<MessageWithSource>),
     consensus: (TCons, mpsc::Receiver<Decision>),
@@ -26,21 +29,23 @@ pub struct Replica<TPeer: Peer, TCons: VPConsensus> {
     regency: Regency,
     last_sequence_num: HashMap<ClientId, Sequence>,
     to_order: Vec<(Request, ClientId)>,
-    timers: HashMap<Request, Timer>,
+    timers: HashMap<(Request, ClientId), Timer>,
     pending_decisions: Vec<Decision>,
     decision_log: BTreeMap<ConsensusInstance, Decision>,
     current_instance: Option<ConsensusInstance>,
     stopped: bool,
 }
 
-impl<TPeer: Peer, TCons: VPConsensus> Replica<TPeer, TCons> {
+impl<TState: State, TPeer: Peer, TCons: VPConsensus> Replica<TState, TPeer, TCons> {
     pub fn new(
-        replicas: Vec<ReplicaId>, client_front: (TPeer, mpsc::Receiver<MessageWithSource>),
+        replicas: Vec<ReplicaId>, state: TState,
+        client_front: (TPeer, mpsc::Receiver<MessageWithSource>),
         repl_front: (TPeer, mpsc::Receiver<MessageWithSource>),
         consensus: (TCons, mpsc::Receiver<Decision>), fairness_predicate: Box<FairnessPredicate>,
     ) -> Self {
         Self {
             replicas,
+            state,
             client_front,
             repl_front,
             consensus,
@@ -56,57 +61,54 @@ impl<TPeer: Peer, TCons: VPConsensus> Replica<TPeer, TCons> {
         }
     }
 
-    pub async fn run(&mut self) {
+    /// Listens to incoming messages from clients and other replicas.
+    /// It is meant to be executed as an async task via [`tokio::spawn`].
+    pub async fn listen(&mut self) {
         loop {
             tokio::select! {
                 Some(msg) = self.client_front.1.recv() => {
                     let Ok(request) = serde_bare::from_slice::<Request>(&msg.data) else {
-                        log::warn!("Failed to deserialize request from {}", msg.source);
+                        log::error!("Failed to deserialize request from client {}", msg.source);
                         continue;
                     };
-                    self.request_received(&request, msg.source);
+                    self.handle_request(&request, msg.source);
                 },
-                Some(msg) = self.repl_front.1.recv() => todo!(),
+                Some(msg) = self.repl_front.1.recv() => {
+                    let Ok(replica_msg) = serde_bare::from_slice::<ReplicaMessage>(&msg.data) else {
+                        log::error!("Failed to deserialize message from replica {}", msg.source);
+                        continue;
+                    };
+                    self.handle_replica_message(&replica_msg);
+                },
                 Some(decision) = self.consensus.1.recv() => {
                     if self.stopped {
                         self.pending_decisions.push(decision);
                         continue;
                     }
-                    if let Some(i) = self.current_instance && i == decision.instance {
-                        self.current_instance = None;
-                    }
-                    for request in &decision.value {
-                        if let Some(t) = self.timers.get_mut(request) { t.cancel(); }
-                        todo!();
-                    }
-                    self.decision_log.insert(decision.instance, decision);
-                },
+                    self.handle_decision(decision).await;
+                }
             }
         }
     }
 
-    fn request_received(&mut self, request: &Request, client_id: ClientId) {
-        if let Entry::Vacant(e) = self.last_sequence_num.entry(client_id) {
-            e.insert(0);
-        }
-        let expected_seq = self.last_sequence_num[&client_id] + 1;
+    fn handle_request(&mut self, request: &Request, client_id: ClientId) {
+        let expected_seq = self.last_sequence_num.get(&client_id).unwrap_or(&0) + 1;
         if expected_seq != request.next_sequence {
             log::warn!(
-                "Received request from {} with seq {}, expected {}",
+                "Request from {} with seq {}, expected seq {}",
                 client_id,
                 request.next_sequence,
-                expected_seq
+                expected_seq,
             );
             return;
         }
-        self.to_order.push((request.clone(), client_id));
         self.last_sequence_num.insert(client_id, request.next_sequence);
+        self.to_order.push((request.clone(), client_id));
         if !self.stopped {
             let timer = Timer::start(REQUEST_TIMEOUT, || {
-                // Sync phase?
-                todo!();
+                // TODO
             });
-            self.timers.insert(request.clone(), timer);
+            self.timers.insert((request.clone(), client_id), timer);
         }
         log::info!("Pending request from {client_id}");
 
@@ -130,6 +132,52 @@ impl<TPeer: Peer, TCons: VPConsensus> Replica<TPeer, TCons> {
             &batch,
         );
     }
+
+    fn handle_replica_message(&mut self, msg: &ReplicaMessage) {
+        match msg {
+            ReplicaMessage::Forwarded(requests) => {
+                for request in requests {
+                    self.handle_request(&request.0, request.1);
+                }
+            }
+            ReplicaMessage::Stop => todo!(),
+            ReplicaMessage::StopData => todo!(),
+            ReplicaMessage::Sync => todo!(),
+        }
+    }
+
+    async fn handle_decision(&mut self, decision: Decision) {
+        if let Some(i) = self.current_instance
+            && i == decision.instance
+        {
+            self.current_instance = None;
+        }
+        for tuple in &decision.value {
+            if let Some(timer) = self.timers.get_mut(tuple) {
+                timer.cancel();
+            }
+            let request = &tuple.0;
+            let sequence = request.next_sequence;
+            let Some(idx) = self.to_order.iter().position(|it| it == tuple) else {
+                log::error!("Failed to find decided value in ToOrder (seq {sequence})");
+                // Panic? This should never happen
+                continue;
+            };
+            let (_, client_id) = self.to_order.swap_remove(idx);
+            let result = self.state.execute(&request.command);
+            let reply = serde_bare::to_vec(&Reply { sequence, result }).unwrap();
+            let _ = self.client_front.0.send(client_id, reply).await;
+        }
+        self.decision_log.insert(decision.instance, decision);
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+enum ReplicaMessage {
+    Forwarded(Vec<(Request, ClientId)>),
+    Stop,
+    StopData,
+    Sync,
 }
 
 #[cfg(test)]
@@ -139,12 +187,16 @@ mod tests {
         time::Duration,
     };
 
-    use tokio::sync::{mpsc, oneshot};
+    use tokio::{
+        sync::{mpsc, oneshot},
+        time::timeout,
+    };
 
     use crate::{
         p2p::peer::{MessageWithSource, MockPeer},
         replica::Replica,
-        types::{ClientId, FairnessPredicate, ReplicaId, Request},
+        state::MockState,
+        types::{ClientId, FairnessPredicate, ReplicaId, Reply, Request},
         vpconsensus::{Decision, MockVPConsensus},
     };
 
@@ -152,17 +204,66 @@ mod tests {
     const CLIENT_ID: SocketAddr = ClientId::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 6000);
 
     #[tokio::test]
+    async fn full_normal_phase() {
+        const START_VALUE: u32 = 0;
+        let mut fixture = Fixture::new(REPLICA_ID_COUNT, mock_fair(100));
+
+        let cons_to_repl = fixture.cons_to_repl.clone();
+        fixture.replica.consensus.0.expect_propose().return_once(move |_, _, batch| {
+            // VP-Consensus module sends its decision to the replica
+            let request = batch[0].clone();
+            tokio::spawn(async move {
+                let _ = cons_to_repl
+                    .send(Decision { instance: 1, value: vec![request], proof: vec![] })
+                    .await;
+            });
+        });
+
+        fixture.replica.state.expect_execute().return_once(|cmd| {
+            // Replica executes the command
+            let number = serde_bare::from_slice::<u32>(cmd).unwrap();
+            serde_bare::to_vec(&(number + 1)).unwrap()
+        });
+
+        let (tx, mut rx) = mpsc::channel(1);
+        fixture.replica.client_front.0.expect_send().return_once(move |_, msg| {
+            // Client receives a reply from the replica
+            let reply = serde_bare::from_slice::<Reply>(&msg).unwrap();
+            let res = serde_bare::from_slice::<u32>(&reply.result).unwrap();
+            tokio::spawn(async move {
+                let _ = tx.send(res).await;
+            });
+
+            let (_, rx) = oneshot::channel();
+            Ok(rx)
+        });
+
+        let task = tokio::spawn(async move {
+            fixture.replica.listen().await;
+        });
+
+        let n = serde_bare::to_vec(&START_VALUE).unwrap();
+        let data = serde_bare::to_vec(&Request { next_sequence: 1, command: n }).unwrap();
+        fixture.client_to_repl.send(MessageWithSource { data, source: CLIENT_ID }).await.unwrap();
+        tokio::task::yield_now().await;
+
+        let answer = timeout(Duration::from_secs(500), rx.recv()).await.unwrap().unwrap();
+        assert_eq!(answer, START_VALUE + 1);
+        assert_task_does_not_panic(task).await;
+    }
+
+    #[tokio::test]
     async fn discard_empty_batch() {
         // max_batch = 0
         let mut fixture = Fixture::new(REPLICA_ID_COUNT, mock_fair(0));
         fixture.replica.consensus.0.expect_propose().never();
         let task = tokio::spawn(async move {
-            fixture.replica.run().await;
+            fixture.replica.listen().await;
         });
 
         let command = Vec::new();
         let data = serde_bare::to_vec(&Request { next_sequence: 1, command }).unwrap();
-        fixture.tx_client.send(MessageWithSource { data, source: CLIENT_ID }).await.unwrap();
+        fixture.client_to_repl.send(MessageWithSource { data, source: CLIENT_ID }).await.unwrap();
 
         assert_task_does_not_panic(task).await;
     }
@@ -176,12 +277,12 @@ mod tests {
             assert_eq!(seq, 1);
         });
         let task = tokio::spawn(async move {
-            fixture.replica.run().await;
+            fixture.replica.listen().await;
         });
 
         let command = Vec::new();
         let data = serde_bare::to_vec(&Request { next_sequence: 1, command }).unwrap();
-        fixture.tx_client.send(MessageWithSource { data, source: CLIENT_ID }).await.unwrap();
+        fixture.client_to_repl.send(MessageWithSource { data, source: CLIENT_ID }).await.unwrap();
 
         assert_task_does_not_panic(task).await;
     }
@@ -191,13 +292,13 @@ mod tests {
         let mut fixture = Fixture::new(REPLICA_ID_COUNT, mock_fair(100));
         fixture.replica.consensus.0.expect_propose().never();
         let task = tokio::spawn(async move {
-            fixture.replica.run().await;
+            fixture.replica.listen().await;
         });
 
         let wrong_seq = 10;
         let command = Vec::new();
         let data = serde_bare::to_vec(&Request { next_sequence: wrong_seq, command }).unwrap();
-        fixture.tx_client.send(MessageWithSource { data, source: CLIENT_ID }).await.unwrap();
+        fixture.client_to_repl.send(MessageWithSource { data, source: CLIENT_ID }).await.unwrap();
 
         assert_task_does_not_panic(task).await;
     }
@@ -207,12 +308,12 @@ mod tests {
         let mut fixture = Fixture::new(REPLICA_ID_COUNT, mock_fair(100));
         fixture.replica.consensus.0.expect_propose().never();
         let task = tokio::spawn(async move {
-            fixture.replica.run().await;
+            fixture.replica.listen().await;
         });
 
         let wrong_req_format = Vec::new();
         fixture
-            .tx_client
+            .client_to_repl
             .send(MessageWithSource { data: wrong_req_format, source: CLIENT_ID })
             .await
             .unwrap();
@@ -221,68 +322,40 @@ mod tests {
     }
 
     struct Fixture {
-        replica: Replica<MockPeer, MockVPConsensus>,
+        replica: Replica<MockState, MockPeer, MockVPConsensus>,
         replica_ids: Vec<ReplicaId>,
-        tx_client: mpsc::Sender<MessageWithSource>,
-        tx_replica: mpsc::Sender<MessageWithSource>,
-        tx_cons: mpsc::Sender<Decision>,
+        client_to_repl: mpsc::Sender<MessageWithSource>,
+        repl_to_repl: mpsc::Sender<MessageWithSource>,
+        cons_to_repl: mpsc::Sender<Decision>,
     }
 
     impl Fixture {
         fn new(replica_count: usize, fairness_predicate: Box<FairnessPredicate>) -> Self {
+            const CHANNEL_SIZE: usize = 32;
             let _ =
                 env_logger::builder().filter_level(log::LevelFilter::Info).is_test(true).try_init();
 
             let replica_ids: Vec<ReplicaId> = (0..replica_count)
                 .map(|i| ReplicaId::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5000 + i as u16))
                 .collect();
-            let (tx_client, rx_client) = mpsc::channel(32);
-            let (tx_replica, rx_replica) = mpsc::channel(32);
-            let (tx_cons, rx_cons) = mpsc::channel(32);
+            let (client_to_repl, client_from_repl) = mpsc::channel(CHANNEL_SIZE);
+            let (repl_to_repl, repl_from_repl) = mpsc::channel(CHANNEL_SIZE);
+            let (cons_to_repl, cons_from_repl) = mpsc::channel(CHANNEL_SIZE);
             Fixture {
                 replica: Replica::new(
                     replica_ids.clone(),
-                    (mock_client_front(), rx_client),
-                    (mock_replica_front(), rx_replica),
-                    (mock_vp(), rx_cons),
+                    MockState::new(),
+                    (MockPeer::new(), client_from_repl),
+                    (MockPeer::new(), repl_from_repl),
+                    (MockVPConsensus::new(), cons_from_repl),
                     fairness_predicate,
                 ),
                 replica_ids,
-                tx_client,
-                tx_replica,
-                tx_cons,
+                client_to_repl,
+                repl_to_repl,
+                cons_to_repl,
             }
         }
-    }
-
-    fn mock_vp() -> MockVPConsensus {
-        MockVPConsensus::new()
-    }
-
-    fn mock_client_front() -> MockPeer {
-        let mut peer = MockPeer::new();
-        peer.expect_send().returning(|_, _| {
-            let (_, rx) = oneshot::channel();
-            Ok(rx)
-        });
-        peer.expect_broadcast().returning(|_| {
-            let (_, rx) = oneshot::channel();
-            Ok(rx)
-        });
-        peer
-    }
-
-    fn mock_replica_front() -> MockPeer {
-        let mut peer = MockPeer::new();
-        peer.expect_send().returning(|_, _| {
-            let (_, rx) = oneshot::channel();
-            Ok(rx)
-        });
-        peer.expect_broadcast().returning(|_| {
-            let (_, rx) = oneshot::channel();
-            Ok(rx)
-        });
-        peer
     }
 
     fn mock_fair(max_batch: usize) -> Box<FairnessPredicate> {
