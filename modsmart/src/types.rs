@@ -1,23 +1,17 @@
 use std::net::SocketAddr;
 
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 pub type ClientId = SocketAddr;
 pub type ReplicaId = SocketAddr;
-
-pub type FairnessPredicate =
-    dyn FnMut(&Vec<(Request, ClientId)>) -> Vec<(Request, ClientId)> + Send;
+pub type RequestId = Uuid;
 
 pub type ConsensusInstance = u64;
-pub type Proof = Vec<u8>;
-pub type ProposedValue = Vec<u8>;
 pub type Sequence = u64;
 
-pub struct DecisionEvent {
-    pub instance: ConsensusInstance,
-    pub batch: Vec<(Request, ClientId)>,
-    pub proof: Proof,
-}
+pub type FairnessPredicate =
+    dyn for<'a> FnMut(&Vec<&'a (Request, ClientId)>) -> Vec<&'a (Request, ClientId)> + Send;
 
 /// Message received from the set of known replicas in response to a command
 /// invoked by a [`Client`].
@@ -29,6 +23,18 @@ pub struct Reply {
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Hash, Clone)]
 pub struct Request {
-    pub next_sequence: u64,
+    pub id: RequestId,
+    pub sequence: Sequence,
     pub command: Vec<u8>,
+}
+
+impl Request {
+    #[must_use]
+    pub fn new(sequence: Sequence, command: Vec<u8>) -> Self {
+        Self { id: Self::generate_id(), sequence, command }
+    }
+
+    fn generate_id() -> RequestId {
+        Uuid::new_v4()
+    }
 }

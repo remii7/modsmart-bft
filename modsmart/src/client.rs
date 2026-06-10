@@ -41,7 +41,7 @@ impl<P: Peer> Client<P> {
     /// valid replies are received.
     pub async fn invoke(&mut self, command: Vec<u8>) -> Result<Reply, io::Error> {
         self.next_sequence += 1;
-        let request = serde_bare::to_vec(&Request { next_sequence: self.next_sequence, command })?;
+        let request = serde_bare::to_vec(&Request::new(self.next_sequence, command))?;
         // TODO Retry on error
         let _ = self.replica_front.0.broadcast(request.clone()).await;
 
@@ -54,13 +54,13 @@ impl<P: Peer> Client<P> {
             }) else {
                 continue;
             };
-            let seq_number = reply.sequence;
+            let sequence = reply.sequence;
             let to_insert = (reply, msg.source);
-            if seq_number == self.next_sequence && !replies.contains(&to_insert) {
+            if sequence == self.next_sequence && !replies.contains(&to_insert) {
                 replies.insert(to_insert);
-                log::info!("New reply from {} (seq {})", msg.source, seq_number);
+                log::info!("New reply from {} (seq {})", msg.source, sequence);
             } else {
-                log::warn!("Discarded reply from {} (seq {})", msg.source, seq_number);
+                log::warn!("Discarded reply from {} (seq {})", msg.source, sequence);
             }
         }
         match replies.iter().last() {

@@ -5,4 +5,4 @@ pub mod state;
 pub mod types;
 pub mod vpconsensus;
 
-pub(crate) mod timer;
+pub(crate) mod timeout;
