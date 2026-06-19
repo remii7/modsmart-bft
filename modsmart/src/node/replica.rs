@@ -4,12 +4,12 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use crate::{
-    config::Config,
-    decision::{Decision, DecisionLog, MacKey},
+    node::config::Config,
+    node::decision::{Decision, DecisionLog, MacKey},
+    node::regency::{Quorum, Regency, RegencyError, RegencyManager},
+    node::state::State,
+    node::timeout::TimeoutManager,
     p2p::peer::{MessageWithSource, Peer},
-    regency::{Quorum, Regency, RegencyError, RegencyManager},
-    state::State,
-    timeout::TimeoutManager,
     types::{
         ClientId, ConsensusInstance, ReplicaId, Reply, Request, RequestId, RequestsById, Sequence,
     },
@@ -273,11 +273,11 @@ mod tests {
     };
 
     use crate::{
-        config::{Config, ConfigBuilder},
-        decision::{Decision, MacKey},
+        node::config::{Config, ConfigBuilder},
+        node::decision::{Decision, MacKey},
+        node::replica::{Replica, ReplicaMessage},
+        node::state::MockState,
         p2p::peer::{MessageWithSource, MockPeer},
-        replica::{Replica, ReplicaMessage},
-        state::MockState,
         types::{ClientId, FairnessPredicate, ReplicaId, Reply, Request},
         vpconsensus::MockVPConsensus,
     };
