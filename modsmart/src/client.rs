@@ -4,6 +4,7 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use crate::{
+    common::derive_f,
     p2p::peer::{MessageWithSource, Peer},
     types::{ReplicaId, Reply, Request, Sequence},
 };
@@ -78,8 +79,7 @@ impl<P: Peer> Client<P> {
     }
 
     fn reply_threshold(&self) -> usize {
-        let f = (self.replicas.len() - 1) / 3;
-        f + 1
+        derive_f(self.replicas.len()) + 1
     }
 }
 

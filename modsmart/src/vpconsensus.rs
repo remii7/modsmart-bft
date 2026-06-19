@@ -1,4 +1,4 @@
-use crate::types::{ClientId, ConsensusInstance, ReplicaId, Request};
+use crate::types::{ClientId, ReplicaId, Request};
 
 #[cfg(test)]
 use mockall::automock;
@@ -10,11 +10,3 @@ pub trait VPConsensus {
 
     fn timeout(&self, instance: u64, leader: &ReplicaId);
 }
-
-pub struct Decision {
-    pub instance: ConsensusInstance,
-    pub value: Vec<(Request, ClientId)>,
-    pub proof: Proof,
-}
-
-pub type Proof = Vec<u8>;

@@ -16,15 +16,16 @@ enum TimeoutProtocol {
     SecondTimeout(RequestId),
 }
 
-pub(crate) struct TimeoutTracker {
+pub(crate) struct TimeoutManager {
     pub rx_first_timeout: mpsc::Receiver<RequestId>,
     pub rx_second_timeout: mpsc::Receiver<RequestId>,
     timers: Arc<Mutex<HashMap<RequestId, Timer>>>,
     tx_self: mpsc::Sender<TimeoutProtocol>,
+    duration: Duration,
 }
 
-impl TimeoutTracker {
-    pub fn new(buffer_size: usize) -> Self {
+impl TimeoutManager {
+    pub fn new(buffer_size: usize, duration: Duration) -> Self {
         let timers = Arc::new(Mutex::new(HashMap::default()));
         let timers_ = timers.clone();
         let (tx_self, mut rx_self) = mpsc::channel(buffer_size);
@@ -48,32 +49,30 @@ impl TimeoutTracker {
             }
         });
 
-        TimeoutTracker { rx_first_timeout, rx_second_timeout, timers, tx_self }
+        TimeoutManager { rx_first_timeout, rx_second_timeout, timers, tx_self, duration }
     }
 
-    pub async fn start_first(&mut self, id: RequestId, duration: Duration) {
+    pub async fn start_first(&mut self, id: RequestId) {
         let tx = self.tx_self.clone();
-        self.start(id, duration, async move {
+        self.start(id, async move {
             let _ = tx.send(TimeoutProtocol::FirstTimeout(id)).await;
         })
         .await;
         log::trace!("Request {id}: first timer started");
     }
 
-    pub async fn start_second(&mut self, id: RequestId, duration: Duration) {
+    pub async fn start_second(&mut self, id: RequestId) {
         let tx = self.tx_self.clone();
-        self.start(id, duration, async move {
+        self.start(id, async move {
             let _ = tx.send(TimeoutProtocol::SecondTimeout(id)).await;
         })
         .await;
         log::trace!("Request {id}: second timer started");
     }
 
-    async fn start<F: Future + Send + 'static>(
-        &mut self, id: RequestId, duration: Duration, future: F,
-    ) {
+    async fn start<F: Future + Send + 'static>(&mut self, id: RequestId, future: F) {
         if let Entry::Vacant(e) = self.timers.lock().await.entry(id) {
-            e.insert(Timer::spawn(duration, future));
+            e.insert(Timer::spawn(self.duration, future));
         } else {
             log::warn!("A timer for request {id} already exists");
         }
@@ -83,7 +82,7 @@ impl TimeoutTracker {
         let mut lock = self.timers.lock().await;
         for id in ids {
             let Some(mut timer) = lock.remove(id) else {
-                log::warn!("No timer exists for request {id}");
+                log::info!("No timer found for request {id}");
                 continue;
             };
             timer.cancel();
