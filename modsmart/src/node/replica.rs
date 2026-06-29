@@ -361,12 +361,12 @@ fn select_largest<'a>(
 
 #[cfg(test)]
 mod tests {
+    use serde::Serialize;
     use std::{
         collections::HashMap,
         net::{IpAddr, Ipv4Addr, SocketAddr},
         time::Duration,
     };
-    use serde::Serialize;
     use tokio::{
         sync::{mpsc, oneshot},
         time::timeout,
@@ -379,7 +379,14 @@ mod tests {
             regency::RegencyNumber,
             replica::{Replica, ReplicaMessage},
             state::MockState,
-        }, p2p::peer::{MessageWithSource, MockPeer}, tests::common::{assert_task_does_not_panic, derive_private_public_keys, generate_key_pair, mock_fair}, trust::{PrivateKey, PublicKey}, types::{ClientAddr, ReplicaAddr, ReplicaId, Reply, Request}, vpconsensus::MockVPConsensus
+        },
+        p2p::peer::{MessageWithSource, MockPeer},
+        tests::common::{
+            assert_task_does_not_panic, derive_private_public_keys, generate_key_pair, mock_fair,
+        },
+        trust::{PrivateKey, PublicKey},
+        types::{ClientAddr, ReplicaAddr, ReplicaId, Reply, Request},
+        vpconsensus::MockVPConsensus,
     };
 
     const REPLICA_ID_COUNT: usize = 4;

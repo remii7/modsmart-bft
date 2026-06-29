@@ -34,7 +34,9 @@ pub(crate) fn derive_certs(
     (cert_der, pkcs8)
 }
 
-pub(crate) async fn assert_task_does_not_panic(handle: tokio::task::JoinHandle<()>, wait: Duration) {
+pub(crate) async fn assert_task_does_not_panic(
+    handle: tokio::task::JoinHandle<()>, wait: Duration,
+) {
     tokio::time::sleep(wait).await;
     handle.abort();
     match handle.await {
