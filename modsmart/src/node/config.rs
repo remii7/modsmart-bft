@@ -6,6 +6,7 @@ pub struct Config {
     pub request_timeout: Duration,
     pub timeout_buffer_size: usize,
     pub fairness_predicate: Box<FairnessPredicate>,
+    pub hostname: String,
 }
 
 #[derive(Default)]
@@ -13,6 +14,7 @@ pub struct ConfigBuilder {
     request_timeout: Duration,
     timeout_buffer_size: usize,
     fairness_predicate: Option<Box<FairnessPredicate>>,
+    hostname: String,
 }
 
 #[derive(Debug)]
@@ -37,6 +39,7 @@ impl ConfigBuilder {
             request_timeout: REQUEST_TIMEOUT,
             timeout_buffer_size: TIMEOUT_BUFFER_SIZE,
             fairness_predicate: None,
+            hostname: String::default(),
         }
     }
 
@@ -58,6 +61,12 @@ impl ConfigBuilder {
         self
     }
 
+    #[must_use]
+    pub fn hostname(mut self, hostname: &str) -> ConfigBuilder {
+        self.hostname = hostname.to_string();
+        self
+    }
+
     /// .
     ///
     /// # Errors
@@ -69,6 +78,7 @@ impl ConfigBuilder {
                 request_timeout: self.request_timeout,
                 timeout_buffer_size: self.timeout_buffer_size,
                 fairness_predicate: pred,
+                hostname: self.hostname,
             }),
             None => Err(ConfigError::PredicateNotSet),
         }

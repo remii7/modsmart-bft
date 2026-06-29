@@ -1,20 +1,22 @@
-// TODO Maybe move this module into its own library so there's no dependency on quinn
-
 use crate::p2p::peer::{
-    BroadcastResultHandle, Message, MessageWithSource, Peer, SendResultHandle, TaskError,
-    UnknownPeerError,
+    ConnectionError, Message, MessageWithSource, Peer, SendResultHandle, TaskError,
 };
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 use std::{error::Error, net::SocketAddr, sync::Arc};
 
 use async_trait::async_trait;
+use tokio::sync::mpsc::error::SendError;
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::timeout;
 
 const QUINN_RECV_BOUND: usize = 64 * 1024;
 const PEER_CHANNEL_BUFFER: usize = 64;
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// [`Peer`] implementation based on the QUIC protocol. Uses the `quinn` library.
+#[derive(Clone)]
 pub struct QuicPeer {
     addr: SocketAddr,
     endpoint: Arc<quinn::Endpoint>,
@@ -54,24 +56,35 @@ impl QuicPeer {
 
 #[async_trait]
 impl Peer for QuicPeer {
-    async fn connect(&self, remote_peer: SocketAddr, hostname: &str) -> Result<(), Box<dyn Error>> {
-        let connection = self.endpoint.connect(remote_peer, hostname)?.await?;
-        self.tx_sender.send(SenderProtocol::AddPeer { addr: remote_peer, connection }).await?;
-        Ok(())
-    }
-
     async fn send(
-        &self, to: SocketAddr, data: Message,
-    ) -> Result<SendResultHandle, Box<dyn Error>> {
+        &self, to: SocketAddr, hostname: &str, data: Message,
+    ) -> Result<SendResultHandle, TaskError> {
+        timeout(CONNECTION_TIMEOUT, self.connect(to, hostname)).await??;
         let (tx, rx) = oneshot::channel();
         self.tx_sender.send(SenderProtocol::Send { to, data, tx_result: tx }).await?;
         Ok(rx)
     }
 
-    async fn broadcast(&self, data: Message) -> Result<BroadcastResultHandle, Box<dyn Error>> {
-        let (tx, rx) = oneshot::channel();
-        self.tx_sender.send(SenderProtocol::Broadcast { data, tx_result: tx }).await?;
-        Ok(rx)
+    async fn broadcast(
+        &self, peers: &[SocketAddr], hostname: &str, data: Message,
+    ) -> Vec<SendResultHandle> {
+        let mut results = Vec::with_capacity(peers.len());
+        for &to in peers {
+            let (tx_result, rx_result) = oneshot::channel();
+            results.push(rx_result);
+
+            let hostname = hostname.to_string();
+            let data = data.clone();
+            let self_ = self.clone();
+            tokio::spawn(async move {
+                let res = match self_.send(to, &hostname, data).await {
+                    Ok(rx) => rx.await.unwrap_or_else(|_| Err(TaskError::from(SendError(to)))),
+                    Err(_) => Err(TaskError::from(ConnectionError(to))),
+                };
+                let _ = tx_result.send(res);
+            });
+        }
+        results
     }
 
     fn address(&self) -> SocketAddr {
@@ -79,10 +92,17 @@ impl Peer for QuicPeer {
     }
 }
 
+impl QuicPeer {
+    async fn connect(&self, remote_peer: SocketAddr, hostname: &str) -> Result<(), TaskError> {
+        let connection = self.endpoint.connect(remote_peer, hostname)?.await?;
+        self.tx_sender.send(SenderProtocol::AddPeer { addr: remote_peer, connection }).await?;
+        Ok(())
+    }
+}
+
 enum SenderProtocol {
     AddPeer { addr: SocketAddr, connection: quinn::Connection },
     Send { to: SocketAddr, data: Message, tx_result: oneshot::Sender<Result<(), TaskError>> },
-    Broadcast { data: Message, tx_result: oneshot::Sender<Vec<TaskError>> },
 }
 
 struct SenderActor {
@@ -114,15 +134,6 @@ impl SenderActor {
                 let res = self.try_send(to, data).await;
                 tx_result.send(res).ok();
             }
-            SenderProtocol::Broadcast { data, tx_result } => {
-                let mut errors = vec![];
-                for to in self.connections.keys() {
-                    if let Err(e) = self.try_send(*to, data.clone()).await {
-                        errors.push(e);
-                    }
-                }
-                tx_result.send(errors).ok();
-            }
         }
     }
 
@@ -133,7 +144,7 @@ impl SenderActor {
             stream.finish()?;
             Ok(())
         } else {
-            Err(Box::new(UnknownPeerError(to)))
+            Err(Box::new(ConnectionError(to)))
         }
     }
 }

@@ -1,85 +1,77 @@
-use crate::p2p::{
-    peer::{Peer, UnknownPeerError},
-    tests::helpers::*,
-};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+use crate::p2p::{peer::Peer, tests::helpers::*};
 
 const TEST_STRING: &str = "test";
 
 #[tokio::test]
-async fn connect_fails_if_peer_certificate_is_unknown() {
+async fn send_fails_if_peer_is_unavailable() {
+    let certs = generate_certs(2);
+    let (_, peer1) = local_peer(&certs, 0).unwrap();
+    let other = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 6000);
+
+    assert!(peer1.send(other, HOSTNAME, TEST_STRING.as_bytes().to_vec()).await.is_err());
+}
+
+#[tokio::test]
+async fn send_fails_if_peer_certificate_is_unknown() {
     let cert_set1 = generate_certs(1);
     let cert_set2 = generate_certs(1);
     let (_, peer1) = local_peer_with_port(5000, &cert_set1, 0).unwrap();
     let (_, peer2) = local_peer_with_port(5001, &cert_set2, 0).unwrap();
 
-    assert!(peer1.connect(peer2.address(), "localhost").await.is_err());
+    assert!(peer1.send(peer2.address(), HOSTNAME, TEST_STRING.as_bytes().to_vec()).await.is_err());
 }
 
 #[tokio::test]
-async fn send_fails_if_not_connected_to_other_peer() {
-    let certs = generate_certs(2);
-    let (_, peer1) = local_peer(&certs, 0).unwrap();
-    let (_, peer2) = local_peer(&certs, 1).unwrap();
-
-    assert!(
-        peer1
-            .send(peer2.address(), TEST_STRING.as_bytes().to_vec())
-            .await
-            .unwrap()
-            .await
-            .unwrap()
-            .is_err_and(|e| e.downcast::<UnknownPeerError>().is_ok())
-    );
-
-    peer1.connect(peer2.address(), "localhost").await.unwrap();
-    tokio::task::yield_now().await;
-
-    assert!(
-        peer2
-            .send(peer1.address(), TEST_STRING.as_bytes().to_vec())
-            .await
-            .unwrap()
-            .await
-            .unwrap()
-            .is_err_and(|e| e.downcast::<UnknownPeerError>().is_ok())
-    );
-}
-
-#[tokio::test]
-async fn send_after_establishing_connection() {
+async fn send_to_live_peer() {
     let certs = generate_certs(2);
     let (_, peer1) = local_peer(&certs, 0).unwrap();
     let (mut rx2, peer2) = local_peer(&certs, 1).unwrap();
 
-    peer1.connect(peer2.address(), "localhost").await.unwrap();
     tokio::task::yield_now().await;
-    peer1.send(peer2.address(), TEST_STRING.as_bytes().to_vec()).await.unwrap();
+    peer1.send(peer2.address(), HOSTNAME, TEST_STRING.as_bytes().to_vec()).await.unwrap();
     assert_eq!(String::from_utf8(rx2.recv().await.unwrap().data).unwrap(), TEST_STRING);
 }
 
 #[tokio::test]
-async fn broadcast_does_nothing_if_no_peers_are_connected() {
+async fn broadcast_fails_if_peers_are_unavailable() {
     let certs = generate_certs(2);
     let (_, peer1) = local_peer(&certs, 0).unwrap();
-    let (mut rx2, _) = local_peer(&certs, 1).unwrap();
+    let other = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 6000);
 
-    let errors = peer1.broadcast(TEST_STRING.as_bytes().to_vec()).await.unwrap();
-    assert!(errors.await.unwrap().is_empty());
-    assert!(rx2.try_recv().is_err());
+    let results = peer1.broadcast(&[other], HOSTNAME, TEST_STRING.as_bytes().to_vec()).await;
+    for r in results {
+        assert!(r.await.unwrap().is_err());
+    }
 }
 
 #[tokio::test]
-async fn broadcast_after_establishing_connection() {
+async fn broadcast_fails_if_certificates_are_unknown() {
+    let cert_set1 = generate_certs(1);
+    let cert_set2 = generate_certs(1);
+    let (_, peer1) = local_peer_with_port(5000, &cert_set1, 0).unwrap();
+    let (_, peer2) = local_peer_with_port(5001, &cert_set2, 0).unwrap();
+
+    let to = [peer2.address()];
+    let results = peer1.broadcast(&to, HOSTNAME, TEST_STRING.as_bytes().to_vec()).await;
+    for r in results {
+        assert!(r.await.unwrap().is_err());
+    }
+}
+
+#[tokio::test]
+async fn broadcast_to_live_peers() {
     let certs = generate_certs(3);
     let (_, peer1) = local_peer(&certs, 0).unwrap();
     let (mut rx2, peer2) = local_peer(&certs, 1).unwrap();
     let (mut rx3, peer3) = local_peer(&certs, 2).unwrap();
+    let addrs = [peer1.address(), peer2.address(), peer3.address()];
 
-    peer1.connect(peer2.address(), "localhost").await.unwrap();
-    peer1.connect(peer3.address(), "localhost").await.unwrap();
-
-    let errors = peer1.broadcast(TEST_STRING.as_bytes().to_vec()).await.unwrap();
-    assert!(errors.await.unwrap().is_empty());
+    let results = peer1.broadcast(&addrs, HOSTNAME, TEST_STRING.as_bytes().to_vec()).await;
+    for r in results {
+        assert!(r.await.is_ok());
+    }
     assert_eq!(String::from_utf8(rx2.recv().await.unwrap().data).unwrap(), TEST_STRING);
     assert_eq!(String::from_utf8(rx3.recv().await.unwrap().data).unwrap(), TEST_STRING);
 }
@@ -95,6 +87,7 @@ mod helpers {
         self,
         pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
     };
+    use rcgen::{CertificateParams, KeyPair};
     use tokio::sync::mpsc;
 
     use crate::p2p::{
@@ -102,6 +95,7 @@ mod helpers {
         quic::QuicPeer,
     };
 
+    pub(crate) const HOSTNAME: &str = "localhost";
     const HOST: Ipv4Addr = Ipv4Addr::LOCALHOST;
     const BASE_PORT: u16 = 5000;
 
@@ -111,12 +105,13 @@ mod helpers {
         (0..count).map(|_| generate_self_signed_cert().unwrap()).collect()
     }
 
-    // https://quinn-rs.github.io/quinn/quinn/certificate.html#self-signed-certificates
+    // Based on https://quinn-rs.github.io/quinn/quinn/certificate.html#self-signed-certificates
     fn generate_self_signed_cert()
     -> Result<(CertificateDer<'static>, PrivatePkcs8KeyDer<'static>), Box<dyn Error>> {
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])?;
-        let cert_der = CertificateDer::from(cert.cert);
-        let key = PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+        let key_pair = KeyPair::generate_for(&rcgen::PKCS_ED25519)?;
+        let params = CertificateParams::new(vec![HOSTNAME.to_string()])?;
+        let cert_der = params.self_signed(&key_pair)?.der().clone();
+        let key = PrivatePkcs8KeyDer::from(key_pair.serialize_der());
         Ok((cert_der, key))
     }
 

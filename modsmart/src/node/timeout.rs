@@ -16,6 +16,9 @@ enum TimeoutProtocol {
     SecondTimeout(RequestId),
 }
 
+/// Agent that handles request timers and notifies the owning replica whenever a timeout occurs.
+/// Replicas may listen to timeout notifications via `rx_first_timeout` (which signals the first
+/// timeout of any given request) and `rx_second_timeout` (which signals the second timeout).
 pub(crate) struct TimeoutManager {
     pub rx_first_timeout: mpsc::Receiver<RequestId>,
     pub rx_second_timeout: mpsc::Receiver<RequestId>,
@@ -25,6 +28,10 @@ pub(crate) struct TimeoutManager {
 }
 
 impl TimeoutManager {
+    /// Creates a new [`TimeoutManager`] with the given `buffer_size` for its notification channels
+    /// and the given timer duration (which applies to both first and second timers).
+    ///
+    /// Spawns an async task that waits for timeouts and notifies the owning replica when any occur.
     pub fn new(buffer_size: usize, duration: Duration) -> Self {
         let timers = Arc::new(Mutex::new(HashMap::default()));
         let timers_ = timers.clone();
@@ -38,12 +45,12 @@ impl TimeoutManager {
                     TimeoutProtocol::FirstTimeout(id) => {
                         let _ = tx_first_timeout.send(id).await;
                         timers_.lock().await.remove(&id);
-                        log::info!("Request {id}: first timeout");
+                        log::info!("Triggered first timeout for {id}");
                     }
                     TimeoutProtocol::SecondTimeout(id) => {
                         let _ = tx_second_timeout.send(id).await;
                         timers_.lock().await.remove(&id);
-                        log::info!("Request {id}: second timeout");
+                        log::info!("Triggered second timeout for {id}");
                     }
                 }
             }
@@ -52,22 +59,24 @@ impl TimeoutManager {
         TimeoutManager { rx_first_timeout, rx_second_timeout, timers, tx_self, duration }
     }
 
+    /// Starts the first timer for the given request. Does not keep track of any past timeouts.
     pub async fn start_first(&mut self, id: RequestId) {
         let tx = self.tx_self.clone();
         self.start(id, async move {
             let _ = tx.send(TimeoutProtocol::FirstTimeout(id)).await;
         })
         .await;
-        log::trace!("Request {id}: first timer started");
+        log::trace!("Started first timer for {id}");
     }
 
+    /// Starts the second timer for the given request. Does not keep track of any past timeouts.
     pub async fn start_second(&mut self, id: RequestId) {
         let tx = self.tx_self.clone();
         self.start(id, async move {
             let _ = tx.send(TimeoutProtocol::SecondTimeout(id)).await;
         })
         .await;
-        log::trace!("Request {id}: second timer started");
+        log::trace!("Started second timer for {id}");
     }
 
     async fn start<F: Future + Send + 'static>(&mut self, id: RequestId, future: F) {
@@ -78,14 +87,14 @@ impl TimeoutManager {
         }
     }
 
+    /// Cancels all currently-running timers for the given requests if they haven't already timed
+    /// out.
     pub async fn cancel_all(&mut self, ids: Vec<&RequestId>) {
         let mut lock = self.timers.lock().await;
         for id in ids {
-            let Some(mut timer) = lock.remove(id) else {
-                log::info!("No timer found for request {id}");
-                continue;
-            };
-            timer.cancel();
+            if let Some(mut timer) = lock.remove(id) {
+                timer.cancel();
+            }
         }
     }
 }

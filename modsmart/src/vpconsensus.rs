@@ -1,12 +1,17 @@
-use crate::types::{ClientId, ReplicaId, Request};
+use crate::types::{ClientAddr, ReplicaAddr, Request};
 
 #[cfg(test)]
 use mockall::automock;
 
+/// VP-Consensus interface from the paper.
 #[cfg_attr(test, automock)]
 pub trait VPConsensus {
+    /// VP-Propose
     // TODO Figure out how to pass gamma
-    fn propose<'a>(&self, instance: u64, leader: &ReplicaId, batch: &[&'a (Request, ClientId)]);
+    fn propose<'a>(
+        &self, instance: u64, leader: &ReplicaAddr, batch: Vec<&'a (Request, ClientAddr)>,
+    );
 
-    fn timeout(&self, instance: u64, leader: &ReplicaId);
+    /// VP-Timeout
+    fn timeout(&self, instance: u64, leader: &ReplicaAddr);
 }

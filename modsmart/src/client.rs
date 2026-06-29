@@ -4,55 +4,55 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use crate::{
-    common::derive_f,
+    common::{derive_f, deserialize},
     p2p::peer::{MessageWithSource, Peer},
-    types::{ReplicaId, Reply, Request, Sequence},
+    types::{ReplicaAddr, Reply, Request, Sequence},
 };
 
 /// Models a client as described in the Mod-SMaRt paper. Can be used to send a
 /// command to all known replicas via [`Client<P>::invoke`].
 pub struct Client<P: Peer> {
-    replicas: Vec<ReplicaId>,
+    replicas: Vec<ReplicaAddr>,
     next_sequence: Sequence,
     replica_front: (P, mpsc::Receiver<MessageWithSource>),
     recv_timeout: Duration,
+    hostname: String,
 }
 
 impl<P: Peer> Client<P> {
     /// Creates a new [`Client<P>`].
     ///
-    /// The [`Peer`] instance in `replica_bridge` will be used to communicate
-    /// with the replicas.
-    /// `recv_timeout` specifies how long this Client should wait for the next
-    /// reply from any replica after calling [`Client<P>::invoke`].
+    /// The [`Peer`] instance in `replica_front` will be used to communicate with the replicas.
+    /// `recv_timeout` specifies how long this Client should wait for the next reply from any
+    /// replica after calling [`Client<P>::invoke`].
     pub fn new(
-        replicas: Vec<ReplicaId>, replica_front: (P, mpsc::Receiver<MessageWithSource>),
-        recv_timeout: Duration,
+        replicas: Vec<ReplicaAddr>, replica_front: (P, mpsc::Receiver<MessageWithSource>),
+        recv_timeout: Duration, hostname: String,
     ) -> Self {
-        Client { replicas, next_sequence: 0, replica_front, recv_timeout }
+        Client { replicas, next_sequence: 0, replica_front, recv_timeout, hostname }
     }
 
-    /// Sends the given serialized command to all known replicas and waits for
-    /// f + 1 replies (where f is derived from the set of known replicas R as
-    /// (|R| - 1) / 3), then returns one of such replies.
+    /// Sends the given serialized command to all known replicas and waits for f + 1 replies (where
+    /// f is derived from the set of known replicas R as (|R| - 1) / 3), then returns one of such
+    /// replies.
     ///
     /// # Errors
     ///
-    /// This function will return an error if replicas time out before enough
-    /// valid replies are received.
+    /// This function will return an error if replicas time out before enough valid replies are
+    /// received.
     pub async fn invoke(&mut self, command: Vec<u8>) -> Result<Reply, io::Error> {
         self.next_sequence += 1;
         let request = serde_bare::to_vec(&Request::new(self.next_sequence, command))?;
         // TODO Retry on error
-        let _ = self.replica_front.0.broadcast(request.clone()).await;
+        log::info!("Broadcasting to {} replicas (seq {})", self.replicas.len(), self.next_sequence);
+        let _ =
+            self.replica_front.0.broadcast(&self.replicas, &self.hostname, request.clone()).await;
 
-        let mut replies = HashSet::<(Reply, ReplicaId)>::new();
+        let mut replies = HashSet::<(Reply, ReplicaAddr)>::new();
         while !self.has_enough_replies(&replies)
             && let Ok(Some(msg)) = timeout(self.recv_timeout, self.replica_front.1.recv()).await
         {
-            let Ok(reply) = serde_bare::from_slice::<Reply>(&msg.data).inspect_err(|e| {
-                log::error!("Failed to deserialize reply from {} ({e})", msg.source);
-            }) else {
+            let Some(reply) = deserialize::<Reply>(&msg.data, msg.source) else {
                 continue;
             };
             let sequence = reply.sequence;
@@ -74,7 +74,7 @@ impl<P: Peer> Client<P> {
         }
     }
 
-    fn has_enough_replies(&self, replies: &HashSet<(Reply, ReplicaId)>) -> bool {
+    fn has_enough_replies(&self, replies: &HashSet<(Reply, ReplicaAddr)>) -> bool {
         replies.len() >= self.reply_threshold()
     }
 
@@ -93,8 +93,9 @@ mod tests {
 
     use crate::{
         client::{Client, Reply},
+        common::serialize,
         p2p::peer::*,
-        types::ReplicaId,
+        types::ReplicaAddr,
     };
 
     const REPLICA_COUNT: usize = 4;
@@ -104,8 +105,7 @@ mod tests {
     #[tokio::test]
     async fn receive_f_plus_1_replies_from_different_replicas() {
         let (mut client, replicas, tx) = fixture(REPLICA_COUNT);
-        let rep = serde_bare::to_vec(&Reply { sequence: 1, result: TEST_REP.as_bytes().to_vec() })
-            .unwrap();
+        let rep = serialize(&Reply { sequence: 1, result: TEST_REP.as_bytes().to_vec() }).unwrap();
         for source in replicas {
             tx.send(MessageWithSource { data: rep.clone(), source }).await.unwrap();
         }
@@ -115,10 +115,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn discard_already_received_replies() {
+    async fn discard_duplicate_replies() {
         let (mut client, replicas, tx) = fixture(REPLICA_COUNT);
-        let rep = serde_bare::to_vec(&Reply { sequence: 1, result: TEST_REP.as_bytes().to_vec() })
-            .unwrap();
+        let rep = serialize(&Reply { sequence: 1, result: TEST_REP.as_bytes().to_vec() }).unwrap();
         let source = replicas[0];
         for _ in 0..REPLICA_COUNT {
             tx.send(MessageWithSource { data: rep.clone(), source }).await.unwrap();
@@ -127,7 +126,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn discard_replies_that_cannot_be_deserialized() {
+    async fn discard_replies_if_they_cannot_be_deserialized() {
         let (mut client, replicas, tx) = fixture(REPLICA_COUNT);
         let wrong_format = TEST_REP.as_bytes().to_vec();
         for source in replicas {
@@ -144,24 +143,26 @@ mod tests {
 
     fn fixture(
         replica_count: usize,
-    ) -> (Client<MockPeer>, Vec<ReplicaId>, mpsc::Sender<MessageWithSource>) {
+    ) -> (Client<MockPeer>, Vec<ReplicaAddr>, mpsc::Sender<MessageWithSource>) {
         let _ = env_logger::builder().filter_level(log::LevelFilter::Info).is_test(true).try_init();
 
         let mut replica_front = MockPeer::new();
-        replica_front.expect_send().returning(|_, _| {
+        replica_front.expect_send().returning(|_, _, _| {
             let (_, rx) = oneshot::channel();
             Ok(rx)
         });
-        replica_front.expect_broadcast().returning(|_| {
-            let (_, rx) = oneshot::channel();
-            Ok(rx)
-        });
+        replica_front.expect_broadcast().returning(|_, _, _| vec![]);
         // Supply fake addresses so that the client knows how many replies it has to wait for
-        let replica_ids: Vec<ReplicaId> = (0..replica_count)
-            .map(|i| ReplicaId::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5000 + i as u16))
+        let replica_ids: Vec<ReplicaAddr> = (0..replica_count)
+            .map(|i| ReplicaAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5000 + i as u16))
             .collect();
         let (tx, rx) = mpsc::channel(32);
-        let client = Client::new(replica_ids.clone(), (replica_front, rx), RECV_TIMEOUT);
+        let client = Client::new(
+            replica_ids.clone(),
+            (replica_front, rx),
+            RECV_TIMEOUT,
+            "localhost".to_string(),
+        );
         (client, replica_ids, tx)
     }
 }
