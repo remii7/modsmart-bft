@@ -363,13 +363,9 @@ fn select_largest<'a>(
 mod tests {
     use std::{
         collections::HashMap,
-        error::Error,
         net::{IpAddr, Ipv4Addr, SocketAddr},
         time::Duration,
     };
-
-    use ed25519_dalek::pkcs8::DecodePrivateKey;
-    use rcgen::KeyPair;
     use serde::Serialize;
     use tokio::{
         sync::{mpsc, oneshot},
@@ -383,11 +379,7 @@ mod tests {
             regency::RegencyNumber,
             replica::{Replica, ReplicaMessage},
             state::MockState,
-        },
-        p2p::peer::{MessageWithSource, MockPeer},
-        trust::{PrivateKey, PublicKey},
-        types::{ClientAddr, FairnessPredicate, ReplicaAddr, ReplicaId, Reply, Request},
-        vpconsensus::MockVPConsensus,
+        }, p2p::peer::{MessageWithSource, MockPeer}, tests::common::{assert_task_does_not_panic, derive_private_public_keys, generate_key_pair, mock_fair}, trust::{PrivateKey, PublicKey}, types::{ClientAddr, ReplicaAddr, ReplicaId, Reply, Request}, vpconsensus::MockVPConsensus
     };
 
     const REPLICA_ID_COUNT: usize = 4;
@@ -545,7 +537,7 @@ mod tests {
         log.insert(Decision::new(MY_ID, vec![], 3, &signer));
         send_stopdata(log).await;
         // Send 3 logs containing a decision signed with the wrong key
-        let wrong_key = generate_pair().unwrap().0;
+        let wrong_key = derive_private_public_keys(&generate_key_pair()).0;
         let mut log = DecisionLog::new();
         log.insert(Decision::new(MY_ID, vec![], 1, &wrong_key));
         send_stopdata(log).await;
@@ -1003,31 +995,11 @@ mod tests {
             .unwrap()
     }
 
-    fn mock_fair(max_batch: usize) -> Box<FairnessPredicate> {
-        Box::new(move |to_order| to_order.iter().take(max_batch).copied().collect())
-    }
-
     fn make_message<T: Serialize>(kind: T, source: ReplicaAddr) -> MessageWithSource {
         MessageWithSource { data: serde_bare::to_vec(&kind).unwrap(), source }
     }
 
-    async fn assert_task_does_not_panic(handle: tokio::task::JoinHandle<()>, wait: Duration) {
-        tokio::time::sleep(wait).await;
-        handle.abort();
-        match handle.await {
-            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
-            _ => (),
-        }
-    }
-
     fn generate_signer_verifier_pairs(count: usize) -> Vec<(PrivateKey, PublicKey)> {
-        (0..count).map(|_| generate_pair().unwrap()).collect()
-    }
-
-    fn generate_pair() -> Result<(PrivateKey, PublicKey), Box<dyn Error>> {
-        let key_pair = KeyPair::generate_for(&rcgen::PKCS_ED25519)?;
-        let signing_key = ed25519_dalek::SigningKey::from_pkcs8_der(&key_pair.serialize_der())?;
-        let verifying_key = signing_key.verifying_key();
-        Ok((signing_key, verifying_key))
+        (0..count).map(|_| generate_key_pair()).map(|p| derive_private_public_keys(&p)).collect()
     }
 }

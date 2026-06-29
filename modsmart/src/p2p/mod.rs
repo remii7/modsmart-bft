@@ -2,6 +2,3 @@
 
 pub mod peer;
 pub mod quic;
-
-#[cfg(test)]
-mod tests;

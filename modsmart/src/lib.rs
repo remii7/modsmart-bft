@@ -6,3 +6,6 @@ pub mod types;
 pub mod vpconsensus;
 
 pub(crate) mod common;
+
+#[cfg(test)]
+mod tests;
