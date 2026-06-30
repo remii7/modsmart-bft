@@ -54,36 +54,29 @@ impl QuicPeer {
 }
 
 impl Peer for QuicPeer {
-    fn send(
-        &self, to: SocketAddr, hostname: &str, data: Message,
-    ) -> Result<SendResultHandle, TaskError> {
+    fn send(&self, to: SocketAddr, hostname: &str, data: Message) -> SendResultHandle {
+        use SenderProtocol::{Connect, Send};
+
         let ep = self.endpoint.clone();
+        let tx_sender = self.tx_sender.clone();
         let hn = hostname.to_string();
-        let tx_sender_ = self.tx_sender.clone();
 
-        let (tx, rx) = oneshot::channel();
         tokio::spawn(async move {
-            let (tx_result, rx_result) = oneshot::channel();
-            let res = tx_sender_.send(SenderProtocol::Connect { to, hn, ep, tx_result }).await;
-            if res.is_err() || rx_result.await.is_err() {
-                let _ = tx.send(Err(TaskError::from(ConnectionError(to))));
-                return;
-            }
+            let signal_actor = async move |msg, rx_result| -> Result<(), TaskError> {
+                let () = tx_sender.send(msg).await?;
+                rx_result.await?
+            };
 
-            let (tx_result, rx_result) = oneshot::channel();
-            let res = tx_sender_.send(SenderProtocol::Send { to, data, tx_result }).await;
-            if res.is_ok()
-                && let Ok(Ok(())) = rx_result.await
-            {
-                let _ = tx.send(Ok(()));
-                return;
+            let (tx, rx) = oneshot::channel();
+            if let e @ Err(_) = signal_actor(Connect { to, hn, ep, tx_result: tx }, rx).await {
+                return e
             }
-            let _ = tx.send(Err(TaskError::from(SendError(to))));
-        });
-
-        Ok(Box::pin(
-            async move { rx.await.unwrap_or_else(|_| Err(TaskError::from(SendError(to)))) },
-        ))
+            let (tx, rx) = oneshot::channel();
+            if let e @ Err(_) = signal_actor(Send { to, data, tx_result: tx }, rx).await {
+                return e
+            }
+            Ok(())
+        })
     }
 
     fn broadcast(
@@ -167,7 +160,7 @@ impl SenderActor {
             stream.finish()?;
             Ok(())
         } else {
-            Err(TaskError::from(ConnectionError(to)))
+            Err(TaskError::from(SendError(to)))
         }
     }
 }
@@ -239,8 +232,8 @@ mod tests {
         let (_, peer1) = local_peer(&certs, 0).unwrap();
         let other = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 6000);
 
-        let res = peer1.send(other, HOSTNAME, TEST_STRING.as_bytes().to_vec()).unwrap();
-        assert!(res.await.is_err());
+        let res = peer1.send(other, HOSTNAME, TEST_STRING.as_bytes().to_vec());
+        assert!(res.await.unwrap().is_err());
     }
 
     #[tokio::test]
@@ -250,8 +243,8 @@ mod tests {
         let (_, peer1) = local_peer_with_port(5000, &cert_set1, 0).unwrap();
         let (_, peer2) = local_peer_with_port(5001, &cert_set2, 0).unwrap();
 
-        let res = peer1.send(peer2.address(), HOSTNAME, TEST_STRING.as_bytes().to_vec()).unwrap();
-        assert!(res.await.is_err());
+        let res = peer1.send(peer2.address(), HOSTNAME, TEST_STRING.as_bytes().to_vec());
+        assert!(res.await.unwrap().is_err());
     }
 
     #[tokio::test]
@@ -261,8 +254,7 @@ mod tests {
         let (mut rx2, peer2) = local_peer(&certs, 1).unwrap();
 
         tokio::task::yield_now().await;
-        let _ =
-            peer1.send(peer2.address(), HOSTNAME, TEST_STRING.as_bytes().to_vec()).unwrap().await;
+        let _ = peer1.send(peer2.address(), HOSTNAME, TEST_STRING.as_bytes().to_vec()).await;
         assert_eq!(String::from_utf8(rx2.recv().await.unwrap().data).unwrap(), TEST_STRING);
     }
 
@@ -274,7 +266,7 @@ mod tests {
 
         let results = peer1.broadcast(&[other], HOSTNAME, TEST_STRING.as_bytes().to_vec());
         for r in results {
-            assert!(r.unwrap().await.is_err());
+            assert!(r.await.unwrap().is_err());
         }
     }
 
@@ -288,7 +280,7 @@ mod tests {
         let to = [peer2.address()];
         let results = peer1.broadcast(&to, HOSTNAME, TEST_STRING.as_bytes().to_vec());
         for r in results {
-            assert!(r.unwrap().await.is_err());
+            assert!(r.await.unwrap().is_err());
         }
     }
 
@@ -302,7 +294,7 @@ mod tests {
 
         let results = peer1.broadcast(&addrs, HOSTNAME, TEST_STRING.as_bytes().to_vec());
         for r in results {
-            assert!(r.unwrap().await.is_ok());
+            assert!(r.await.unwrap().is_ok());
         }
         assert_eq!(String::from_utf8(rx2.recv().await.unwrap().data).unwrap(), TEST_STRING);
         assert_eq!(String::from_utf8(rx3.recv().await.unwrap().data).unwrap(), TEST_STRING);

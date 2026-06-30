@@ -1,29 +1,25 @@
 use core::fmt;
-use std::{error::Error, net::SocketAddr, pin::Pin};
+use std::{error::Error, net::SocketAddr};
 
 #[cfg(test)]
 use mockall::automock;
+use tokio::task::JoinHandle;
 
 /// P2P network node that can send and receive messages.
 #[cfg_attr(test, automock)]
 pub trait Peer {
-    /// Sends a message to the given peer.
-    /// `await` once to start sending, then optionally await on the returned
-    /// `SendResultHandle` to check for delivery errors.
+    /// Makes a non-blocking attempt at connecting to the given peer and send it a message.
+    /// Returns a [`JoinHandle`] that can optionally be awaited to check for errors.
     ///
     /// # Errors
     ///
-    /// This function will return an error if communication is impossible (e.g.
-    /// no connection can be established with the given recipient). The result
-    /// of `SendResultHandle` depends on the underlying transport protocol.
-    fn send(
-        &self, to: SocketAddr, hostname: &str, msg: Message,
-    ) -> Result<SendResultHandle, TaskError>;
+    /// This function will return an error if it's not possible to establish a connection to the
+    /// given peer or if the message cannot be sent for reasons that depend on the underlying
+    /// transport protocol.
+    fn send(&self, to: SocketAddr, hostname: &str, msg: Message) -> SendResultHandle;
 
-    /// Broadcasts the given message to all peers with which a connection has
-    /// been established via `connect`.
-    /// Returns a list of [`SendResultHandle`], one for each given peer, that can then be checked
-    /// for errors.
+    /// Makes a non-blocking attempt at connecting to each of the given peers and send them a message.
+    /// Returns a list of [`JoinHandle`]s that can optionally be awaited to check for errors.
     fn broadcast(
         &self, peers: &[SocketAddr], hostname: &str, data: Message,
     ) -> BroadcastResultHandle;
@@ -38,8 +34,8 @@ pub struct MessageWithSource {
 }
 
 pub type Message = Vec<u8>;
-pub type SendResultHandle = Pin<Box<dyn Future<Output = Result<(), TaskError>> + Send>>;
-pub type BroadcastResultHandle = Vec<Result<SendResultHandle, TaskError>>;
+pub type SendResultHandle = JoinHandle<Result<(), TaskError>>;
+pub type BroadcastResultHandle = Vec<SendResultHandle>;
 
 pub type TaskError = Box<dyn Error + Send + Sync>;
 

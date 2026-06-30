@@ -160,7 +160,7 @@ impl<TState: State, TPeer: Peer, TCons: VPConsensus> Replica<TState, TPeer, TCon
             self.to_order.remove(&request.id);
             let result = self.state.execute(&request.command);
             if let Some(reply) = serialize(&Reply { sequence: request.sequence, result }) {
-                let _ = self.client_front.0.send(*client_id, &self.config.hostname, reply);
+                let _ = self.client_front.0.send(*client_id, &self.config.hostname, reply).await;
             }
         }
         self.decision_log.insert(decision);
@@ -201,8 +201,12 @@ impl<TState: State, TPeer: Peer, TCons: VPConsensus> Replica<TState, TPeer, TCon
         }
         self.timer.cancel_all(self.to_order.keys().collect()).await;
         let stop_message = ReplicaMessage::Stop(self.regency.next(), timed_out.clone());
-        if let Some(stop) = serialize(&stop_message) {
-            self.replica_front.0.broadcast(self.trust.endpoints(), &self.config.hostname, stop);
+        if let Some(stop_message) = serialize(&stop_message) {
+            self.replica_front.0.broadcast(
+                self.trust.endpoints(),
+                &self.config.hostname,
+                stop_message,
+            );
         }
     }
 
@@ -256,7 +260,7 @@ impl<TState: State, TPeer: Peer, TCons: VPConsensus> Replica<TState, TPeer, TCon
             self.timer.start_first(*request_id).await;
         }
         if let Some(data) = serialize(&ReplicaMessage::StopData(reg, self.decision_log.clone())) {
-            let _ = self.replica_front.0.send(self.leader_addr(), &self.config.hostname, data);
+            self.replica_front.0.send(self.leader_addr(), &self.config.hostname, data);
         }
     }
 
@@ -390,7 +394,7 @@ mod tests {
             .replica_front
             .0
             .expect_send()
-            .return_once(|_, _, _| Ok(Box::pin(async move { Ok(()) })));
+            .return_once(|_, _, _| tokio::spawn(async { Ok(()) }));
         // Executed once upon reaching the StopData quorum
         fixture.replica.replica_front.0.expect_broadcast().return_once(|_, _, _| vec![]);
         // VP-Decide executed once at the end
@@ -399,7 +403,7 @@ mod tests {
             .client_front
             .0
             .expect_send()
-            .return_once(|_, _, _| Ok(Box::pin(async move { Ok(()) })));
+            .return_once(|_, _, _| tokio::spawn(async { Ok(()) }));
         let _ = fixture.replica.regency.start_change();
         let next_regency = fixture.replica.regency.next();
 
@@ -443,7 +447,7 @@ mod tests {
             .replica_front
             .0
             .expect_send()
-            .return_once(|_, _, _| Ok(Box::pin(async move { Ok(()) })));
+            .return_once(|_, _, _| tokio::spawn(async { Ok(()) }));
         // Executed once upon reaching the StopData quorum
         fixture.replica.replica_front.0.expect_broadcast().return_once(|_, _, _| vec![]);
         // VP-Decide should never be triggered if Sync gets rejected
@@ -504,7 +508,7 @@ mod tests {
             .replica_front
             .0
             .expect_send()
-            .return_once(|_, _, _| Ok(Box::pin(async move { Ok(()) })));
+            .return_once(|_, _, _| tokio::spawn(async { Ok(()) }));
         // Should never be executed when rejecting StopData
         fixture.replica.replica_front.0.expect_broadcast().never();
         let _ = fixture.replica.regency.start_change();
@@ -555,7 +559,7 @@ mod tests {
             .replica_front
             .0
             .expect_send()
-            .return_once(|_, _, _| Ok(Box::pin(async move { Ok(()) })));
+            .return_once(|_, _, _| tokio::spawn(async { Ok(()) }));
         // Should never be executed when rejecting StopData
         fixture.replica.replica_front.0.expect_broadcast().never();
         let _ = fixture.replica.regency.start_change();
@@ -596,7 +600,7 @@ mod tests {
             .replica_front
             .0
             .expect_send()
-            .return_once(|_, _, _| Ok(Box::pin(async move { Ok(()) })));
+            .return_once(|_, _, _| tokio::spawn(async { Ok(()) }));
         // Should never be executed when rejecting StopData
         fixture.replica.replica_front.0.expect_broadcast().never();
         let _ = fixture.replica.regency.start_change();
@@ -637,7 +641,7 @@ mod tests {
                 _ => panic!("Should not be reachable"),
             }
 
-            Ok(Box::pin(async move { Ok(()) }))
+            tokio::spawn(async { Ok(()) })
         });
         // Go straight to the synchronization phase
         let _ = fixture.replica.regency.start_change();
@@ -834,7 +838,7 @@ mod tests {
                     let _ = tx.send(res).await;
                 });
 
-                Ok(Box::pin(async move { Ok(()) }))
+                tokio::spawn(async { Ok(()) })
             },
         );
 

@@ -146,7 +146,7 @@ mod tests {
         let _ = env_logger::builder().filter_level(log::LevelFilter::Info).is_test(true).try_init();
 
         let mut replica_front = MockPeer::new();
-        replica_front.expect_send().returning(|_, _, _| Ok(Box::pin(async move { Ok(()) })));
+        replica_front.expect_send().returning(|_, _, _| tokio::spawn(async { Ok(()) }));
         replica_front.expect_broadcast().returning(|_, _, _| vec![]);
         // Supply fake addresses so that the client knows how many replies it has to wait for
         let replica_ids: Vec<ReplicaAddr> = (0..replica_count)
