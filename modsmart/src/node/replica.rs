@@ -160,7 +160,7 @@ impl<TState: State, TPeer: Peer, TCons: VPConsensus> Replica<TState, TPeer, TCon
             self.to_order.remove(&request.id);
             let result = self.state.execute(&request.command);
             if let Some(reply) = serialize(&Reply { sequence: request.sequence, result }) {
-                let _ = self.client_front.0.send(*client_id, &self.config.hostname, reply).await;
+                let _ = self.client_front.0.send(*client_id, &self.config.hostname, reply);
             }
         }
         self.decision_log.insert(decision);
@@ -177,11 +177,7 @@ impl<TState: State, TPeer: Peer, TCons: VPConsensus> Replica<TState, TPeer, TCon
         let Some(msg) = serialize(&ReplicaMessage::Forwarded(to_forward)) else {
             return;
         };
-        let _ = self
-            .replica_front
-            .0
-            .broadcast(self.trust.endpoints(), &self.config.hostname, msg)
-            .await;
+        self.replica_front.0.broadcast(self.trust.endpoints(), &self.config.hostname, msg);
         for id in timeouts.iter() {
             self.timer.start_second(*id).await;
         }
@@ -205,12 +201,8 @@ impl<TState: State, TPeer: Peer, TCons: VPConsensus> Replica<TState, TPeer, TCon
         }
         self.timer.cancel_all(self.to_order.keys().collect()).await;
         let stop_message = ReplicaMessage::Stop(self.regency.next(), timed_out.clone());
-        if let Some(stop_message) = serialize(&stop_message) {
-            let _ = self
-                .replica_front
-                .0
-                .broadcast(self.trust.endpoints(), &self.config.hostname, stop_message)
-                .await;
+        if let Some(stop) = serialize(&stop_message) {
+            self.replica_front.0.broadcast(self.trust.endpoints(), &self.config.hostname, stop);
         }
     }
 
@@ -230,7 +222,7 @@ impl<TState: State, TPeer: Peer, TCons: VPConsensus> Replica<TState, TPeer, TCon
                 self.handle_stop(regency, requests, msg.source).await;
             }
             ReplicaMessage::StopData(regency, log) => {
-                self.handle_stopdata(regency, log, msg.source).await;
+                self.handle_stopdata(regency, log, msg.source);
             }
             ReplicaMessage::Sync(regency, logs) => {
                 self.handle_sync(regency, logs, msg.source).await;
@@ -264,14 +256,11 @@ impl<TState: State, TPeer: Peer, TCons: VPConsensus> Replica<TState, TPeer, TCon
             self.timer.start_first(*request_id).await;
         }
         if let Some(data) = serialize(&ReplicaMessage::StopData(reg, self.decision_log.clone())) {
-            let _ =
-                self.replica_front.0.send(self.leader_addr(), &self.config.hostname, data).await;
+            let _ = self.replica_front.0.send(self.leader_addr(), &self.config.hostname, data);
         }
     }
 
-    async fn handle_stopdata(
-        &mut self, regency: RegencyNumber, log: DecisionLog, replica: ReplicaAddr,
-    ) {
+    fn handle_stopdata(&mut self, regency: RegencyNumber, log: DecisionLog, replica: ReplicaAddr) {
         let to_sync = match self.regency.add_stopdata_log_if_valid(regency, log, replica, |l| {
             l.has_no_gaps() && l.all_valid(|r| self.trust.public_key(r))
         }) {
@@ -291,11 +280,7 @@ impl<TState: State, TPeer: Peer, TCons: VPConsensus> Replica<TState, TPeer, TCon
             Ok(Some(res)) => res,
         };
         if let Some(sync_msg) = serialize(&ReplicaMessage::Sync(regency, to_sync)) {
-            let _ = self
-                .replica_front
-                .0
-                .broadcast(self.trust.endpoints(), &self.config.hostname, sync_msg)
-                .await;
+            self.replica_front.0.broadcast(self.trust.endpoints(), &self.config.hostname, sync_msg);
         }
     }
 
@@ -367,10 +352,7 @@ mod tests {
         net::{IpAddr, Ipv4Addr, SocketAddr},
         time::Duration,
     };
-    use tokio::{
-        sync::{mpsc, oneshot},
-        time::timeout,
-    };
+    use tokio::{sync::mpsc, time::timeout};
 
     use crate::{
         node::{
@@ -403,17 +385,21 @@ mod tests {
         let mut fixture = Fixture::new(MY_ID, REPLICA_ID_COUNT, default_config());
 
         // Executed once upon reaching the second Stop quorum
-        fixture.replica.replica_front.0.expect_send().return_once(|_, _, _| {
-            let (_, rx) = oneshot::channel();
-            Ok(rx)
-        });
+        fixture
+            .replica
+            .replica_front
+            .0
+            .expect_send()
+            .return_once(|_, _, _| Ok(Box::pin(async move { Ok(()) })));
         // Executed once upon reaching the StopData quorum
         fixture.replica.replica_front.0.expect_broadcast().return_once(|_, _, _| vec![]);
         // VP-Decide executed once at the end
-        fixture.replica.client_front.0.expect_send().return_once(|_, _, _| {
-            let (_, rx) = oneshot::channel();
-            Ok(rx)
-        });
+        fixture
+            .replica
+            .client_front
+            .0
+            .expect_send()
+            .return_once(|_, _, _| Ok(Box::pin(async move { Ok(()) })));
         let _ = fixture.replica.regency.start_change();
         let next_regency = fixture.replica.regency.next();
 
@@ -452,10 +438,12 @@ mod tests {
         let mut fixture = Fixture::new(MY_ID, REPLICA_ID_COUNT, default_config());
 
         // Executed once upon reaching the Stop quorum
-        fixture.replica.replica_front.0.expect_send().return_once(|_, _, _| {
-            let (_, rx) = oneshot::channel();
-            Ok(rx)
-        });
+        fixture
+            .replica
+            .replica_front
+            .0
+            .expect_send()
+            .return_once(|_, _, _| Ok(Box::pin(async move { Ok(()) })));
         // Executed once upon reaching the StopData quorum
         fixture.replica.replica_front.0.expect_broadcast().return_once(|_, _, _| vec![]);
         // VP-Decide should never be triggered if Sync gets rejected
@@ -511,10 +499,12 @@ mod tests {
         let signer = fixture.signer;
 
         // Executed once upon reaching the quorum
-        fixture.replica.replica_front.0.expect_send().return_once(|_, _, _| {
-            let (_, rx) = oneshot::channel();
-            Ok(rx)
-        });
+        fixture
+            .replica
+            .replica_front
+            .0
+            .expect_send()
+            .return_once(|_, _, _| Ok(Box::pin(async move { Ok(()) })));
         // Should never be executed when rejecting StopData
         fixture.replica.replica_front.0.expect_broadcast().never();
         let _ = fixture.replica.regency.start_change();
@@ -560,10 +550,12 @@ mod tests {
         let mut fixture = Fixture::new(MY_ID, REPLICA_ID_COUNT, default_config());
 
         // Executed once upon reaching the quorum
-        fixture.replica.replica_front.0.expect_send().return_once(|_, _, _| {
-            let (_, rx) = oneshot::channel();
-            Ok(rx)
-        });
+        fixture
+            .replica
+            .replica_front
+            .0
+            .expect_send()
+            .return_once(|_, _, _| Ok(Box::pin(async move { Ok(()) })));
         // Should never be executed when rejecting StopData
         fixture.replica.replica_front.0.expect_broadcast().never();
         let _ = fixture.replica.regency.start_change();
@@ -599,10 +591,12 @@ mod tests {
         let source = fixture.replica_ids[MY_ID].0;
 
         // Executed once upon reaching the quorum
-        fixture.replica.replica_front.0.expect_send().return_once(|_, _, _| {
-            let (_, rx) = oneshot::channel();
-            Ok(rx)
-        });
+        fixture
+            .replica
+            .replica_front
+            .0
+            .expect_send()
+            .return_once(|_, _, _| Ok(Box::pin(async move { Ok(()) })));
         // Should never be executed when rejecting StopData
         fixture.replica.replica_front.0.expect_broadcast().never();
         let _ = fixture.replica.regency.start_change();
@@ -643,8 +637,7 @@ mod tests {
                 _ => panic!("Should not be reachable"),
             }
 
-            let (_, rx) = oneshot::channel();
-            Ok(rx)
+            Ok(Box::pin(async move { Ok(()) }))
         });
         // Go straight to the synchronization phase
         let _ = fixture.replica.regency.start_change();
@@ -841,8 +834,7 @@ mod tests {
                     let _ = tx.send(res).await;
                 });
 
-                let (_, rx) = oneshot::channel();
-                Ok(rx)
+                Ok(Box::pin(async move { Ok(()) }))
             },
         );
 

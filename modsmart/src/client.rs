@@ -45,8 +45,7 @@ impl<P: Peer> Client<P> {
         let request = serde_bare::to_vec(&Request::new(self.next_sequence, command))?;
         // TODO Retry on error
         log::info!("Broadcasting to {} replicas (seq {})", self.replicas.len(), self.next_sequence);
-        let _ =
-            self.replica_front.0.broadcast(&self.replicas, &self.hostname, request.clone()).await;
+        self.replica_front.0.broadcast(&self.replicas, &self.hostname, request.clone());
 
         let mut replies = HashSet::<(Reply, ReplicaAddr)>::new();
         while !self.has_enough_replies(&replies)
@@ -89,7 +88,7 @@ mod tests {
         net::{IpAddr, Ipv4Addr},
         time::Duration,
     };
-    use tokio::sync::{mpsc, oneshot};
+    use tokio::sync::mpsc;
 
     use crate::{
         client::{Client, Reply},
@@ -147,10 +146,7 @@ mod tests {
         let _ = env_logger::builder().filter_level(log::LevelFilter::Info).is_test(true).try_init();
 
         let mut replica_front = MockPeer::new();
-        replica_front.expect_send().returning(|_, _, _| {
-            let (_, rx) = oneshot::channel();
-            Ok(rx)
-        });
+        replica_front.expect_send().returning(|_, _, _| Ok(Box::pin(async move { Ok(()) })));
         replica_front.expect_broadcast().returning(|_, _, _| vec![]);
         // Supply fake addresses so that the client knows how many replies it has to wait for
         let replica_ids: Vec<ReplicaAddr> = (0..replica_count)

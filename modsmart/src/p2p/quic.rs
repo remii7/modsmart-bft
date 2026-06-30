@@ -1,19 +1,18 @@
 use crate::p2p::peer::{
-    ConnectionError, Message, MessageWithSource, Peer, SendResultHandle, TaskError,
+    BroadcastResultHandle, ConnectionError, Message, MessageWithSource, Peer, SendResultHandle,
+    TaskError,
 };
-use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use std::{error::Error, net::SocketAddr, sync::Arc};
 
-use async_trait::async_trait;
 use tokio::sync::mpsc::error::SendError;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
 const QUINN_RECV_BOUND: usize = 64 * 1024;
 const PEER_CHANNEL_BUFFER: usize = 64;
-const CONNECTION_TIMEOUT: Duration = Duration::from_secs(1);
+const CONNECTION_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// [`Peer`] implementation based on the QUIC protocol. Uses the `quinn` library.
 #[derive(Clone)]
@@ -54,35 +53,46 @@ impl QuicPeer {
     }
 }
 
-#[async_trait]
 impl Peer for QuicPeer {
-    async fn send(
+    fn send(
         &self, to: SocketAddr, hostname: &str, data: Message,
     ) -> Result<SendResultHandle, TaskError> {
-        timeout(CONNECTION_TIMEOUT, self.connect(to, hostname)).await??;
+        let ep = self.endpoint.clone();
+        let hn = hostname.to_string();
+        let tx_sender_ = self.tx_sender.clone();
+
         let (tx, rx) = oneshot::channel();
-        self.tx_sender.send(SenderProtocol::Send { to, data, tx_result: tx }).await?;
-        Ok(rx)
+        tokio::spawn(async move {
+            let (tx_result, rx_result) = oneshot::channel();
+            let res = tx_sender_.send(SenderProtocol::Connect { to, hn, ep, tx_result }).await;
+            if res.is_err() || rx_result.await.is_err() {
+                let _ = tx.send(Err(TaskError::from(ConnectionError(to))));
+                return;
+            }
+
+            let (tx_result, rx_result) = oneshot::channel();
+            let res = tx_sender_.send(SenderProtocol::Send { to, data, tx_result }).await;
+            if res.is_ok()
+                && let Ok(Ok(())) = rx_result.await
+            {
+                let _ = tx.send(Ok(()));
+                return;
+            }
+            let _ = tx.send(Err(TaskError::from(SendError(to))));
+        });
+
+        Ok(Box::pin(
+            async move { rx.await.unwrap_or_else(|_| Err(TaskError::from(SendError(to)))) },
+        ))
     }
 
-    async fn broadcast(
+    fn broadcast(
         &self, peers: &[SocketAddr], hostname: &str, data: Message,
-    ) -> Vec<SendResultHandle> {
+    ) -> BroadcastResultHandle {
         let mut results = Vec::with_capacity(peers.len());
         for &to in peers {
-            let (tx_result, rx_result) = oneshot::channel();
-            results.push(rx_result);
-
-            let hostname = hostname.to_string();
             let data = data.clone();
-            let self_ = self.clone();
-            tokio::spawn(async move {
-                let res = match self_.send(to, &hostname, data).await {
-                    Ok(rx) => rx.await.unwrap_or_else(|_| Err(TaskError::from(SendError(to)))),
-                    Err(_) => Err(TaskError::from(ConnectionError(to))),
-                };
-                let _ = tx_result.send(res);
-            });
+            results.push(self.send(to, hostname, data));
         }
         results
     }
@@ -92,17 +102,18 @@ impl Peer for QuicPeer {
     }
 }
 
-impl QuicPeer {
-    async fn connect(&self, remote_peer: SocketAddr, hostname: &str) -> Result<(), TaskError> {
-        let connection = self.endpoint.connect(remote_peer, hostname)?.await?;
-        self.tx_sender.send(SenderProtocol::AddPeer { addr: remote_peer, connection }).await?;
-        Ok(())
-    }
-}
-
 enum SenderProtocol {
-    AddPeer { addr: SocketAddr, connection: quinn::Connection },
-    Send { to: SocketAddr, data: Message, tx_result: oneshot::Sender<Result<(), TaskError>> },
+    Connect {
+        to: SocketAddr,
+        hn: String,
+        ep: Arc<quinn::Endpoint>,
+        tx_result: oneshot::Sender<Result<(), TaskError>>,
+    },
+    Send {
+        to: SocketAddr,
+        data: Message,
+        tx_result: oneshot::Sender<Result<(), TaskError>>,
+    },
 }
 
 struct SenderActor {
@@ -123,18 +134,30 @@ impl SenderActor {
 
     async fn handle_message(&mut self, msg: SenderProtocol) {
         match msg {
-            SenderProtocol::AddPeer { addr, connection: new_conn } => {
-                if let Entry::Vacant(e) = self.connections.entry(addr) {
-                    e.insert(new_conn);
-                } else {
-                    new_conn.close(quinn::VarInt::from_u32(1), b"Already established");
+            SenderProtocol::Connect { to, hn, ep, tx_result } => {
+                if let Some(conn) = self.connections.get(&to)
+                    && conn.close_reason().is_none()
+                {
+                    let _ = tx_result.send(Ok(()));
+                    return;
                 }
+                let Ok(conn) = self.try_connect(to, &ep, &hn).await else {
+                    let _ = tx_result.send(Err(TaskError::from(ConnectionError(to))));
+                    return;
+                };
+                self.connections.insert(to, conn);
+                let _ = tx_result.send(Ok(()));
             }
             SenderProtocol::Send { to, data, tx_result } => {
-                let res = self.try_send(to, data).await;
-                tx_result.send(res).ok();
+                let _ = tx_result.send(self.try_send(to, data).await);
             }
         }
+    }
+
+    async fn try_connect(
+        &self, to: SocketAddr, ep: &quinn::Endpoint, hn: &str,
+    ) -> Result<quinn::Connection, TaskError> {
+        Ok(timeout(CONNECTION_TIMEOUT, ep.connect(to, hn)?).await??)
     }
 
     async fn try_send(&self, to: SocketAddr, msg: Message) -> Result<(), TaskError> {
@@ -144,7 +167,7 @@ impl SenderActor {
             stream.finish()?;
             Ok(())
         } else {
-            Err(Box::new(ConnectionError(to)))
+            Err(TaskError::from(ConnectionError(to)))
         }
     }
 }
@@ -216,7 +239,8 @@ mod tests {
         let (_, peer1) = local_peer(&certs, 0).unwrap();
         let other = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 6000);
 
-        assert!(peer1.send(other, HOSTNAME, TEST_STRING.as_bytes().to_vec()).await.is_err());
+        let res = peer1.send(other, HOSTNAME, TEST_STRING.as_bytes().to_vec()).unwrap();
+        assert!(res.await.is_err());
     }
 
     #[tokio::test]
@@ -226,9 +250,8 @@ mod tests {
         let (_, peer1) = local_peer_with_port(5000, &cert_set1, 0).unwrap();
         let (_, peer2) = local_peer_with_port(5001, &cert_set2, 0).unwrap();
 
-        assert!(
-            peer1.send(peer2.address(), HOSTNAME, TEST_STRING.as_bytes().to_vec()).await.is_err()
-        );
+        let res = peer1.send(peer2.address(), HOSTNAME, TEST_STRING.as_bytes().to_vec()).unwrap();
+        assert!(res.await.is_err());
     }
 
     #[tokio::test]
@@ -238,7 +261,8 @@ mod tests {
         let (mut rx2, peer2) = local_peer(&certs, 1).unwrap();
 
         tokio::task::yield_now().await;
-        peer1.send(peer2.address(), HOSTNAME, TEST_STRING.as_bytes().to_vec()).await.unwrap();
+        let _ =
+            peer1.send(peer2.address(), HOSTNAME, TEST_STRING.as_bytes().to_vec()).unwrap().await;
         assert_eq!(String::from_utf8(rx2.recv().await.unwrap().data).unwrap(), TEST_STRING);
     }
 
@@ -248,9 +272,9 @@ mod tests {
         let (_, peer1) = local_peer(&certs, 0).unwrap();
         let other = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 6000);
 
-        let results = peer1.broadcast(&[other], HOSTNAME, TEST_STRING.as_bytes().to_vec()).await;
+        let results = peer1.broadcast(&[other], HOSTNAME, TEST_STRING.as_bytes().to_vec());
         for r in results {
-            assert!(r.await.unwrap().is_err());
+            assert!(r.unwrap().await.is_err());
         }
     }
 
@@ -262,9 +286,9 @@ mod tests {
         let (_, peer2) = local_peer_with_port(5001, &cert_set2, 0).unwrap();
 
         let to = [peer2.address()];
-        let results = peer1.broadcast(&to, HOSTNAME, TEST_STRING.as_bytes().to_vec()).await;
+        let results = peer1.broadcast(&to, HOSTNAME, TEST_STRING.as_bytes().to_vec());
         for r in results {
-            assert!(r.await.unwrap().is_err());
+            assert!(r.unwrap().await.is_err());
         }
     }
 
@@ -276,9 +300,9 @@ mod tests {
         let (mut rx3, peer3) = local_peer(&certs, 2).unwrap();
         let addrs = [peer1.address(), peer2.address(), peer3.address()];
 
-        let results = peer1.broadcast(&addrs, HOSTNAME, TEST_STRING.as_bytes().to_vec()).await;
+        let results = peer1.broadcast(&addrs, HOSTNAME, TEST_STRING.as_bytes().to_vec());
         for r in results {
-            assert!(r.await.is_ok());
+            assert!(r.unwrap().await.is_ok());
         }
         assert_eq!(String::from_utf8(rx2.recv().await.unwrap().data).unwrap(), TEST_STRING);
         assert_eq!(String::from_utf8(rx3.recv().await.unwrap().data).unwrap(), TEST_STRING);

@@ -1,15 +1,11 @@
 use core::fmt;
-use std::{error::Error, net::SocketAddr};
-
-use async_trait::async_trait;
-use tokio::sync::oneshot;
+use std::{error::Error, net::SocketAddr, pin::Pin};
 
 #[cfg(test)]
 use mockall::automock;
 
 /// P2P network node that can send and receive messages.
 #[cfg_attr(test, automock)]
-#[async_trait]
 pub trait Peer {
     /// Sends a message to the given peer.
     /// `await` once to start sending, then optionally await on the returned
@@ -20,7 +16,7 @@ pub trait Peer {
     /// This function will return an error if communication is impossible (e.g.
     /// no connection can be established with the given recipient). The result
     /// of `SendResultHandle` depends on the underlying transport protocol.
-    async fn send(
+    fn send(
         &self, to: SocketAddr, hostname: &str, msg: Message,
     ) -> Result<SendResultHandle, TaskError>;
 
@@ -28,9 +24,9 @@ pub trait Peer {
     /// been established via `connect`.
     /// Returns a list of [`SendResultHandle`], one for each given peer, that can then be checked
     /// for errors.
-    async fn broadcast(
+    fn broadcast(
         &self, peers: &[SocketAddr], hostname: &str, data: Message,
-    ) -> Vec<SendResultHandle>;
+    ) -> BroadcastResultHandle;
 
     /// Returns the local address this peer's endpoint is bound to.
     fn address(&self) -> SocketAddr;
@@ -42,7 +38,8 @@ pub struct MessageWithSource {
 }
 
 pub type Message = Vec<u8>;
-pub type SendResultHandle = oneshot::Receiver<Result<(), TaskError>>;
+pub type SendResultHandle = Pin<Box<dyn Future<Output = Result<(), TaskError>> + Send>>;
+pub type BroadcastResultHandle = Vec<Result<SendResultHandle, TaskError>>;
 
 pub type TaskError = Box<dyn Error + Send + Sync>;
 
