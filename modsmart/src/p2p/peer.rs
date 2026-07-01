@@ -8,7 +8,7 @@ use tokio::task::JoinHandle;
 /// P2P network node that can send and receive messages.
 #[cfg_attr(test, automock)]
 pub trait Peer {
-    /// Makes a non-blocking attempt at connecting to the given peer and send it a message.
+    /// Makes a non-blocking attempt at connecting to the given peer and sending it a message.
     /// Returns a [`JoinHandle`] that can optionally be awaited to check for errors.
     ///
     /// # Errors
@@ -18,7 +18,8 @@ pub trait Peer {
     /// transport protocol.
     fn send(&self, to: SocketAddr, hostname: &str, msg: Message) -> SendResultHandle;
 
-    /// Makes a non-blocking attempt at connecting to each of the given peers and send them a message.
+    /// Makes a non-blocking attempt at connecting to each of the given peers and sending them a
+    /// message.
     /// Returns a list of [`JoinHandle`]s that can optionally be awaited to check for errors.
     fn broadcast(
         &self, peers: &[SocketAddr], hostname: &str, data: Message,

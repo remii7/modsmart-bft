@@ -160,7 +160,7 @@ impl<TState: State, TPeer: Peer, TCons: VPConsensus> Replica<TState, TPeer, TCon
             self.to_order.remove(&request.id);
             let result = self.state.execute(&request.command);
             if let Some(reply) = serialize(&Reply { sequence: request.sequence, result }) {
-                let _ = self.client_front.0.send(*client_id, &self.config.hostname, reply).await;
+                self.client_front.0.send(*client_id, &self.config.hostname, reply);
             }
         }
         self.decision_log.insert(decision);

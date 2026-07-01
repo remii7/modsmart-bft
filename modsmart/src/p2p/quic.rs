@@ -254,7 +254,7 @@ mod tests {
         let (mut rx2, peer2) = local_peer(&certs, 1).unwrap();
 
         tokio::task::yield_now().await;
-        let _ = peer1.send(peer2.address(), HOSTNAME, TEST_STRING.as_bytes().to_vec()).await;
+        peer1.send(peer2.address(), HOSTNAME, TEST_STRING.as_bytes().to_vec());
         assert_eq!(String::from_utf8(rx2.recv().await.unwrap().data).unwrap(), TEST_STRING);
     }
 
