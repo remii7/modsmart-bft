@@ -5,8 +5,8 @@ use quinn::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use rcgen::{CertificateParams, KeyPair};
 
 use crate::{
-    trust::{PrivateKey, PublicKey},
-    types::FairnessPredicate,
+    crypto::{PrivateKey, PublicKey},
+    node::config::FairnessPredicate,
 };
 
 pub(crate) const HOSTNAME: &str = "localhost";
@@ -34,12 +34,10 @@ pub(crate) fn derive_certs(
     (cert_der, pkcs8)
 }
 
-pub(crate) async fn assert_task_does_not_panic(
-    handle: tokio::task::JoinHandle<()>, wait: Duration,
-) {
+pub(crate) async fn assert_task_does_not_panic(task: tokio::task::JoinHandle<()>, wait: Duration) {
     tokio::time::sleep(wait).await;
-    handle.abort();
-    match handle.await {
+    task.abort();
+    match task.await {
         Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
         _ => (),
     }

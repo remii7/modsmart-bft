@@ -5,6 +5,6 @@ pub mod config;
 pub mod replica;
 pub mod state;
 
-pub(crate) mod decision;
+pub(crate) mod log;
 pub(crate) mod regency;
 pub(crate) mod timeout;

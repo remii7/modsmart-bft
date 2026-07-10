@@ -45,12 +45,12 @@ impl TimeoutManager {
                     TimeoutProtocol::FirstTimeout(id) => {
                         let _ = tx_first_timeout.send(id).await;
                         timers_.lock().await.remove(&id);
-                        log::info!("Triggered first timeout for {id}");
+                        log::info!("Triggered first timeout for {id:?}");
                     }
                     TimeoutProtocol::SecondTimeout(id) => {
                         let _ = tx_second_timeout.send(id).await;
                         timers_.lock().await.remove(&id);
-                        log::info!("Triggered second timeout for {id}");
+                        log::info!("Triggered second timeout for {id:?}");
                     }
                 }
             }
@@ -66,7 +66,7 @@ impl TimeoutManager {
             let _ = tx.send(TimeoutProtocol::FirstTimeout(id)).await;
         })
         .await;
-        log::trace!("Started first timer for {id}");
+        log::trace!("Started first timer for {id:?}");
     }
 
     /// Starts the second timer for the given request. Does not keep track of any past timeouts.
@@ -76,14 +76,14 @@ impl TimeoutManager {
             let _ = tx.send(TimeoutProtocol::SecondTimeout(id)).await;
         })
         .await;
-        log::trace!("Started second timer for {id}");
+        log::trace!("Started second timer for {id:?}");
     }
 
     async fn start<F: Future + Send + 'static>(&mut self, id: RequestId, future: F) {
         if let Entry::Vacant(e) = self.timers.lock().await.entry(id) {
             e.insert(Timer::spawn(self.duration, future));
         } else {
-            log::warn!("A timer for request {id} already exists");
+            log::warn!("A timer for request {id:?} already exists");
         }
     }
 

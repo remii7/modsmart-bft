@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::error::Error;
 
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -7,18 +7,19 @@ pub(crate) fn derive_f(replica_count: usize) -> usize {
     (replica_count - 1) / 3
 }
 
-pub(crate) fn serialize<T: Serialize>(value: &T) -> Option<Vec<u8>> {
-    let Ok(ser) = serde_bare::to_vec(&value) else {
-        log::error!("Failed to serialize {}", std::any::type_name::<T>());
-        return None;
-    };
-    Some(ser)
+pub fn serialize<T: Serialize>(value: &T) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
+    let mut vec = Vec::new();
+    match ciborium::into_writer(value, &mut vec) {
+        Ok(()) => Ok(vec),
+        Err(e) => {
+            log::error!("Failed to serialize {}: {e}", std::any::type_name::<T>());
+            Err(Box::from(e))
+        }
+    }
 }
 
-pub(crate) fn deserialize<T: DeserializeOwned>(value: &[u8], source: SocketAddr) -> Option<T> {
-    let Ok(deser) = serde_bare::from_slice::<T>(value) else {
-        log::error!("Failed to deserialize {} from {}", std::any::type_name::<T>(), source);
-        return None;
-    };
-    Some(deser)
+pub fn deserialize<T: DeserializeOwned>(value: &[u8]) -> Result<T, Box<dyn Error + Send + Sync>> {
+    ciborium::from_reader(value)
+        .inspect_err(|e| log::error!("Failed to deserialize {}: {e}", std::any::type_name::<T>()))
+        .map_err(Box::from)
 }

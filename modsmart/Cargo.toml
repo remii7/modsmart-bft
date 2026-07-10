@@ -8,8 +8,7 @@ quinn = "0.11.9"
 tokio = { version = "1.52.3", features = ["macros", "sync", "time"] }
 tokio-util = { version = "0.7.18", features = ["rt"] }
 serde = { version = "1.0.228", features = ["derive"] }
-serde_bare = "0.5.0"
-uuid = { version = "1.23.2", features = ["serde", "v4"] }
+ciborium = "0.2.2"
 ed25519-dalek = "2.2.0"
 log = "0.4.29"
 

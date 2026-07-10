@@ -1,50 +1,12 @@
-use std::{collections::BTreeMap, error::Error};
+use std::collections::BTreeMap;
 
-use ed25519_dalek::{Signer, Verifier};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    trust::{PrivateKey, PublicKey, Signature},
-    types::{ClientAddr, ConsensusInstance, ReplicaId, Request},
+    crypto::{PublicKey, Verifiable},
+    types::{ConsensusInstance, ReplicaId},
+    vpconsensus::Decision,
 };
-
-/// Models a decision made by the VP-Consensus module following a proposal by a replica.
-#[derive(Serialize, Deserialize, Clone)]
-pub struct Decision {
-    pub(crate) replica: usize,
-    pub(crate) value: Vec<(Request, ClientAddr)>,
-    pub(crate) instance: ConsensusInstance,
-    proof: Vec<u8>,
-}
-
-impl Decision {
-    #[must_use]
-    /// Creates a new `Decision` and generates proof with the given private key.
-    pub fn new(
-        replica: usize, value: Vec<(Request, ClientAddr)>, instance: ConsensusInstance,
-        signer: &PrivateKey,
-    ) -> Self {
-        let to_sign = Self::prepare(replica, &value, instance).unwrap();
-        let proof = signer.sign(&to_sign).to_vec();
-        Self { replica, value, instance, proof }
-    }
-
-    /// Checks the proof of this Decision against the given public key.
-    pub fn verify(&self, public_key: &PublicKey) -> Result<(), Box<dyn Error>> {
-        let to_verify = Self::prepare(self.replica, &self.value, self.instance)?;
-        let signature = Signature::from_slice(&self.proof)?;
-        Ok(public_key.verify(&to_verify, &signature)?)
-    }
-
-    fn prepare(
-        replica: usize, value: &[(Request, ClientAddr)], instance: ConsensusInstance,
-    ) -> Result<Vec<u8>, Box<dyn Error>> {
-        let mut msg = serde_bare::to_vec(&replica)?;
-        serde_bare::to_writer(&mut msg, value)?;
-        serde_bare::to_writer(&mut msg, &instance)?;
-        Ok(msg)
-    }
-}
 
 type LogType = BTreeMap<ConsensusInstance, Decision>;
 
