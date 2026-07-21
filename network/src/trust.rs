@@ -1,9 +1,10 @@
 use std::net::SocketAddr;
 
-use crate::{crypto::PublicKey, p2p::peer::Contact};
+use crate::{crypto::pk::PublicKey, p2p::peer::Contact};
 
 /// Set of trusted nodes that carries both their addresses and their public keys for signature
 /// verification.
+#[derive(Clone)]
 pub struct Trusted {
     contacts: Vec<Contact>,
     keys: Vec<PublicKey>,

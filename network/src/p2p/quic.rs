@@ -1,6 +1,8 @@
+use crate::crypto::pk::{CertificateDer, PrivateKey};
 use crate::p2p::peer::{
     BroadcastResultHandle, ConnectionError, Contact, Message, Peer, SendResultHandle, TaskError,
 };
+
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use std::{error::Error, net::SocketAddr, sync::Arc};
@@ -12,6 +14,9 @@ use tokio::time::timeout;
 const QUINN_RECV_BOUND: usize = 64 * 1024;
 const PEER_CHANNEL_BUFFER: usize = 64;
 const CONNECTION_TIMEOUT: Duration = Duration::from_millis(500);
+
+pub use quinn::ClientConfig;
+pub use quinn::ServerConfig;
 
 /// [`Peer`] implementation based on the QUIC protocol. Uses the `quinn` library.
 pub struct QuicPeer {
@@ -32,16 +37,15 @@ impl QuicPeer {
     ///
     /// This function will return an error if the [`quinn::Endpoint`] configuration fails.
     pub fn new(
-        bind_addr: SocketAddr, server_config: quinn::ServerConfig,
-        client_config: quinn::ClientConfig,
+        bind_addr: SocketAddr, server_config: ServerConfig, client_config: ClientConfig,
     ) -> Result<Self, Box<dyn Error>> {
-        let (tx_sender, rx_sender) = mpsc::channel(PEER_CHANNEL_BUFFER);
         let mut endpoint = quinn::Endpoint::server(server_config, bind_addr)?;
         endpoint.set_default_client_config(client_config);
-        let endpoint = Arc::new(endpoint);
 
-        let ep = endpoint.clone();
         let (tx_handle, rx_handle) = mpsc::channel(PEER_CHANNEL_BUFFER);
+        let (tx_sender, rx_sender) = mpsc::channel(PEER_CHANNEL_BUFFER);
+        let endpoint = Arc::new(endpoint);
+        let ep = endpoint.clone();
         tokio::spawn(async move {
             ReceiverActor::new(tx_handle, ep).run().await;
         });
@@ -50,6 +54,20 @@ impl QuicPeer {
         });
 
         Ok(QuicPeer { addr: bind_addr, endpoint, tx_sender, rx_handle })
+    }
+
+    /// Creates a peer identified by a self-signed certificate `own_cert` and that will trust a
+    /// fixed set of remote peers with certificates `certs`. Calls [`QuicPeer::new`].
+    ///
+    /// # Errors
+    ///
+    /// This function will return an error if the [`quinn::Endpoint`] configuration fails.
+    pub fn with_single_cert_configs(
+        bind_addr: SocketAddr, certs: &[CertificateDer<'static>], key: &PrivateKey,
+        own_cert: &CertificateDer<'static>,
+    ) -> Result<Self, Box<dyn Error>> {
+        let (server_config, client_config) = util::single_cert_configs(certs, key, own_cert)?;
+        Self::new(bind_addr, server_config, client_config)
     }
 }
 
@@ -150,9 +168,9 @@ impl SenderActor {
     }
 
     async fn try_connect(
-        &self, to: SocketAddr, ep: &quinn::Endpoint, hn: &str,
+        &self, to: SocketAddr, ep: &quinn::Endpoint, hostname: &str,
     ) -> Result<quinn::Connection, TaskError> {
-        Ok(timeout(CONNECTION_TIMEOUT, ep.connect(to, hn)?).await??)
+        Ok(timeout(CONNECTION_TIMEOUT, ep.connect(to, hostname)?).await??)
     }
 
     async fn try_send(&self, to: SocketAddr, msg: &[u8]) -> Result<(), TaskError> {
@@ -218,21 +236,49 @@ impl ReceiverActor {
     }
 }
 
+mod util {
+    use std::{error::Error, sync::Arc};
+
+    use crate::crypto::pk::{CertificateDer, PrivateKey, PrivatePkcs8KeyDer};
+    use ed25519_dalek::pkcs8::EncodePrivateKey;
+    use quinn::rustls::{self, pki_types::PrivateKeyDer};
+
+    use crate::p2p::quic::{ClientConfig, ServerConfig};
+
+    /// Generates a single-cert [`ServerConfig`] and a [`ClientConfig`] trusting the given certificates.
+    pub fn single_cert_configs(
+        certs: &[CertificateDer<'static>], key: &PrivateKey, own_cert: &CertificateDer<'static>,
+    ) -> Result<(ServerConfig, ClientConfig), Box<dyn Error>> {
+        let roots = {
+            let mut roots = rustls::RootCertStore::empty();
+            for cert in certs {
+                let _ = roots.add(cert.clone());
+            }
+            roots
+        };
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            key.0.to_pkcs8_der()?.as_bytes().to_owned(),
+        ));
+        let server_config = ServerConfig::with_single_cert(vec![own_cert.clone()], key_der)?;
+        let client_config = ClientConfig::with_root_certificates(Arc::new(roots))?;
+
+        Ok((server_config, client_config))
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use crate::{
-        p2p::{
-            peer::{Contact, Peer},
-            quic::tests::helpers::*,
-        },
-        tests::common::HOSTNAME,
+    use crate::p2p::{
+        peer::{Contact, Peer},
+        quic::tests::helpers::*,
     };
 
+    const HOSTNAME: &str = "localhost";
     const TEST_STRING: &str = "test";
 
     #[tokio::test]
     async fn send_fails_if_peer_is_unavailable() {
-        let certs = generate_certs(2);
+        let certs = generate_cert_key_pairs(2);
         let peer1 = local_peer(&certs, 0).unwrap();
         let other = Contact::new("127.0.0.1:6000".parse().unwrap(), HOSTNAME.to_string());
 
@@ -242,8 +288,8 @@ mod tests {
 
     #[tokio::test]
     async fn send_fails_if_peer_certificate_is_unknown() {
-        let cert_set1 = generate_certs(1);
-        let cert_set2 = generate_certs(1);
+        let cert_set1 = generate_cert_key_pairs(1);
+        let cert_set2 = generate_cert_key_pairs(1);
         let peer1 = local_peer_with_port(5000, &cert_set1, 0).unwrap();
         let peer2 = local_peer_with_port(5001, &cert_set2, 0).unwrap();
         let peer2_contact = Contact::new(peer2.address(), HOSTNAME.to_string());
@@ -254,7 +300,7 @@ mod tests {
 
     #[tokio::test]
     async fn send_to_live_peer() {
-        let certs = generate_certs(2);
+        let certs = generate_cert_key_pairs(2);
         let peer1 = local_peer(&certs, 0).unwrap();
         let mut peer2 = local_peer(&certs, 1).unwrap();
         let peer2_contact = Contact::new(peer2.address(), HOSTNAME.to_string());
@@ -266,7 +312,7 @@ mod tests {
 
     #[tokio::test]
     async fn broadcast_fails_if_peers_are_unavailable() {
-        let certs = generate_certs(2);
+        let certs = generate_cert_key_pairs(2);
         let peer1 = local_peer(&certs, 0).unwrap();
         let other = Contact::new("127.0.0.1:6000".parse().unwrap(), HOSTNAME.to_string());
 
@@ -278,8 +324,8 @@ mod tests {
 
     #[tokio::test]
     async fn broadcast_fails_if_certificates_are_unknown() {
-        let cert_set1 = generate_certs(1);
-        let cert_set2 = generate_certs(1);
+        let cert_set1 = generate_cert_key_pairs(1);
+        let cert_set2 = generate_cert_key_pairs(1);
         let peer1 = local_peer_with_port(5000, &cert_set1, 0).unwrap();
         let peer2 = local_peer_with_port(5001, &cert_set2, 0).unwrap();
 
@@ -292,8 +338,9 @@ mod tests {
 
     #[tokio::test]
     async fn broadcast_to_live_peers() {
-        let certs = generate_certs(3);
-        let mut peers = (0..=2).map(|id| local_peer(&certs, id).unwrap()).collect::<Vec<_>>();
+        let certs_keys = generate_cert_key_pairs(3);
+
+        let mut peers: Vec<_> = (0..=2).map(|id| local_peer(&certs_keys, id).unwrap()).collect();
         let contacts: Vec<Contact> =
             peers.iter().map(|p| Contact::new(p.address(), HOSTNAME.to_string())).collect();
         let [peer1, peer2, peer3] = peers.as_mut_slice() else { panic!() };
@@ -310,55 +357,43 @@ mod tests {
         use std::{
             error::Error,
             net::{IpAddr, Ipv4Addr, SocketAddr},
-            sync::Arc,
-        };
-
-        use quinn::rustls::{
-            self,
-            pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
         };
 
         use crate::{
-            p2p::{peer::Peer, quic::QuicPeer},
-            tests::common::{derive_certs, generate_key_pair},
+            crypto::{
+                keygen::{derive_private_public_keys, generate_key_pair, self_signed_cert},
+                pk::{CertificateDer, PrivateKey},
+            },
+            p2p::quic::tests::HOSTNAME,
         };
+
+        use crate::p2p::{peer::Peer, quic::QuicPeer};
 
         const HOST: Ipv4Addr = Ipv4Addr::LOCALHOST;
         const BASE_PORT: u16 = 5000;
 
-        pub(crate) fn generate_certs(
-            count: usize,
-        ) -> Vec<(CertificateDer<'static>, PrivatePkcs8KeyDer<'static>)> {
-            (0..count).map(|_| generate_key_pair()).map(|p| derive_certs(&p)).collect()
+        pub(crate) fn generate_cert_key_pairs(
+            n: usize,
+        ) -> Vec<(CertificateDer<'static>, PrivateKey)> {
+            (0..n)
+                .map(|_| generate_key_pair())
+                .map(|p| (self_signed_cert(&p, HOSTNAME), derive_private_public_keys(&p).0))
+                .collect()
         }
 
         pub(crate) fn local_peer(
-            certs: &Vec<(CertificateDer<'static>, PrivatePkcs8KeyDer<'static>)>, idx: usize,
+            certs: &Vec<(CertificateDer<'static>, PrivateKey)>, idx: usize,
         ) -> Result<impl Peer, Box<dyn Error>> {
             local_peer_with_port(BASE_PORT + idx as u16, certs, idx)
         }
 
         pub(crate) fn local_peer_with_port(
-            port: u16, certs: &Vec<(CertificateDer<'static>, PrivatePkcs8KeyDer<'static>)>,
-            idx: usize,
+            port: u16, certs: &Vec<(CertificateDer<'static>, PrivateKey)>, idx: usize,
         ) -> Result<impl Peer, Box<dyn Error>> {
             let addr = SocketAddr::new(IpAddr::V4(HOST), port);
-            let roots = {
-                let mut out = rustls::RootCertStore::empty();
-                for (cert, _) in certs {
-                    let _ = out.add(cert.clone());
-                }
-                out
-            };
-            let server_config = quinn::ServerConfig::with_single_cert(
-                vec![certs[idx].0.clone()],
-                PrivateKeyDer::from(certs[idx].1.clone_key()),
-            )
-            .unwrap();
-            let client_config =
-                quinn::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
-
-            QuicPeer::new(addr, server_config, client_config)
+            let (my_cert, my_key) = &certs[idx];
+            let certs_only: Vec<_> = certs.iter().map(|p| p.0.clone()).collect();
+            QuicPeer::with_single_cert_configs(addr, &certs_only, my_key, my_cert)
         }
     }
 }

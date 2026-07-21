@@ -1,71 +1,69 @@
 use std::error::Error;
 
-use crate::{
-    crypto::{PrivateKey, PublicKey, Signature, Verifiable},
-    request::Request,
-    types::{ConsensusInstance, ReplicaAddr, ReplicaId},
-};
-
-use ed25519_dalek::{Signer, Verifier};
-#[cfg(test)]
-use mockall::automock;
+use network::crypto::pk::{Signable, Signed};
 use serde::{Deserialize, Serialize};
+use serde_wrapper::serialize_into_writer;
 use tokio::sync::mpsc;
 
-/// Models a decision made by the VP-Consensus module following a proposal by a replica.
-#[derive(Serialize, Deserialize, Clone)]
-pub struct Decision {
-    pub(crate) replica: ReplicaId,
-    pub(crate) value: Vec<Request>,
-    pub(crate) instance: ConsensusInstance,
-    proof: Vec<u8>,
-}
+use crate::{
+    request::Request,
+    types::{ConsensusInstance, RegencyNumber, ReplicaId},
+};
 
-/// VP-Consensus interface from the paper.
+#[cfg(test)]
+use mockall::automock;
+
+/// VP-Consensus primitives from the paper. `VP-Decide` is modelled separately as type `Decision`.
 #[cfg_attr(test, automock)]
 pub trait VPConsensus {
     /// VP-Propose
     // TODO Figure out how to pass gamma
     fn propose<'a>(
-        &self, instance: ConsensusInstance, leader: &ReplicaAddr, batch: Vec<&'a Request>,
+        &mut self, instance: ConsensusInstance, leader: ReplicaId, batch: Vec<&'a Signed<Request>>,
     );
 
     /// VP-Timeout
-    fn timeout(&self, instance: ConsensusInstance, leader: &ReplicaAddr);
+    fn timeout(&mut self, instance: ConsensusInstance, leader: ReplicaId, regency: RegencyNumber);
 
-    /// On VP-Decide
-    fn rx_decision(&mut self) -> &mut mpsc::Receiver<Decision>;
+    /// VP-Decide
+    fn on_decision(&mut self) -> &mut mpsc::Receiver<Signed<Decision>>;
+}
+
+/// Models a decision made by the VP-Consensus module following a proposal from the leader.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Decision {
+    replica: ReplicaId,
+    value: Vec<Signed<Request>>,
+    instance: ConsensusInstance,
 }
 
 impl Decision {
-    /// Creates a new `Decision` and generates proof with the given private key.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a cryptographic proof could not be generated.
+    /// Creates a new `Decision` with the given replica ID, instance number and decided values.
     pub fn new(
-        replica: ReplicaId, value: Vec<Request>, instance: ConsensusInstance, key: &PrivateKey,
-    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
-        let bytes = Self::to_bytes(replica, &value, instance)?;
-        let proof = key.sign(&bytes).to_vec();
-        Ok(Self { replica, value, instance, proof })
+        replica: ReplicaId, value: Vec<Signed<Request>>, instance: ConsensusInstance,
+    ) -> Self {
+        Self { replica, value, instance }
     }
 
-    fn to_bytes(
-        replica: ReplicaId, value: &[Request], instance: ConsensusInstance,
-    ) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
-        let mut bytes = Vec::new();
-        ciborium::into_writer(&replica, &mut bytes)?;
-        ciborium::into_writer(value, &mut bytes)?;
-        ciborium::into_writer(&instance, &mut bytes)?;
-        Ok(bytes)
+    pub fn replica(&self) -> &ReplicaId {
+        &self.replica
+    }
+
+    pub fn value(&self) -> &[Signed<Request>] {
+        &self.value
+    }
+
+    pub fn instance(&self) -> &ConsensusInstance {
+        &self.instance
     }
 }
 
-impl Verifiable for Decision {
-    fn verify(&self, public_key: &PublicKey) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let bytes = Self::to_bytes(self.replica, &self.value, self.instance)?;
-        let signature = Signature::from_slice(&self.proof)?;
-        Ok(public_key.verify(&bytes, &signature)?)
+impl Signable for Decision {
+    fn to_bytes(&self) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
+        let mut bytes = Vec::new();
+        serialize_into_writer(&self.replica, &mut bytes)?;
+        serialize_into_writer(&self.value, &mut bytes)?;
+        serialize_into_writer(&self.instance, &mut bytes)?;
+        Ok(bytes)
     }
 }

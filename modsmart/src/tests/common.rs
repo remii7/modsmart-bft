@@ -1,37 +1,30 @@
-use std::time::Duration;
+use std::{error::Error, net::SocketAddr, time::Duration};
 
-use ed25519_dalek::pkcs8::DecodePrivateKey;
-use quinn::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
-use rcgen::{CertificateParams, KeyPair};
+use tokio::sync::mpsc;
 
-use crate::{
-    crypto::{PrivateKey, PublicKey},
-    node::config::FairnessPredicate,
+use mockall::mock;
+use network::{
+    crypto::pk::{PrivateKey, Signed, Signer, Verifier},
+    p2p::peer::{BroadcastResultHandle, Contact, Message, Peer, SendResultHandle},
+    trust::Trusted,
 };
+
+use crate::{node::config::FairnessPredicate, request::Request, vpconsensus::Decision};
 
 pub(crate) const HOSTNAME: &str = "localhost";
 
+mock! {
+    pub Peer {}
+    impl Peer for Peer {
+        fn send(&self, to: Contact, data: Vec<u8>) -> SendResultHandle;
+        fn broadcast(&self, peers: &[Contact], data: &[u8]) -> BroadcastResultHandle;
+        fn address(&self) -> SocketAddr;
+        fn rx(&mut self) -> &mut mpsc::Receiver<Message>;
+    }
+}
+
 pub(crate) fn mock_fair(max_batch: usize) -> Box<FairnessPredicate> {
-    Box::new(move |to_order| to_order.iter().take(max_batch).copied().collect())
-}
-
-pub(crate) fn generate_key_pair() -> KeyPair {
-    KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap()
-}
-
-pub(crate) fn derive_private_public_keys(pair: &KeyPair) -> (PrivateKey, PublicKey) {
-    let signing_key = ed25519_dalek::SigningKey::from_pkcs8_der(&pair.serialize_der()).unwrap();
-    let verifying_key = signing_key.verifying_key();
-    (signing_key, verifying_key)
-}
-
-pub(crate) fn derive_certs(
-    pair: &KeyPair,
-) -> (CertificateDer<'static>, PrivatePkcs8KeyDer<'static>) {
-    let params = CertificateParams::new(vec![HOSTNAME.to_string()]).unwrap();
-    let cert_der = params.self_signed(pair).unwrap().der().clone();
-    let pkcs8 = PrivatePkcs8KeyDer::from(pair.serialize_der());
-    (cert_der, pkcs8)
+    Box::new(move |to_order| to_order.iter().take(max_batch).cloned().collect())
 }
 
 pub(crate) async fn assert_task_does_not_panic(task: tokio::task::JoinHandle<()>, wait: Duration) {
@@ -51,5 +44,46 @@ pub(crate) async fn assert_tasks_do_not_panic(mut set: tokio::task::JoinSet<()>,
             Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
             _ => (),
         }
+    }
+}
+
+pub fn signed_request(
+    req: Request, key: &PrivateKey,
+) -> Result<Signed<Request>, Box<dyn std::error::Error + Send + Sync>> {
+    let signature = key.sign(&req)?;
+    Ok(Signed::<Request>::new(req, signature))
+}
+
+/// Signs using the private key of a replica to simplify tests.
+pub struct MockDecisionSigner<'a> {
+    key: &'a PrivateKey,
+}
+
+impl<'a> Signer<Decision> for MockDecisionSigner<'a> {
+    fn sign(&self, decision: &Decision) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
+        self.key.sign(decision)
+    }
+}
+
+pub fn signed_decision(
+    decision: Decision, key: &PrivateKey,
+) -> Result<Signed<Decision>, Box<dyn Error + Send + Sync>> {
+    let signature = MockDecisionSigner { key }.sign(&decision)?;
+    Ok(Signed::<Decision>::new(decision, signature))
+}
+
+/// Verifies using the public key of the signer replica to simplify tests.
+pub struct MockDecisionVerifier {
+    pub replicas: Trusted,
+}
+
+impl Verifier<Decision> for MockDecisionVerifier {
+    fn verify(
+        &self, decision: &Decision, signature: &[u8],
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let Some(key) = self.replicas.public_key(*decision.replica()) else {
+            return Err("Pubkey not found".into());
+        };
+        key.verify(decision, signature)
     }
 }

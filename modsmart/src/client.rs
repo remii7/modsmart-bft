@@ -1,13 +1,16 @@
-use std::{collections::HashSet, error::Error, fmt::Display, io, time::Duration};
+use std::{collections::HashSet, error::Error, fmt::Display, time::Duration};
 
+use network::{
+    crypto::pk::{PrivateKey, Signed, Signer},
+    p2p::peer::Peer,
+    trust::Trusted,
+};
+use serde_wrapper::{deserialize, serialize};
 use tokio::time::timeout;
 
 use crate::{
-    common::{derive_f, deserialize, serialize},
-    crypto::PrivateKey,
-    p2p::peer::Peer,
+    common::derive_f,
     request::{Reply, Request},
-    trust::Trusted,
     types::{ReplicaAddr, Sequence},
 };
 
@@ -18,10 +21,10 @@ pub struct ClientConfig {
 
 /// Models a client as described in the Mod-SMaRt paper. Can be used to send a
 /// command to all known replicas via [`Client<P>::invoke`].
-pub struct Client<P: Peer> {
+pub struct Client<TPeer: Peer> {
     replicas: Trusted,
     next_sequence: Sequence,
-    replica_comm: P,
+    replica_comm: TPeer,
     config: ClientConfig,
 }
 
@@ -45,8 +48,9 @@ impl<P: Peer> Client<P> {
     pub async fn invoke(&mut self, cmd: Vec<u8>) -> Result<Reply, Box<dyn Error + Send + Sync>> {
         self.next_sequence += 1;
         let client_addr = self.replica_comm.address();
-        let request = Request::new(client_addr, self.next_sequence, cmd, &self.config.private_key)?;
-        let request = serialize(&request)?;
+        let request = Request::new(client_addr, self.next_sequence, cmd);
+        let proof = self.config.private_key.sign(&request)?;
+        let request = serialize(&Signed::<Request>::new(request, proof))?;
         // TODO Retry on error
         log::info!("Broadcasting to {} replicas", self.replicas.contacts().len());
         self.replica_comm.broadcast(self.replicas.contacts(), &request);
@@ -71,11 +75,12 @@ impl<P: Peer> Client<P> {
 
         match replies.iter().last() {
             Some((reply, _)) if self.has_enough_replies(&replies) => Ok(reply.clone()),
-            _ => Err(Box::new(io::Error::other(format!(
+            _ => Err(format!(
                 "Insufficient number of replies (got {}, but {} were needed)",
                 replies.len(),
                 self.reply_threshold()
-            )))),
+            )
+            .into()),
         }
     }
 
@@ -103,7 +108,6 @@ impl ClientConfigBuilder {
     #[must_use]
     pub fn new() -> Self {
         const RECV_TIMEOUT: Duration = Duration::from_secs(1);
-
         Self { private_key: None, recv_timeout: RECV_TIMEOUT }
     }
 
@@ -147,16 +151,23 @@ impl Display for ClientConfigError {
 
 #[cfg(test)]
 mod tests {
+    use mockall::mock;
+    use network::{
+        crypto::{
+            keygen::{derive_private_public_keys, generate_key_pair},
+            pk::PublicKey,
+        },
+        p2p::peer::*,
+        trust::Trusted,
+    };
+    use serde_wrapper::serialize;
     use tokio::sync::mpsc;
+
+    use std::net::SocketAddr;
 
     use crate::{
         client::{Client, ClientConfigBuilder, Reply},
-        common::serialize,
-        crypto::PublicKey,
-        p2p::peer::*,
-        tests::common::{HOSTNAME, derive_private_public_keys, generate_key_pair},
-        trust::Trusted,
-        types::ReplicaAddr,
+        tests::common::HOSTNAME,
     };
 
     const REPLICA_COUNT: usize = 4;
@@ -218,7 +229,7 @@ mod tests {
             .map(|i| {
                 (
                     Contact::new(
-                        format!("127.0.0.1:{}", 5000 + i).parse::<ReplicaAddr>().unwrap(),
+                        format!("127.0.0.1:{}", 5000 + i).parse().unwrap(),
                         HOSTNAME.to_string(),
                     ),
                     derive_private_public_keys(&generate_key_pair()).1,
@@ -227,5 +238,15 @@ mod tests {
             .collect();
         let client = Client::new(Trusted::new(replicas), replica_comm, config);
         (client, tx)
+    }
+
+    mock! {
+        pub Peer {}
+        impl Peer for Peer {
+            fn send(&self, to: Contact, data: Vec<u8>) -> SendResultHandle;
+            fn broadcast(&self, peers: &[Contact], data: &[u8]) -> BroadcastResultHandle;
+            fn address(&self) -> SocketAddr;
+            fn rx(&mut self) -> &mut mpsc::Receiver<Message>;
+        }
     }
 }

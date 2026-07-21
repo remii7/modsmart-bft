@@ -1,14 +1,11 @@
 use std::collections::BTreeMap;
 
+use network::crypto::pk::Signed;
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    crypto::{PublicKey, Verifiable},
-    types::{ConsensusInstance, ReplicaId},
-    vpconsensus::Decision,
-};
+use crate::{types::ConsensusInstance, vpconsensus::Decision};
 
-type LogType = BTreeMap<ConsensusInstance, Decision>;
+type LogType = BTreeMap<ConsensusInstance, Signed<Decision>>;
 
 /// Container for [`Decision`] objects.
 #[derive(Default, Serialize, Deserialize, Clone)]
@@ -21,8 +18,8 @@ impl DecisionLog {
         Self { log: BTreeMap::default() }
     }
 
-    pub(crate) fn insert(&mut self, decision: Decision) -> Option<Decision> {
-        self.log.insert(decision.instance, decision)
+    pub(crate) fn insert(&mut self, decision: Signed<Decision>) -> Option<Signed<Decision>> {
+        self.log.insert(*decision.data().instance(), decision)
     }
 
     /// Consumes this `DecisionLog` and gives ownership of the underlying log to the caller.
@@ -45,16 +42,13 @@ impl DecisionLog {
         self.log.keys().zip(self.log.keys().skip(1)).all(|(a, b)| *b == a + 1)
     }
 
-    /// Verifies that all `Decision`s in this log have valid proofs against the public key of the
-    /// replicas that signed them.
+    /// Verifies that all `Decision`s in this log have valid proofs based on the given verification
+    /// logic.
     /// Returns `true` if all proofs are valid, `false` otherwise.
-    pub(crate) fn all_valid<'a, F>(&self, get_key: F) -> bool
+    pub(crate) fn all_valid<'a, F>(&self, verify: F) -> bool
     where
-        F: Fn(ReplicaId) -> Option<&'a PublicKey>,
+        F: Fn(&Signed<Decision>) -> bool,
     {
-        self.log
-            .iter()
-            .map(|e| (e.1, get_key(e.1.replica)))
-            .all(|(d, k)| k.is_some() && d.verify(k.unwrap()).is_ok())
+        self.log.iter().all(|d| verify(d.1))
     }
 }

@@ -1,22 +1,25 @@
 use std::{collections::HashMap, mem};
 
+use network::{
+    crypto::pk::{Signed, Verifier},
+    p2p::peer::{Contact, Peer},
+    trust::Trusted,
+};
 use serde::{Deserialize, Serialize};
+use serde_wrapper::{deserialize_no_log, serialize};
 
 use crate::{
-    common::{deserialize, serialize},
-    crypto::Verifiable,
     node::{
         config::ReplicaConfig,
         log::DecisionLog,
-        regency::{Regency, RegencyNumber, StopDataError, StopError, StopQuorum, SyncError},
+        regency::{Regency, StopDataError, StopError, StopQuorum, StopQuorumThreshold, SyncError},
         state::State,
         timeout::TimeoutManager,
     },
-    p2p::peer::{Contact, Peer},
     request::{Reply, Request},
-    trust::Trusted,
     types::{
-        ClientAddr, ConsensusInstance, ReplicaAddr, ReplicaId, RequestId, RequestsById, Sequence,
+        ClientAddr, ConsensusInstance, RegencyNumber, ReplicaAddr, RequestId, RequestsById,
+        Sequence,
     },
     vpconsensus::{Decision, VPConsensus},
 };
@@ -24,22 +27,28 @@ use crate::{
 /// Types of Mod-SMaRt messages sent among replicas as per the paper.
 #[derive(Serialize, Deserialize)]
 enum ReplicaMessage {
-    Forwarded(Vec<Request>),
+    Forwarded(Vec<Signed<Request>>),
     Stop(RegencyNumber, RequestsById),
     StopData(RegencyNumber, DecisionLog),
     Sync(RegencyNumber, HashMap<ReplicaAddr, DecisionLog>),
 }
 
 /// Models a Mod-SMaRt replica holding a [`State`] (the service), a VP-Consensus implementation and
-/// two [`Peer`] instances for communicating with trusted clients and replicas.
-pub struct Replica<TState: State, TPeer: Peer, TCons: VPConsensus> {
+/// a [`Peer`] instance for communicating with trusted clients and replicas.
+pub struct Replica<S, P, C, D>
+where
+    S: State,
+    P: Peer,
+    C: VPConsensus,
+    D: Verifier<Decision>,
+{
     replicas: Trusted,
     clients: Trusted,
+    consensus: C,
     config: ReplicaConfig,
-    state: TState,
-    replica_comm: TPeer,
-    client_comm: TPeer,
-    consensus: TCons,
+    state: S,
+    peer: P,
+    decision_verifier: D,
     regency: Regency,
     to_order: RequestsById,
     last_sequence: HashMap<ClientAddr, Sequence>, // lastSeq
@@ -50,22 +59,28 @@ pub struct Replica<TState: State, TPeer: Peer, TCons: VPConsensus> {
     current_instance: Option<ConsensusInstance>, // currentCons
 }
 
-impl<TState: State, TPeer: Peer, TCons: VPConsensus> Replica<TState, TPeer, TCons> {
-    /// Creates a new [`Replica<TState, TPeer, TCons>`].
+impl<S, P, C, D> Replica<S, P, C, D>
+where
+    S: State,
+    P: Peer,
+    C: VPConsensus,
+    D: Verifier<Decision>,
+{
+    /// Creates a new [`Replica`].
     pub fn new(
-        id: ReplicaId, replicas: Trusted, clients: Trusted, config: ReplicaConfig, state: TState,
-        replica_comm: TPeer, client_comm: TPeer, consensus: TCons,
+        replicas: Trusted, clients: Trusted, consensus: C, config: ReplicaConfig, state: S,
+        peer: P, decision_verifier: D,
     ) -> Self {
-        let regency = Regency::new(id, replicas.contacts().len());
+        let regency = Regency::new(config.id, replicas.contacts().len());
         let timer = TimeoutManager::new(config.timeout_buffer_size, config.request_timeout);
         Self {
             replicas,
             clients,
             config,
-            state,
-            replica_comm,
-            client_comm,
             consensus,
+            state,
+            peer,
+            decision_verifier,
             regency,
             to_order: RequestsById::default(),
             last_sequence: HashMap::default(),
@@ -86,18 +101,15 @@ impl<TState: State, TPeer: Peer, TCons: VPConsensus> Replica<TState, TPeer, TCon
         let mut second_timeouts = Vec::with_capacity(bufsize);
         loop {
             tokio::select! {
-                Some(msg) = self.client_comm.rx().recv() => {
-                    if let Ok(request) = deserialize::<Request>(&msg.data) {
+                Some(decision) = self.consensus.on_decision().recv() => {
+                    self.handle_decision(decision).await;
+                },
+                Some(msg) = self.peer.rx().recv() => {
+                    if let Ok(repl_msg) = deserialize_no_log::<ReplicaMessage>(&msg.data) {
+                        self.handle_replica_message(repl_msg, msg.source).await;
+                    } else if let Ok(request) = deserialize_no_log::<Signed<Request>>(&msg.data) {
                         self.handle_request(request).await;
                     }
-                },
-                Some(msg) = self.replica_comm.rx().recv() => {
-                    if let Ok(replica_message) = deserialize::<ReplicaMessage>(&msg.data) {
-                        self.handle_replica_message(replica_message, msg.source).await;
-                    }
-                },
-                Some(decision) = self.consensus.rx_decision().recv() => {
-                    self.handle_decision(decision).await;
                 },
                 _ = self.timer.rx_first_timeout.recv_many(&mut first_timeouts, bufsize) => {
                     self.handle_first_timeouts(&mut first_timeouts).await;
@@ -110,15 +122,16 @@ impl<TState: State, TPeer: Peer, TCons: VPConsensus> Replica<TState, TPeer, TCon
     }
 
     /// Implementation of `RequestReceived` from algorithm 2, line 20.
-    async fn handle_request(&mut self, request: Request) {
-        if !self.is_request_valid(&request) {
+    async fn handle_request(&mut self, request: Signed<Request>) {
+        let (data, signature) = (request.data(), request.signature());
+        if !self.is_request_valid(data, signature) {
             return;
         }
 
-        let request_id = request.id;
+        let request_id = data.id;
         log::info!("Processing new request: {request_id:?}");
-        self.last_sequence.insert(request.client(), request.sequence());
-        self.to_order.insert(request.id, request);
+        self.last_sequence.insert(data.client(), data.sequence());
+        self.to_order.insert(data.id, request);
         if self.regency.changing() {
             log::info!("VP-Propose delayed due to ongoing regency change");
         } else {
@@ -127,13 +140,13 @@ impl<TState: State, TPeer: Peer, TCons: VPConsensus> Replica<TState, TPeer, TCon
         }
     }
 
-    fn is_request_valid(&mut self, request: &Request) -> bool {
+    fn is_request_valid(&mut self, request: &Request, signature: &[u8]) -> bool {
         let Some(client_pub_key) = self.clients.public_key_by_addr(request.client()) else {
             log::warn!("Unknown client: {}", request.client());
             return false;
         };
-        let Ok(()) = request.verify(client_pub_key) else {
-            log::warn!("Invalid proof for request {:?}", request.id);
+        if let Err(e) = client_pub_key.verify(request, signature) {
+            log::warn!("Invalid proof for request {:?}: {e}", request.id);
             return false;
         };
         let expected_sequence = self.last_sequence.get(&request.client()).unwrap_or(&0) + 1;
@@ -160,26 +173,28 @@ impl<TState: State, TPeer: Peer, TCons: VPConsensus> Replica<TState, TPeer, TCon
         }
         log::info!("Proposing batch of {} request(s)", batch.len());
         self.current_instance = Some(self.decision_log.highest_instance() + 1);
-        self.consensus.propose(self.current_instance.unwrap(), &self.leader_addr(), batch);
+        let leader = self.regency.current_leader_id();
+        self.consensus.propose(self.current_instance.unwrap(), leader, batch);
     }
 
     /// Implementation of the VP-Decide handler from algorithm 2, line 7.
-    async fn handle_decision(&mut self, decision: Decision) {
+    async fn handle_decision(&mut self, decision: Signed<Decision>) {
         if self.regency.changing() {
             self.decided.insert(decision);
             return;
         }
         match self.current_instance {
-            Some(i) if i == decision.instance => self.current_instance = None,
+            Some(i) if i == *decision.data().instance() => self.current_instance = None,
             _ => (),
         }
-        self.timer.cancel_all(decision.value.iter().map(|r| &r.id).collect()).await;
-        for request in &decision.value {
+        self.timer.cancel_all(decision.data().value().iter().map(|r| &r.data().id).collect()).await;
+        for request in decision.data().value() {
+            let request = request.data();
             self.to_order.remove(&request.id);
             let result = self.state.execute(&request.command);
             if let Ok(reply) = serialize(&Reply { sequence: request.sequence(), result }) {
                 let client_id = request.client();
-                self.client_comm.send(self.clients.contact_by_addr(client_id).unwrap(), reply);
+                self.peer.send(self.clients.contact_by_addr(client_id).unwrap(), reply);
             }
         }
         self.decision_log.insert(decision);
@@ -196,7 +211,7 @@ impl<TState: State, TPeer: Peer, TCons: VPConsensus> Replica<TState, TPeer, TCon
         let Ok(msg) = serialize(&ReplicaMessage::Forwarded(to_forward)) else {
             return;
         };
-        self.replica_comm.broadcast(self.replicas.contacts(), &msg);
+        self.peer.broadcast(self.replicas.contacts(), &msg);
         for id in timeouts.iter() {
             self.timer.start_second(*id).await;
         }
@@ -221,7 +236,7 @@ impl<TState: State, TPeer: Peer, TCons: VPConsensus> Replica<TState, TPeer, TCon
         self.timer.cancel_all(self.to_order.keys().collect()).await;
         let stop_message = ReplicaMessage::Stop(self.regency.next(), timed_out.clone());
         if let Ok(stop_message) = serialize(&stop_message) {
-            self.replica_comm.broadcast(self.replicas.contacts(), &stop_message);
+            self.peer.broadcast(self.replicas.contacts(), &stop_message);
         }
     }
 
@@ -249,36 +264,47 @@ impl<TState: State, TPeer: Peer, TCons: VPConsensus> Replica<TState, TPeer, TCon
     async fn handle_stop(
         &mut self, reg: RegencyNumber, requests: RequestsById, sender: ReplicaAddr,
     ) {
-        let last_seqs = &self.last_sequence;
-        match self.regency.try_add_stop_vote(reg, sender, requests, last_seqs, &self.clients) {
+        match self.regency.try_add_stop_vote(reg, sender, requests) {
             Err(StopError::OutOfSync) => {
                 let expected = self.regency.current() + 1;
                 log::warn!("Invalid Stop from {sender}: got regency {reg}, expected {expected}");
                 return;
             }
             Ok(StopQuorum::NotReached) => return,
-            // TODO Remove duplicate code without upsetting the borrow checker
-            Ok(StopQuorum::GreaterThanF(m_prime)) => {
+            Ok(StopQuorum::Reached(threshold, tmp)) => {
+                // TODO Extract into a function without borrowing self
+                let m_prime = tmp
+                    .iter()
+                    .filter(|&r| {
+                        let req_data = r.1.data();
+                        let Some(key) = self.clients.public_key_by_addr(req_data.client()) else {
+                            return false;
+                        };
+                        key.verify(req_data, &r.1.signature()).is_ok()
+                            && req_data.sequence() > self.last_sequence[&req_data.client()]
+                    })
+                    .map(|r| (*r.0, r.1.clone()))
+                    .collect();
                 self.start_regency_change(&m_prime).await;
                 self.to_order.extend(m_prime);
-                return;
-            }
-            Ok(StopQuorum::GreaterThan2F(m_prime)) => {
-                self.start_regency_change(&m_prime).await;
-                self.to_order.extend(m_prime);
+                if matches!(threshold, StopQuorumThreshold::GreaterThanF) {
+                    return;
+                }
             }
         }
-        // Elected a new leader
+        log::info!("New leader: {}", self.leader_addr());
         for request_id in self.to_order.keys() {
             self.timer.start_first(*request_id).await;
         }
         if let Ok(data) = serialize(&ReplicaMessage::StopData(reg, self.decision_log.clone())) {
-            self.replica_comm.send(self.leader_contact(), data);
+            self.peer.send(self.leader_contact(), data);
         }
     }
 
     fn handle_stopdata(&mut self, regency: RegencyNumber, log: DecisionLog, sender: ReplicaAddr) {
-        let sync = match self.regency.try_add_stopdata_log(regency, log, sender, &self.replicas) {
+        let predicate =
+            |d: &Signed<Decision>| self.decision_verifier.verify(d.data(), d.signature()).is_ok();
+        let sync = match self.regency.try_add_stopdata_log(regency, log, sender, predicate) {
             Err(StopDataError::OutOfSync) => {
                 log::warn!("Invalid StopData from {sender}: regency {regency} is not current");
                 return;
@@ -295,7 +321,7 @@ impl<TState: State, TPeer: Peer, TCons: VPConsensus> Replica<TState, TPeer, TCon
             Ok(Some(res)) => res,
         };
         if let Ok(sync_msg) = serialize(&ReplicaMessage::Sync(regency, sync)) {
-            self.replica_comm.broadcast(self.replicas.contacts(), &sync_msg);
+            self.peer.broadcast(self.replicas.contacts(), &sync_msg);
         }
     }
 
@@ -307,7 +333,9 @@ impl<TState: State, TPeer: Peer, TCons: VPConsensus> Replica<TState, TPeer, TCon
             log::warn!("Invalid Sync from {}: expected leader is {}", sender, self.leader_addr());
             return;
         }
-        let mut largest_sync = match self.regency.check_sync_logs(regency, logs, &self.replicas) {
+        let predicate =
+            |d: &Signed<Decision>| self.decision_verifier.verify(d.data(), d.signature()).is_ok();
+        let mut largest_sync = match self.regency.check_sync_logs(regency, logs, predicate) {
             Err(SyncError::OutOfSync) => {
                 log::warn!("Invalid Sync from {sender}: regency {regency} does not need syncing");
                 return;
@@ -329,7 +357,7 @@ impl<TState: State, TPeer: Peer, TCons: VPConsensus> Replica<TState, TPeer, TCon
         }
         match self.current_instance {
             Some(i) if i == largest_next_instance => {
-                self.consensus.timeout(i, &self.leader_addr());
+                self.consensus.timeout(i, self.regency.current_leader_id(), self.regency.current());
             }
             _ => self.current_instance = None,
         }
@@ -362,7 +390,12 @@ fn select_largest<'a>(
 
 #[cfg(test)]
 mod tests {
+    use network::crypto::keygen::{derive_private_public_keys, generate_key_pair};
+    use network::crypto::pk::{PrivateKey, PublicKey};
+    use network::p2p::peer::*;
+    use network::trust::Trusted;
     use serde::Serialize;
+    use serde_wrapper::{deserialize, serialize};
     use std::{
         collections::HashMap,
         net::{IpAddr, Ipv4Addr},
@@ -370,25 +403,19 @@ mod tests {
     };
     use tokio::{sync::mpsc, time::timeout};
 
+    use crate::tests::common::{MockDecisionVerifier, MockPeer, signed_decision, signed_request};
+    use crate::vpconsensus::MockVPConsensus;
     use crate::{
-        common::{deserialize, serialize},
-        crypto::{PrivateKey, PublicKey},
         node::{
             config::{ReplicaConfig, ReplicaConfigBuilder},
             log::DecisionLog,
-            regency::RegencyNumber,
             replica::{Replica, ReplicaMessage},
             state::MockState,
         },
-        p2p::peer::{Contact, Message, MockPeer},
         request::{Reply, Request},
-        tests::common::{
-            HOSTNAME, assert_task_does_not_panic, derive_private_public_keys, generate_key_pair,
-            mock_fair,
-        },
-        trust::Trusted,
-        types::{ClientAddr, ReplicaAddr, ReplicaId},
-        vpconsensus::{Decision, MockVPConsensus},
+        tests::common::{HOSTNAME, assert_task_does_not_panic, mock_fair},
+        types::{ClientAddr, RegencyNumber, ReplicaAddr, ReplicaId},
+        vpconsensus::Decision,
     };
 
     const REPLICA_ID_COUNT: usize = 4;
@@ -403,12 +430,11 @@ mod tests {
 
     #[tokio::test]
     async fn reject_request_if_client_is_unknown() {
-        let mut fixture = Fixture::new(0, REPLICA_ID_COUNT, default_config())
-            .with_default_replica_comm_rx()
-            .with_default_consensus_rx();
+        let mut fixture =
+            Fixture::new(REPLICA_ID_COUNT, default_config(0)).with_default_consensus_rx();
 
         let (client_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
-        fixture.replica.client_comm.expect_rx().return_var(rx);
+        fixture.replica.peer.expect_rx().return_var(rx);
         fixture.replica.consensus.expect_propose().never();
 
         let task = tokio::spawn(async move {
@@ -418,19 +444,19 @@ mod tests {
         // Unknown client sends its request
         let unknown_client = "127.0.0.1:6789".parse().unwrap();
         let (priv_key, _) = derive_private_public_keys(&generate_key_pair());
-        let req = Request::new(unknown_client, 1, vec![], &priv_key).unwrap();
+        let req = Request::new(unknown_client, 1, vec![]);
+        let req = signed_request(req, &priv_key).unwrap();
         client_to_replica.send(make_message(req, CLIENT_ID)).await.unwrap();
         assert_task_does_not_panic(task, DEFAULT_ASSERT_WAIT).await;
     }
 
     #[tokio::test]
     async fn reject_forwarded_request_if_proof_is_invalid() {
-        let mut fixture = Fixture::new(0, REPLICA_ID_COUNT, default_config())
-            .with_default_client_comm_rx()
-            .with_default_consensus_rx();
+        let mut fixture =
+            Fixture::new(REPLICA_ID_COUNT, default_config(0)).with_default_consensus_rx();
 
         let (replica_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
-        fixture.replica.replica_comm.expect_rx().return_var(rx);
+        fixture.replica.peer.expect_rx().return_var(rx);
         fixture.replica.consensus.expect_propose().never();
 
         let task = tokio::spawn(async move {
@@ -439,7 +465,8 @@ mod tests {
 
         // A faulty replica signs the request, then wraps it in a FORWARDED message
         let (priv_key, _) = derive_private_public_keys(&generate_key_pair());
-        let req = Request::new(CLIENT_ID, 1, vec![], &priv_key).unwrap();
+        let req = Request::new(CLIENT_ID, 1, vec![]);
+        let req = signed_request(req, &priv_key).unwrap();
         let forwarded = ReplicaMessage::Forwarded(vec![req]);
         let source = fixture.replica_contacts[1].0.address;
         replica_to_replica.send(make_message(forwarded, source)).await.unwrap();
@@ -449,26 +476,15 @@ mod tests {
     #[tokio::test]
     async fn full_sync_phase() {
         const MY_ID: ReplicaId = 1;
-        let mut fixture = Fixture::new(MY_ID, REPLICA_ID_COUNT, default_config())
-            .with_default_client_comm_rx()
-            .with_default_consensus_rx();
+        let mut fixture =
+            Fixture::new(REPLICA_ID_COUNT, default_config(MY_ID)).with_default_consensus_rx();
 
         let (replica_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
-        fixture.replica.replica_comm.expect_rx().return_var(rx);
-        // Executed once upon reaching the second Stop quorum
-        fixture
-            .replica
-            .replica_comm
-            .expect_send()
-            .return_once(|_, _| tokio::spawn(async { Ok(()) }));
+        fixture.replica.peer.expect_rx().return_var(rx);
+        // Executed once upon reaching the second Stop quorum and upon triggering VP-Decide
+        fixture.replica.peer.expect_send().returning(|_, _| tokio::spawn(async { Ok(()) }));
         // Executed once upon reaching the StopData quorum
-        fixture.replica.replica_comm.expect_broadcast().return_once(|_, _| vec![]);
-        // VP-Decide executed once at the end
-        fixture
-            .replica
-            .client_comm
-            .expect_send()
-            .return_once(|_, _| tokio::spawn(async { Ok(()) }));
+        fixture.replica.peer.expect_broadcast().return_once(|_, _| vec![]);
         let _ = fixture.replica.regency.start_change();
         let next_regency = fixture.replica.regency.next();
 
@@ -477,18 +493,19 @@ mod tests {
         });
 
         // Send 3 Stop messages to reach the 2f+1 quorum
-        for (source, _) in fixture.replica_contacts.iter().take(REPLICA_ID_COUNT - 1) {
+        for (source, _) in fixture.replica_contacts[..REPLICA_ID_COUNT - 1].iter() {
             let stop = ReplicaMessage::Stop(next_regency, HashMap::default());
             replica_to_replica.send(make_message(stop, source.address)).await.unwrap();
         }
         // Send 3 StopData messages to reach the n-f quorum
-        for (source, _) in fixture.replica_contacts.iter().take(REPLICA_ID_COUNT - 1) {
+        for (source, _) in fixture.replica_contacts[..REPLICA_ID_COUNT - 1].iter() {
             let stopdata = ReplicaMessage::StopData(next_regency, DecisionLog::new());
             replica_to_replica.send(make_message(stopdata, source.address)).await.unwrap();
         }
 
         let mut log = DecisionLog::new();
-        log.insert(Decision::new(MY_ID, vec![], 1, &fixture.replica_signer).unwrap());
+        let decision = Decision::new(MY_ID, vec![], 1);
+        log.insert(signed_decision(decision, &fixture.replica_signer).unwrap());
         for (_, _) in fixture.replica_contacts.iter().take(REPLICA_ID_COUNT - 1) {
             let mut logs = HashMap::new();
             logs.insert(fixture.replica_contacts[MY_ID].0.address, log.clone());
@@ -504,22 +521,20 @@ mod tests {
     #[tokio::test]
     async fn reject_sync_if_regency_num_is_wrong_or_logs_are_invalid() {
         const MY_ID: ReplicaId = 1;
-        let mut fixture = Fixture::new(MY_ID, REPLICA_ID_COUNT, default_config())
-            .with_default_client_comm_rx()
-            .with_default_consensus_rx();
+        let mut fixture =
+            Fixture::new(REPLICA_ID_COUNT, default_config(MY_ID)).with_default_consensus_rx();
 
         let (replica_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
-        fixture.replica.replica_comm.expect_rx().return_var(rx);
-        // Executed once upon reaching the Stop quorum
-        fixture
-            .replica
-            .replica_comm
-            .expect_send()
-            .return_once(|_, _| tokio::spawn(async { Ok(()) }));
+        fixture.replica.peer.expect_rx().return_var(rx);
+        // Expected to execute once upon reaching the Stop quorum.
+        fixture.replica.peer.expect_send().return_once(|_, msg| {
+            if deserialize::<Reply>(&msg).is_ok() {
+                panic!("Made it past the sync phase")
+            }
+            tokio::spawn(async { Ok(()) })
+        });
         // Executed once upon reaching the StopData quorum
-        fixture.replica.replica_comm.expect_broadcast().return_once(|_, _| vec![]);
-        // VP-Decide should never be triggered if Sync gets rejected
-        fixture.replica.client_comm.expect_send().never();
+        fixture.replica.peer.expect_broadcast().return_once(|_, _| vec![]);
         let _ = fixture.replica.regency.start_change();
         let next_regency = fixture.replica.regency.next();
         let send_sync = async |regency: RegencyNumber, leader: Contact, log: DecisionLog| {
@@ -552,10 +567,11 @@ mod tests {
         // Wrong leader
         let leader = fixture.replica_contacts[0].0.clone();
         send_sync(next_regency, leader, DecisionLog::new()).await;
-        // Malformed logs
+        // Malformed log with a missing sequence number
+        let key = &fixture.replica_signer;
         let mut log = DecisionLog::new();
-        log.insert(Decision::new(MY_ID, vec![], 1, &fixture.replica_signer).unwrap());
-        log.insert(Decision::new(MY_ID, vec![], 3, &fixture.replica_signer).unwrap());
+        log.insert(signed_decision(Decision::new(MY_ID, vec![], 1), key).unwrap());
+        log.insert(signed_decision(Decision::new(MY_ID, vec![], 3), key).unwrap());
         send_sync(next_regency, fixture.replica_contacts[MY_ID].0.clone(), log).await;
 
         tokio::task::yield_now().await;
@@ -566,25 +582,20 @@ mod tests {
     async fn reject_stopdata_if_log_is_invalid() {
         // Proper leader
         const MY_ID: ReplicaId = 1;
-        let mut fixture = Fixture::new(MY_ID, REPLICA_ID_COUNT, default_config())
-            .with_default_client_comm_rx()
-            .with_default_consensus_rx();
+        let mut fixture =
+            Fixture::new(REPLICA_ID_COUNT, default_config(MY_ID)).with_default_consensus_rx();
         let signer = fixture.replica_signer;
 
         let (replica_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
-        fixture.replica.replica_comm.expect_rx().return_var(rx);
+        fixture.replica.peer.expect_rx().return_var(rx);
         // Executed once upon reaching the quorum
-        fixture
-            .replica
-            .replica_comm
-            .expect_send()
-            .return_once(|_, _| tokio::spawn(async { Ok(()) }));
+        fixture.replica.peer.expect_send().return_once(|_, _| tokio::spawn(async { Ok(()) }));
         // Should never be executed when rejecting StopData
-        fixture.replica.replica_comm.expect_broadcast().never();
+        fixture.replica.peer.expect_broadcast().never();
         let _ = fixture.replica.regency.start_change();
         let next_regency = fixture.replica.regency.next();
         let send_stopdata = async |log: DecisionLog| {
-            // Send 3 StopData messages to ensure that the malformed logs do not count
+            // Send 3 StopData messages to ensure that the malformed logs are not counted
             // towards the StopData quorum
             for (source, _) in fixture.replica_contacts.iter().take(REPLICA_ID_COUNT - 1) {
                 let stopdata = ReplicaMessage::StopData(next_regency, log.clone());
@@ -603,13 +614,13 @@ mod tests {
         }
         // Send 3 logs missing a consensus instance
         let mut log = DecisionLog::new();
-        log.insert(Decision::new(MY_ID, vec![], 1, &signer).unwrap());
-        log.insert(Decision::new(MY_ID, vec![], 3, &signer).unwrap());
+        log.insert(signed_decision(Decision::new(MY_ID, vec![], 1), &signer).unwrap());
+        log.insert(signed_decision(Decision::new(MY_ID, vec![], 3), &signer).unwrap());
         send_stopdata(log).await;
         // Send 3 logs containing a decision signed with the wrong key
         let wrong_key = derive_private_public_keys(&generate_key_pair()).0;
         let mut log = DecisionLog::new();
-        log.insert(Decision::new(MY_ID, vec![], 1, &wrong_key).unwrap());
+        log.insert(signed_decision(Decision::new(MY_ID, vec![], 1), &wrong_key).unwrap());
         send_stopdata(log).await;
 
         tokio::task::yield_now().await;
@@ -620,20 +631,15 @@ mod tests {
     async fn reject_stopdata_if_regency_number_is_wrong() {
         // Proper leader
         const MY_ID: ReplicaId = 1;
-        let mut fixture = Fixture::new(MY_ID, REPLICA_ID_COUNT, default_config())
-            .with_default_client_comm_rx()
-            .with_default_consensus_rx();
+        let mut fixture =
+            Fixture::new(REPLICA_ID_COUNT, default_config(MY_ID)).with_default_consensus_rx();
 
         let (replica_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
-        fixture.replica.replica_comm.expect_rx().return_var(rx);
+        fixture.replica.peer.expect_rx().return_var(rx);
         // Executed once upon reaching the quorum
-        fixture
-            .replica
-            .replica_comm
-            .expect_send()
-            .return_once(|_, _| tokio::spawn(async { Ok(()) }));
+        fixture.replica.peer.expect_send().return_once(|_, _| tokio::spawn(async { Ok(()) }));
         // Should never be executed when rejecting StopData
-        fixture.replica.replica_comm.expect_broadcast().never();
+        fixture.replica.peer.expect_broadcast().never();
         let _ = fixture.replica.regency.start_change();
         let next_regency = fixture.replica.regency.next();
 
@@ -647,7 +653,7 @@ mod tests {
             replica_to_replica.send(make_message(stop, source.address)).await.unwrap();
         }
         // Correct leader, but wrong regency number.
-        // Send 3 StopData messages to ensure that the malformed messages do not count
+        // Send 3 StopData messages to ensure that the malformed messages are not counted
         // towards the StopData quorum
         let wrong_regency = 0;
         for (source, _) in fixture.replica_contacts.iter().take(REPLICA_ID_COUNT - 1) {
@@ -662,21 +668,16 @@ mod tests {
     async fn reject_stopdata_if_sent_to_the_wrong_leader() {
         const MY_ID: ReplicaId = 0;
         const EXPECTED_NEXT: ReplicaId = 1;
-        let mut fixture = Fixture::new(MY_ID, REPLICA_ID_COUNT, default_config())
-            .with_default_client_comm_rx()
-            .with_default_consensus_rx();
+        let mut fixture =
+            Fixture::new(REPLICA_ID_COUNT, default_config(MY_ID)).with_default_consensus_rx();
         let my_address = fixture.replica_contacts[MY_ID].0.address;
 
         let (replica_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
-        fixture.replica.replica_comm.expect_rx().return_var(rx);
+        fixture.replica.peer.expect_rx().return_var(rx);
         // Executed once upon reaching the quorum
-        fixture
-            .replica
-            .replica_comm
-            .expect_send()
-            .return_once(|_, _| tokio::spawn(async { Ok(()) }));
+        fixture.replica.peer.expect_send().return_once(|_, _| tokio::spawn(async { Ok(()) }));
         // Should never be executed when rejecting StopData
-        fixture.replica.replica_comm.expect_broadcast().never();
+        fixture.replica.peer.expect_broadcast().never();
         let _ = fixture.replica.regency.start_change();
         // Replica 1 is expected to be the new leader
         let next_regency = fixture.replica.regency.next();
@@ -700,14 +701,13 @@ mod tests {
 
     #[tokio::test]
     async fn advance_regency_after_receiving_2f_plus_1_stop_messages() {
-        let mut fixture = Fixture::new(0, REPLICA_ID_COUNT, default_config())
-            .with_default_client_comm_rx()
-            .with_default_consensus_rx();
+        let mut fixture =
+            Fixture::new(REPLICA_ID_COUNT, default_config(0)).with_default_consensus_rx();
         let expected_leader_addr = fixture.replica_contacts[1].0.address;
 
         let (replica_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
-        fixture.replica.replica_comm.expect_rx().return_var(rx);
-        fixture.replica.replica_comm.expect_send().return_once(move |leader, msg| {
+        fixture.replica.peer.expect_rx().return_var(rx);
+        fixture.replica.peer.expect_send().return_once(move |leader, msg| {
             assert_eq!(leader.address, expected_leader_addr);
             let msg = deserialize::<ReplicaMessage>(&msg).expect("Wrong type");
             match msg {
@@ -740,13 +740,12 @@ mod tests {
 
     #[tokio::test]
     async fn reject_stop_msg_if_duplicate() {
-        let mut fixture = Fixture::new(0, REPLICA_ID_COUNT, default_config())
-            .with_default_client_comm_rx()
-            .with_default_consensus_rx();
+        let mut fixture =
+            Fixture::new(REPLICA_ID_COUNT, default_config(0)).with_default_consensus_rx();
 
         let (replica_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
-        fixture.replica.replica_comm.expect_rx().return_var(rx);
-        fixture.replica.replica_comm.expect_send().never();
+        fixture.replica.peer.expect_rx().return_var(rx);
+        fixture.replica.peer.expect_send().never();
 
         // Go straight to the synchronization phase
         let _ = fixture.replica.regency.start_change();
@@ -768,13 +767,12 @@ mod tests {
 
     #[tokio::test]
     async fn do_not_propose_while_synchronizing() {
-        let mut fixture = Fixture::new(0, REPLICA_ID_COUNT, default_config())
-            .with_default_replica_comm_rx()
-            .with_default_consensus_rx();
+        let mut fixture =
+            Fixture::new(REPLICA_ID_COUNT, default_config(0)).with_default_consensus_rx();
 
         let (client_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
-        fixture.replica.client_comm.expect_rx().return_var(rx);
-        fixture.replica.replica_comm.expect_broadcast().never();
+        fixture.replica.peer.expect_rx().return_var(rx);
+        fixture.replica.peer.expect_broadcast().never();
         fixture.replica.consensus.expect_propose().never();
 
         // Go straight to the synchronization phase
@@ -784,7 +782,8 @@ mod tests {
             fixture.replica.listen().await;
         });
 
-        let request = Request::new(CLIENT_ID, 1, vec![], &fixture.client_keys.0).unwrap();
+        let request = Request::new(CLIENT_ID, 1, vec![]);
+        let request = signed_request(request, &fixture.client_keys.0).unwrap();
         client_to_replica.send(make_message(request, CLIENT_ID)).await.unwrap();
         assert_task_does_not_panic(task, DEFAULT_ASSERT_WAIT).await;
     }
@@ -794,18 +793,17 @@ mod tests {
         const REQUEST_TIMEOUT: Duration = Duration::from_millis(10);
         const ASSERT_WAIT: Duration = Duration::from_millis(100);
         let config = ReplicaConfigBuilder::new()
+            .id(0)
             .request_timeout(REQUEST_TIMEOUT)
             .fairness_predicate(mock_fair(DEFAULT_FAIRNESS_BUF_SIZE))
             .build()
             .unwrap();
-        let mut fixture = Fixture::new(0, REPLICA_ID_COUNT, config)
-            .with_default_replica_comm_rx()
-            .with_default_consensus_rx();
+        let mut fixture = Fixture::new(REPLICA_ID_COUNT, config).with_default_consensus_rx();
 
         let (client_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
-        fixture.replica.client_comm.expect_rx().return_var(rx);
+        fixture.replica.peer.expect_rx().return_var(rx);
         fixture.replica.consensus.expect_propose().return_once(|_, _, _| {});
-        fixture.replica.replica_comm.expect_broadcast().returning(|_, msg| {
+        fixture.replica.peer.expect_broadcast().returning(|_, msg| {
             let msg = deserialize::<ReplicaMessage>(msg).expect("Wrong type");
             match msg {
                 ReplicaMessage::Forwarded(_) => log::info!("Broadcasting Forwarded"),
@@ -813,7 +811,7 @@ mod tests {
                     log::info!("Broadcasting Stop");
                     assert_eq!(regency, 1, "Regency number mismatch");
                     assert_eq!(requests.len(), 1, "Requests count mismatch");
-                    assert!(requests.iter().last().unwrap().1.client() == CLIENT_ID);
+                    assert!(requests.iter().last().unwrap().1.data().client() == CLIENT_ID);
                 }
                 _ => panic!("Should not be reachable"),
             }
@@ -824,7 +822,8 @@ mod tests {
             fixture.replica.listen().await;
         });
 
-        let request = Request::new(CLIENT_ID, 1, vec![], &fixture.client_keys.0).unwrap();
+        let request = Request::new(CLIENT_ID, 1, vec![]);
+        let request = signed_request(request, &fixture.client_keys.0).unwrap();
         client_to_replica.send(make_message(request, CLIENT_ID)).await.unwrap();
         assert_task_does_not_panic(task, ASSERT_WAIT).await;
     }
@@ -835,28 +834,28 @@ mod tests {
         const REQUEST_TIMEOUT: Duration = Duration::from_millis(500);
         const ASSERT_WAIT: Duration = Duration::from_millis(50);
         let config = ReplicaConfigBuilder::new()
+            .id(0)
             .request_timeout(REQUEST_TIMEOUT)
             .fairness_predicate(mock_fair(DEFAULT_FAIRNESS_BUF_SIZE))
             .build()
             .unwrap();
-        let mut fixture = Fixture::new(0, REPLICA_ID_COUNT, config)
-            .with_default_client_comm_rx()
-            .with_default_consensus_rx();
+        let mut fixture = Fixture::new(REPLICA_ID_COUNT, config).with_default_consensus_rx();
 
         let (replica_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
-        fixture.replica.replica_comm.expect_rx().return_var(rx);
+        fixture.replica.peer.expect_rx().return_var(rx);
         fixture.replica.consensus.expect_propose().return_once(move |_, _, batch| {
             let request = &batch[0];
-            log::info!("VP-Propose on request with seq {}", request.sequence());
-            assert_eq!(request.sequence(), 1);
-            assert_eq!(request.client(), CLIENT_ID);
+            log::info!("VP-Propose on request with seq {}", request.data().sequence());
+            assert_eq!(request.data().sequence(), 1);
+            assert_eq!(request.data().client(), CLIENT_ID);
         });
 
         let task = tokio::spawn(async move {
             fixture.replica.listen().await;
         });
 
-        let req = Request::new(CLIENT_ID, 1, vec![], &fixture.client_keys.0).unwrap();
+        let req = Request::new(CLIENT_ID, 1, vec![]);
+        let req = signed_request(req, &fixture.client_keys.0).unwrap();
         let forwarded = ReplicaMessage::Forwarded(vec![req]);
         let source = fixture.replica_contacts[1].0.address;
         replica_to_replica.send(make_message(forwarded, source)).await.unwrap();
@@ -868,14 +867,13 @@ mod tests {
         // Wait just enough so as to trigger the first timeout, but not the second
         const ASSERT_WAIT: Duration =
             Duration::from_millis(DEFAULT_REQUEST_TIMEOUT.as_millis() as u64 + 10);
-        let mut fixture = Fixture::new(0, REPLICA_ID_COUNT, default_config())
-            .with_default_replica_comm_rx()
-            .with_default_consensus_rx();
+        let mut fixture =
+            Fixture::new(REPLICA_ID_COUNT, default_config(0)).with_default_consensus_rx();
 
         let (client_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
-        fixture.replica.client_comm.expect_rx().return_var(rx);
+        fixture.replica.peer.expect_rx().return_var(rx);
         fixture.replica.consensus.expect_propose().return_once(|_, _, _| {});
-        fixture.replica.replica_comm.expect_broadcast().return_once(|_, msg| {
+        fixture.replica.peer.expect_broadcast().return_once(|_, msg| {
             let forwarded = deserialize::<ReplicaMessage>(msg).expect("Wrong type");
             assert!(matches!(forwarded, ReplicaMessage::Forwarded(_)), "Wrong variant");
             vec![]
@@ -885,90 +883,94 @@ mod tests {
             fixture.replica.listen().await;
         });
 
-        let request = Request::new(CLIENT_ID, 1, vec![], &fixture.client_keys.0).unwrap();
+        let request = Request::new(CLIENT_ID, 1, vec![]);
+        let request = signed_request(request, &fixture.client_keys.0).unwrap();
         client_to_replica.send(make_message(request, CLIENT_ID)).await.unwrap();
         assert_task_does_not_panic(task, ASSERT_WAIT).await;
     }
 
     #[tokio::test]
     async fn full_normal_phase() {
+        // Simulate a counter app that is sent value 0 and is expected to reply with 1
         const START_VALUE: u32 = 0;
+        const EXPECTED_ANSWER: u32 = START_VALUE + 1;
         const REQUEST_TIMEOUT: Duration = Duration::from_millis(100);
         let config = ReplicaConfigBuilder::new()
+            .id(0)
             .request_timeout(REQUEST_TIMEOUT)
             .fairness_predicate(mock_fair(DEFAULT_FAIRNESS_BUF_SIZE))
             .build()
             .unwrap();
-        let mut fixture = Fixture::new(0, REPLICA_ID_COUNT, config).with_default_replica_comm_rx();
-        let mut mock_sequence = mockall::Sequence::new();
-
+        let mut fixture = Fixture::new(REPLICA_ID_COUNT, config);
         let (consensus_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
-        fixture.replica.consensus.expect_rx_decision().return_var(rx);
+        fixture.replica.consensus.expect_on_decision().return_var(rx);
         let (client_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
-        fixture.replica.client_comm.expect_rx().return_var(rx);
+        fixture.replica.peer.expect_rx().return_var(rx);
+
+        let mut sequence = mockall::Sequence::new();
 
         let key = fixture.replica_signer.clone();
-        fixture.replica.consensus.expect_propose().in_sequence(&mut mock_sequence).return_once(
+        fixture.replica.consensus.expect_propose().in_sequence(&mut sequence).return_once(
             move |_, _, batch| {
                 log::info!("VP-Consensus sends its decision to the replica");
                 let req = batch[0].clone();
-                let decision = Decision::new(0, vec![req], 1, &key).unwrap();
+                let decision = Decision::new(0, vec![req], 1);
+                let decision = signed_decision(decision, &key).unwrap();
                 tokio::spawn(async move {
                     let _ = consensus_to_replica.send(decision).await;
                 });
             },
         );
-        fixture.replica.state.expect_execute().in_sequence(&mut mock_sequence).return_once(|cmd| {
+        fixture.replica.state.expect_execute().in_sequence(&mut sequence).return_once(|cmd| {
             log::info!("Replica executes the command");
             let number = deserialize::<u32>(cmd).unwrap();
             serialize(&(number + 1)).unwrap()
         });
         let (tx_answer, mut rx_answer) = mpsc::channel(CHANNEL_SIZE);
-        fixture.replica.client_comm.expect_send().in_sequence(&mut mock_sequence).return_once(
-            move |_, msg| {
-                log::info!("Client receives a reply from the replica");
-                let reply = deserialize::<Reply>(&msg).unwrap();
-                let res = deserialize::<u32>(&reply.result).unwrap();
-                tokio::spawn(async move {
-                    let _ = tx_answer.send(res).await;
-                });
+        fixture.replica.peer.expect_send().in_sequence(&mut sequence).return_once(move |_, msg| {
+            log::info!("Client receives a reply from the replica");
+            let reply = deserialize::<Reply>(&msg).unwrap();
+            let res = deserialize::<u32>(&reply.result).unwrap();
+            tokio::spawn(async move {
+                let _ = tx_answer.send(res).await;
+            });
 
-                tokio::spawn(async { Ok(()) })
-            },
-        );
+            tokio::spawn(async { Ok(()) })
+        });
 
         let task = tokio::spawn(async move {
             fixture.replica.listen().await;
         });
 
         let n = serialize(&START_VALUE).unwrap();
-        let request = Request::new(CLIENT_ID, 1, n, &fixture.client_keys.0).unwrap();
+        let request = Request::new(CLIENT_ID, 1, n);
+        let request = signed_request(request, &fixture.client_keys.0).unwrap();
         client_to_replica.send(make_message(request, CLIENT_ID)).await.unwrap();
         tokio::task::yield_now().await;
 
         let answer = timeout(REQUEST_TIMEOUT, rx_answer.recv()).await;
         let answer = answer.expect("Timeout while waiting for the answer").expect("Channel error");
-        assert_eq!(answer, START_VALUE + 1);
+        assert_eq!(answer, EXPECTED_ANSWER);
         assert_task_does_not_panic(task, DEFAULT_ASSERT_WAIT).await;
     }
 
     #[tokio::test]
     async fn discard_empty_batch() {
         // max_batch = 0
-        let config = ReplicaConfigBuilder::new().fairness_predicate(mock_fair(0)).build().unwrap();
-        let mut fixture = Fixture::new(0, REPLICA_ID_COUNT, config)
-            .with_default_replica_comm_rx()
-            .with_default_consensus_rx();
+        let config =
+            ReplicaConfigBuilder::new().id(0).fairness_predicate(mock_fair(0)).build().unwrap();
+        let mut fixture = Fixture::new(REPLICA_ID_COUNT, config).with_default_consensus_rx();
 
         let (client_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
-        fixture.replica.client_comm.expect_rx().return_var(rx);
+        fixture.replica.peer.expect_rx().return_var(rx);
         fixture.replica.consensus.expect_propose().never();
 
         let task = tokio::spawn(async move {
             fixture.replica.listen().await;
         });
 
-        let request = Request::new(CLIENT_ID, 1, vec![], &fixture.client_keys.0).unwrap();
+        let request = Request::new(CLIENT_ID, 1, vec![]);
+        let request = signed_request(request, &fixture.client_keys.0).unwrap();
         client_to_replica.send(make_message(request, CLIENT_ID)).await.unwrap();
         assert_task_does_not_panic(task, DEFAULT_ASSERT_WAIT).await;
     }
@@ -979,39 +981,39 @@ mod tests {
         const REQUEST_TIMEOUT: Duration = Duration::from_millis(500);
         const ASSERT_WAIT: Duration = Duration::from_millis(250);
         let config = ReplicaConfigBuilder::new()
+            .id(0)
             .request_timeout(REQUEST_TIMEOUT)
             .fairness_predicate(mock_fair(DEFAULT_FAIRNESS_BUF_SIZE))
             .build()
             .unwrap();
-        let mut fixture = Fixture::new(0, REPLICA_ID_COUNT, config)
-            .with_default_replica_comm_rx()
-            .with_default_consensus_rx();
+        let mut fixture = Fixture::new(REPLICA_ID_COUNT, config).with_default_consensus_rx();
 
         let (client_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
-        fixture.replica.client_comm.expect_rx().return_var(rx);
-        fixture.replica.consensus.expect_propose().return_once(|seq, _, batch| {
+        fixture.replica.peer.expect_rx().return_var(rx);
+        fixture.replica.consensus.expect_propose().return_once(|instance, _, batch| {
             assert!(!batch.is_empty());
-            assert_eq!(batch[0].client(), CLIENT_ID);
-            assert_eq!(seq, 1);
+            assert_eq!(batch[0].data().client(), CLIENT_ID);
+            assert_eq!(instance, 1);
         });
 
         let task = tokio::spawn(async move {
             fixture.replica.listen().await;
         });
 
-        let request = Request::new(CLIENT_ID, 1, vec![], &fixture.client_keys.0).unwrap();
+        let request = Request::new(CLIENT_ID, 1, vec![]);
+        let request = signed_request(request, &fixture.client_keys.0).unwrap();
         client_to_replica.send(make_message(request, CLIENT_ID)).await.unwrap();
         assert_task_does_not_panic(task, ASSERT_WAIT).await;
     }
 
     #[tokio::test]
     async fn reject_request_with_unexpected_seq_number() {
-        let mut fixture = Fixture::new(0, REPLICA_ID_COUNT, default_config())
-            .with_default_replica_comm_rx()
-            .with_default_consensus_rx();
+        let mut fixture =
+            Fixture::new(REPLICA_ID_COUNT, default_config(0)).with_default_consensus_rx();
 
         let (client_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
-        fixture.replica.client_comm.expect_rx().return_var(rx);
+        fixture.replica.peer.expect_rx().return_var(rx);
+        // Expecting VP-Propose not to be called
         fixture.replica.consensus.expect_propose().never();
 
         let task = tokio::spawn(async move {
@@ -1019,19 +1021,20 @@ mod tests {
         });
 
         let wrong_seq = 10;
-        let request = Request::new(CLIENT_ID, wrong_seq, vec![], &fixture.client_keys.0).unwrap();
+        let request = Request::new(CLIENT_ID, wrong_seq, vec![]);
+        let request = signed_request(request, &fixture.client_keys.0).unwrap();
         client_to_replica.send(make_message(request, CLIENT_ID)).await.unwrap();
         assert_task_does_not_panic(task, DEFAULT_ASSERT_WAIT).await;
     }
 
     #[tokio::test]
     async fn reject_client_message_if_it_is_not_a_request() {
-        let mut fixture = Fixture::new(0, REPLICA_ID_COUNT, default_config())
-            .with_default_replica_comm_rx()
-            .with_default_consensus_rx();
+        let mut fixture =
+            Fixture::new(REPLICA_ID_COUNT, default_config(0)).with_default_consensus_rx();
 
         let (client_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
-        fixture.replica.client_comm.expect_rx().return_var(rx);
+        fixture.replica.peer.expect_rx().return_var(rx);
+        // Expecting VP-Propose not to be called
         fixture.replica.consensus.expect_propose().never();
 
         let task = tokio::spawn(async move {
@@ -1044,23 +1047,21 @@ mod tests {
     }
 
     struct Fixture {
-        replica: Replica<MockState, MockPeer, MockVPConsensus>,
+        replica: Replica<MockState, MockPeer, MockVPConsensus, MockDecisionVerifier>,
         replica_contacts: Vec<(Contact, PublicKey)>,
         replica_signer: PrivateKey,
         client_keys: (PrivateKey, PublicKey),
     }
 
     impl Fixture {
-        fn new(id: ReplicaId, replica_count: usize, config: ReplicaConfig) -> Self {
-            assert!(id < replica_count);
-
+        fn new(replica_count: usize, config: ReplicaConfig) -> Self {
             let _ = env_logger::builder()
                 .filter_level(log::LevelFilter::Trace)
                 .is_test(true)
                 .try_init();
 
             let key_pairs = generate_signer_verifier_pairs(replica_count);
-            let replica_signer = key_pairs[id].0.clone();
+            let replica_signer = key_pairs[config.id].0.clone();
             let replica_contacts: Vec<(Contact, PublicKey)> = (0..replica_count)
                 .map(|i| {
                     (
@@ -1073,19 +1074,21 @@ mod tests {
                 })
                 .collect();
             let client_keys = derive_private_public_keys(&generate_key_pair());
-            let client_contact =
+            let client_contact_and_key =
                 vec![(Contact::new(CLIENT_ID, HOSTNAME.to_string()), client_keys.1)];
+
+            let trusted_replicas = Trusted::new(replica_contacts.clone());
+            let decision_verifier = MockDecisionVerifier { replicas: trusted_replicas.clone() };
 
             Fixture {
                 replica: Replica::new(
-                    id,
-                    Trusted::new(replica_contacts.clone()),
-                    Trusted::new(client_contact),
+                    trusted_replicas,
+                    Trusted::new(client_contact_and_key),
+                    MockVPConsensus::new(),
                     config,
                     MockState::new(),
                     MockPeer::new(),
-                    MockPeer::new(),
-                    MockVPConsensus::new(),
+                    decision_verifier,
                 ),
                 replica_contacts,
                 replica_signer,
@@ -1093,27 +1096,16 @@ mod tests {
             }
         }
 
-        fn with_default_replica_comm_rx(mut self) -> Self {
-            let (_, rx) = mpsc::channel(CHANNEL_SIZE);
-            self.replica.replica_comm.expect_rx().return_var(rx);
-            self
-        }
-
-        fn with_default_client_comm_rx(mut self) -> Self {
-            let (_, rx) = mpsc::channel(CHANNEL_SIZE);
-            self.replica.client_comm.expect_rx().return_var(rx);
-            self
-        }
-
         fn with_default_consensus_rx(mut self) -> Self {
             let (_, rx) = mpsc::channel(CHANNEL_SIZE);
-            self.replica.consensus.expect_rx_decision().return_var(rx);
+            self.replica.consensus.expect_on_decision().return_var(rx);
             self
         }
     }
 
-    fn default_config() -> ReplicaConfig {
+    fn default_config(id: ReplicaId) -> ReplicaConfig {
         ReplicaConfigBuilder::new()
+            .id(id)
             .request_timeout(DEFAULT_REQUEST_TIMEOUT)
             .timeout_buffer_size(DEFAULT_TIMEOUT_BUFFER_SIZE)
             .fairness_predicate(mock_fair(DEFAULT_FAIRNESS_BUF_SIZE))

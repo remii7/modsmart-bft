@@ -1,12 +1,9 @@
 use core::fmt;
 use std::{error::Error, net::SocketAddr};
 
-#[cfg(test)]
-use mockall::automock;
 use tokio::{sync::mpsc, task::JoinHandle};
 
 /// P2P network node that can send and receive messages.
-#[cfg_attr(test, automock)]
 pub trait Peer {
     /// Makes a non-blocking attempt at connecting to the given peer and sending it a message.
     /// Returns a [`JoinHandle`] that can optionally be awaited to check for errors.

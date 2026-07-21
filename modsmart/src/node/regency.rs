@@ -1,23 +1,22 @@
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 
+use network::crypto::pk::Signed;
+
 use crate::{
     common::derive_f,
-    crypto::Verifiable,
     node::log::DecisionLog,
-    trust::Trusted,
-    types::{ClientAddr, ReplicaAddr, ReplicaId, RequestsById, Sequence},
+    types::{RegencyNumber, ReplicaAddr, ReplicaId, RequestsById},
+    vpconsensus::Decision,
 };
-
-pub(crate) type RegencyNumber = usize;
 
 /// Handles part of the synchronization phase by tracking `Stop`, `StopData` and `Sync` messages and
 /// their respective quorums.
 pub(crate) struct Regency {
     replica_id: ReplicaId,
-    current: RegencyNumber, // creg
-    next: RegencyNumber,    // nreg
     replica_count: usize,
     f: usize,
+    current: RegencyNumber, // creg
+    next: RegencyNumber,    // nreg
     state: RegencyState,
     stop_tracker: HashMap<RegencyNumber, HashSet<ReplicaAddr>>,
     tmp: RequestsById,
@@ -32,8 +31,12 @@ enum RegencyState {
 
 pub(crate) enum StopQuorum {
     NotReached,
-    GreaterThanF(RequestsById),
-    GreaterThan2F(RequestsById),
+    Reached(StopQuorumThreshold, RequestsById),
+}
+
+pub(crate) enum StopQuorumThreshold {
+    GreaterThanF,
+    GreaterThan2F,
 }
 
 pub(crate) enum RegencyError {
@@ -61,10 +64,10 @@ impl Regency {
     pub fn new(replica_id: ReplicaId, replica_count: usize) -> Self {
         Self {
             replica_id,
-            current: 0,
-            next: 0,
             replica_count,
             f: derive_f(replica_count),
+            current: 0,
+            next: 0,
             state: RegencyState::Stable,
             stop_tracker: HashMap::default(),
             tmp: HashMap::default(),
@@ -127,7 +130,7 @@ impl Regency {
 
     /// Stores the given requests sent as part of a Stop message if this is the first Stop sent by
     /// the given replica.
-    /// Returns a `StopQuorum` containing `M'` if either the `f + 1` or the `2f + 1` quorum
+    /// Returns a `StopQuorum` containing `Tmp` if either the `f + 1` or the `2f + 1` quorum
     /// thresholds have been reached, otherwise returns `StopQuorum::NotReached`.
     ///
     /// # Errors
@@ -136,7 +139,6 @@ impl Regency {
     /// expected next regency.
     pub fn try_add_stop_vote(
         &mut self, regency: RegencyNumber, sender: ReplicaAddr, requests: RequestsById,
-        last_seq: &HashMap<ClientAddr, Sequence>, clients: &Trusted,
     ) -> Result<StopQuorum, StopError> {
         if self.current + 1 != regency {
             return Err(StopError::OutOfSync);
@@ -146,37 +148,25 @@ impl Regency {
         }
         self.stop_tracker.get_mut(&regency).unwrap().insert(sender);
         self.tmp.extend(requests);
-        let quorum = self.get_quorum_status(regency, last_seq, clients);
-        if matches!(quorum, StopQuorum::GreaterThan2F(_)) {
+        let quorum = self.get_quorum_status(regency);
+
+        if matches!(quorum, StopQuorum::Reached(StopQuorumThreshold::GreaterThan2F, _)) {
             self.current = self.next;
         }
         Ok(quorum)
     }
 
-    fn get_quorum_status(
-        &self, regency: RegencyNumber, last_seq: &HashMap<ClientAddr, Sequence>, clients: &Trusted,
-    ) -> StopQuorum {
+    fn get_quorum_status(&self, regency: RegencyNumber) -> StopQuorum {
         let n_replies = self.stop_tracker[&regency].len();
         if n_replies <= self.f {
             return StopQuorum::NotReached;
         }
 
-        let m_prime = self
-            .tmp
-            .iter()
-            .filter(|&r| {
-                let Some(key) = clients.public_key_by_addr(r.1.client()) else {
-                    return false;
-                };
-                r.1.verify(key).is_ok() && r.1.sequence() > last_seq[&r.1.client()]
-            })
-            .map(|e| (*e.0, e.1.clone()))
-            .collect();
-
+        let tmp = self.tmp.clone();
         if n_replies > 2 * self.f && self.next > self.current {
-            StopQuorum::GreaterThan2F(m_prime)
+            StopQuorum::Reached(StopQuorumThreshold::GreaterThan2F, tmp)
         } else {
-            StopQuorum::GreaterThanF(m_prime)
+            StopQuorum::Reached(StopQuorumThreshold::GreaterThanF, tmp)
         }
     }
 
@@ -184,10 +174,12 @@ impl Regency {
     /// sent by the given replica and the log validity predicate returns true.
     /// Finally, returns all logs that were collected for the given regency if a quorum of '|R| - f'
     /// valid logs has been reached, `None` otherwise.
-    pub fn try_add_stopdata_log(
-        &mut self, regency: RegencyNumber, log: DecisionLog, sender: ReplicaAddr,
-        replicas: &Trusted,
-    ) -> Result<Option<HashMap<ReplicaAddr, DecisionLog>>, StopDataError> {
+    pub fn try_add_stopdata_log<F>(
+        &mut self, regency: RegencyNumber, log: DecisionLog, sender: ReplicaAddr, verify: F,
+    ) -> Result<Option<HashMap<ReplicaAddr, DecisionLog>>, StopDataError>
+    where
+        F: Fn(&Signed<Decision>) -> bool,
+    {
         // I'm assuming that, at line 24 of algo 3, the value of 'creg' that comes with StopData
         // needs to match with that of the local creg var.
         if regency != self.current {
@@ -196,7 +188,7 @@ impl Regency {
         if self.replica_id != self.current_leader_id() {
             return Err(StopDataError::WrongLeader);
         }
-        if !(log.has_no_gaps() && log.all_valid(|r| replicas.public_key(r))) {
+        if !(log.has_no_gaps() && log.all_valid(&verify)) {
             return Err(StopDataError::InvalidLog);
         }
 
@@ -217,17 +209,17 @@ impl Regency {
     /// # Errors
     ///
     /// Returns `SyncError::OutOfSync` if there is no ongoing synchronization for the given regency.
-    pub fn check_sync_logs(
-        &mut self, regency: RegencyNumber, logs: HashMap<ReplicaAddr, DecisionLog>,
-        replicas: &Trusted,
-    ) -> Result<Option<DecisionLog>, SyncError> {
+    pub fn check_sync_logs<F>(
+        &mut self, regency: RegencyNumber, logs: HashMap<ReplicaAddr, DecisionLog>, verify: F,
+    ) -> Result<Option<DecisionLog>, SyncError>
+    where
+        F: Fn(&Signed<Decision>) -> bool,
+    {
         if !self.needs_syncing(regency) {
             return Err(SyncError::OutOfSync);
         }
-        let valid: Vec<_> = logs
-            .into_values()
-            .filter(|l| l.has_no_gaps() && l.all_valid(|r| replicas.public_key(r)))
-            .collect();
+        let valid: Vec<_> =
+            logs.into_values().filter(|l| l.has_no_gaps() && l.all_valid(&verify)).collect();
         if valid.len() < self.replica_count - self.f {
             return Ok(None);
         }

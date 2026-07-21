@@ -1,0 +1,21 @@
+[package]
+name = "network"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+quinn = "0.11.9"
+tokio = { version = "1.52.3", features = ["macros", "sync", "time"] }
+tokio-util = { version = "0.7.18", features = ["rt"] }
+serde = { version = "1.0.228", features = ["derive"] }
+ed25519-dalek = { version = "2.2.0", features = ["pkcs8"] }
+rcgen = "0.14.8"
+rustls = "0.23.41"
+log = "0.4.29"
+
+[dev-dependencies]
+env_logger = "0.11.10"
+
+[lints]
+workspace = true
