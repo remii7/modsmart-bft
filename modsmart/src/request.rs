@@ -4,35 +4,48 @@ use network::crypto::pk::Signable;
 use serde::{Deserialize, Serialize};
 use serde_wrapper::serialize_into_writer;
 
-use crate::types::{ClientAddr, RequestId, Sequence};
+use crate::common::{Command, CommandResult, NodeId, Sequence};
+
+pub type RequestId = (NodeId, Sequence);
+pub type ReplyId = (NodeId, Sequence);
 
 /// Message sent by a `Client` to all `Replica`s. Contains a command to be executed by the
 /// underlying service.
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Hash, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Request {
-    pub id: RequestId,
-    pub command: Vec<u8>,
+    id: RequestId,
+    command: Command,
 }
 
 /// Message sent by `Replica`s to a `Client` in response to an earlier [`Request`]
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct Reply {
-    pub sequence: Sequence,
-    pub result: Vec<u8>,
+    id: ReplyId,
+    result: CommandResult,
 }
 
 impl Request {
-    /// Creates a new `Request` with the given client address and sequence number as ID.
+    /// Creates a new `Request` with the given client ID and sequence number as the request ID.
     ///
     /// # Errors
     ///
     /// Returns an error if a cryptographic proof could not be generated.
-    pub fn new(client: ClientAddr, sequence: Sequence, command: Vec<u8>) -> Self {
+    pub fn new(client: NodeId, sequence: Sequence, command: Command) -> Self {
         Self { id: (client, sequence), command }
     }
 
     #[must_use]
-    pub fn client(&self) -> ClientAddr {
+    pub fn id(&self) -> &RequestId {
+        &self.id
+    }
+
+    #[must_use]
+    pub fn command(&self) -> &Command {
+        &self.command
+    }
+
+    #[must_use]
+    pub fn client(&self) -> NodeId {
         self.id.0
     }
 
@@ -42,11 +55,46 @@ impl Request {
     }
 }
 
+impl Reply {
+    pub fn new(replica: NodeId, sequence: Sequence, result: CommandResult) -> Self {
+        Self { id: (replica, sequence), result }
+    }
+
+    #[must_use]
+    pub fn id(&self) -> &RequestId {
+        &self.id
+    }
+
+    #[must_use]
+    pub fn replica(&self) -> NodeId {
+        self.id.0
+    }
+
+    #[must_use]
+    pub fn sequence(&self) -> Sequence {
+        self.id.1
+    }
+
+    pub fn into_result(self) -> CommandResult {
+        self.result
+    }
+}
+
 impl Signable for Request {
     fn to_bytes(&self) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
         let mut bytes = Vec::new();
         serialize_into_writer(&self.command, &mut bytes)?;
         serialize_into_writer(&self.client(), &mut bytes)?;
+        serialize_into_writer(&self.sequence(), &mut bytes)?;
+        Ok(bytes)
+    }
+}
+
+impl Signable for Reply {
+    fn to_bytes(&self) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
+        let mut bytes = Vec::new();
+        serialize_into_writer(&self.result, &mut bytes)?;
+        serialize_into_writer(&self.replica(), &mut bytes)?;
         serialize_into_writer(&self.sequence(), &mut bytes)?;
         Ok(bytes)
     }

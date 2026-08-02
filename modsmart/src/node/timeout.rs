@@ -1,15 +1,12 @@
 use std::{
     collections::{HashMap, hash_map::Entry},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
-use tokio::{
-    sync::{Mutex, mpsc},
-    task::JoinHandle,
-};
+use tokio::{sync::mpsc, task::JoinHandle};
 
-use crate::types::RequestId;
+use crate::request::RequestId;
 
 enum TimeoutProtocol {
     FirstTimeout(RequestId),
@@ -44,12 +41,12 @@ impl TimeoutManager {
                 match msg {
                     TimeoutProtocol::FirstTimeout(id) => {
                         let _ = tx_first_timeout.send(id).await;
-                        timers_.lock().await.remove(&id);
+                        timers_.lock().unwrap().remove(&id);
                         log::info!("Triggered first timeout for {id:?}");
                     }
                     TimeoutProtocol::SecondTimeout(id) => {
                         let _ = tx_second_timeout.send(id).await;
-                        timers_.lock().await.remove(&id);
+                        timers_.lock().unwrap().remove(&id);
                         log::info!("Triggered second timeout for {id:?}");
                     }
                 }
@@ -60,27 +57,25 @@ impl TimeoutManager {
     }
 
     /// Starts the first timer for the given request. Does not keep track of any past timeouts.
-    pub async fn start_first(&mut self, id: RequestId) {
+    pub fn start_first(&mut self, id: RequestId) {
         let tx = self.tx_self.clone();
         self.start(id, async move {
             let _ = tx.send(TimeoutProtocol::FirstTimeout(id)).await;
-        })
-        .await;
+        });
         log::trace!("Started first timer for {id:?}");
     }
 
     /// Starts the second timer for the given request. Does not keep track of any past timeouts.
-    pub async fn start_second(&mut self, id: RequestId) {
+    pub fn start_second(&mut self, id: RequestId) {
         let tx = self.tx_self.clone();
         self.start(id, async move {
             let _ = tx.send(TimeoutProtocol::SecondTimeout(id)).await;
-        })
-        .await;
+        });
         log::trace!("Started second timer for {id:?}");
     }
 
-    async fn start<F: Future + Send + 'static>(&mut self, id: RequestId, future: F) {
-        if let Entry::Vacant(e) = self.timers.lock().await.entry(id) {
+    fn start<F: Future + Send + 'static>(&mut self, id: RequestId, future: F) {
+        if let Entry::Vacant(e) = self.timers.lock().unwrap().entry(id) {
             e.insert(Timer::spawn(self.duration, future));
         } else {
             log::warn!("A timer for request {id:?} already exists");
@@ -89,10 +84,10 @@ impl TimeoutManager {
 
     /// Cancels all currently-running timers for the given requests if they haven't already timed
     /// out.
-    pub async fn cancel_all(&mut self, ids: Vec<&RequestId>) {
-        let mut lock = self.timers.lock().await;
+    pub fn cancel_all(&mut self, ids: impl Iterator<Item = RequestId>) {
+        let mut lock = self.timers.lock().unwrap();
         for id in ids {
-            if let Some(mut timer) = lock.remove(id) {
+            if let Some(mut timer) = lock.remove(&id) {
                 timer.cancel();
             }
         }

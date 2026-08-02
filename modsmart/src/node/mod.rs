@@ -2,9 +2,9 @@
 //! Mod-SMaRT algorithm.
 
 pub mod config;
+pub mod log;
+pub mod regency;
 pub mod replica;
 pub mod state;
 
-pub(crate) mod log;
-pub(crate) mod regency;
 pub(crate) mod timeout;

@@ -1,32 +1,34 @@
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 
-use network::crypto::pk::Signed;
-
 use crate::{
-    common::derive_f,
-    node::log::DecisionLog,
-    types::{RegencyNumber, ReplicaAddr, ReplicaId, RequestsById},
-    vpconsensus::Decision,
+    common::{NodeId, RegencyNumber, derive_f},
+    node::log::{DecisionLog, RequestsById},
+    vpconsensus::DecisionProof,
 };
 
 /// Handles part of the synchronization phase by tracking `Stop`, `StopData` and `Sync` messages and
 /// their respective quorums.
-pub(crate) struct Regency {
-    replica_id: ReplicaId,
+pub struct Regency<TDecisionProof: DecisionProof> {
+    replica_id: NodeId,
     replica_count: usize,
     f: usize,
     current: RegencyNumber, // creg
     next: RegencyNumber,    // nreg
     state: RegencyState,
-    stop_tracker: HashMap<RegencyNumber, HashSet<ReplicaAddr>>,
+    stop_tracker: HashMap<RegencyNumber, HashSet<NodeId>>,
     tmp: RequestsById,
-    stopdata_tracker: HashMap<RegencyNumber, HashMap<ReplicaAddr, DecisionLog>>,
+    stopdata_tracker: HashMap<RegencyNumber, HashMap<NodeId, DecisionLog<TDecisionProof>>>,
     sync_tracker: HashSet<RegencyNumber>,
 }
 
 enum RegencyState {
     Stable,
     Changing,
+}
+
+pub(crate) enum RegencyError {
+    NotStable,
+    NotChanging,
 }
 
 pub(crate) enum StopQuorum {
@@ -39,13 +41,9 @@ pub(crate) enum StopQuorumThreshold {
     GreaterThan2F,
 }
 
-pub(crate) enum RegencyError {
-    NotStable,
-    NotChanging,
-}
-
 pub(crate) enum StopError {
-    OutOfSync,
+    /// Contains the expected sequence number.
+    OutOfSync(RegencyNumber),
 }
 
 pub(crate) enum StopDataError {
@@ -58,10 +56,10 @@ pub(crate) enum SyncError {
     OutOfSync,
 }
 
-impl Regency {
+impl<TDecisionProof: DecisionProof> Regency<TDecisionProof> {
     /// Creates a new [`Regency`] for a replica with the given `replica_id` and the total number
     /// of replicas.
-    pub fn new(replica_id: ReplicaId, replica_count: usize) -> Self {
+    pub(crate) fn new(replica_id: NodeId, replica_count: usize) -> Self {
         Self {
             replica_id,
             replica_count,
@@ -87,8 +85,8 @@ impl Regency {
     }
 
     /// Returns the id of the current leader (`creg mod |R|`).
-    pub fn current_leader_id(&self) -> ReplicaId {
-        self.current % self.replica_count
+    pub fn current_leader_id(&self) -> NodeId {
+        crate::common::select_leader(self.current, self.replica_count)
     }
 
     /// Returns `true` if the synchronization phase is in progress, `false` otherwise.
@@ -101,7 +99,7 @@ impl Regency {
     /// # Errors
     ///
     /// This function will return an error if a regency change is already in progress.
-    pub fn start_change(&mut self) -> Result<(), RegencyError> {
+    pub(crate) fn start_change(&mut self) -> Result<(), RegencyError> {
         match self.state {
             RegencyState::Stable => {
                 self.next = self.current + 1;
@@ -117,7 +115,7 @@ impl Regency {
     /// # Errors
     ///
     /// This function will return an error if the current regency is stable.
-    pub fn end_change(&mut self) -> Result<(), RegencyError> {
+    pub(crate) fn end_change(&mut self) -> Result<(), RegencyError> {
         match self.state {
             RegencyState::Changing => {
                 self.tmp.clear();
@@ -137,11 +135,12 @@ impl Regency {
     ///
     /// This function will return an error if the given regency number is different from the
     /// expected next regency.
-    pub fn try_add_stop_vote(
-        &mut self, regency: RegencyNumber, sender: ReplicaAddr, requests: RequestsById,
+    pub(crate) fn try_add_stop_vote(
+        &mut self, regency: RegencyNumber, sender: NodeId, requests: RequestsById,
     ) -> Result<StopQuorum, StopError> {
-        if self.current + 1 != regency {
-            return Err(StopError::OutOfSync);
+        let expected = self.current + 1;
+        if expected != regency {
+            return Err(StopError::OutOfSync(expected));
         }
         if let Entry::Vacant(e) = self.stop_tracker.entry(regency) {
             e.insert(HashSet::default());
@@ -174,11 +173,12 @@ impl Regency {
     /// sent by the given replica and the log validity predicate returns true.
     /// Finally, returns all logs that were collected for the given regency if a quorum of '|R| - f'
     /// valid logs has been reached, `None` otherwise.
-    pub fn try_add_stopdata_log<F>(
-        &mut self, regency: RegencyNumber, log: DecisionLog, sender: ReplicaAddr, verify: F,
-    ) -> Result<Option<HashMap<ReplicaAddr, DecisionLog>>, StopDataError>
+    pub(crate) fn try_add_stopdata_log<F>(
+        &mut self, regency: RegencyNumber, log: DecisionLog<TDecisionProof>, sender: NodeId,
+        verify: F,
+    ) -> Result<Option<HashMap<NodeId, DecisionLog<TDecisionProof>>>, StopDataError>
     where
-        F: Fn(&Signed<Decision>) -> bool,
+        F: Fn(&TDecisionProof) -> bool,
     {
         // I'm assuming that, at line 24 of algo 3, the value of 'creg' that comes with StopData
         // needs to match with that of the local creg var.
@@ -192,14 +192,11 @@ impl Regency {
             return Err(StopDataError::InvalidLog);
         }
 
-        if let Entry::Vacant(e) = self.stopdata_tracker.entry(regency) {
-            e.insert(HashMap::default());
-        }
-        self.stopdata_tracker.get_mut(&regency).unwrap().insert(sender, log);
+        self.stopdata_tracker.entry(regency).or_default().insert(sender, log);
         if self.stopdata_tracker[&regency].len() < self.replica_count - self.f {
             return Ok(None);
         }
-        Ok(Some(self.stopdata_tracker[&regency].clone()))
+        Ok(Some(self.stopdata_tracker.remove(&regency).unwrap()))
     }
 
     /// Checks whether the given Sync logs sent by the new leader are valid.
@@ -209,11 +206,12 @@ impl Regency {
     /// # Errors
     ///
     /// Returns `SyncError::OutOfSync` if there is no ongoing synchronization for the given regency.
-    pub fn check_sync_logs<F>(
-        &mut self, regency: RegencyNumber, logs: HashMap<ReplicaAddr, DecisionLog>, verify: F,
-    ) -> Result<Option<DecisionLog>, SyncError>
+    pub(crate) fn check_sync_logs<F>(
+        &mut self, regency: RegencyNumber, logs: HashMap<NodeId, DecisionLog<TDecisionProof>>,
+        verify: F,
+    ) -> Result<Option<DecisionLog<TDecisionProof>>, SyncError>
     where
-        F: Fn(&Signed<Decision>) -> bool,
+        F: Fn(&TDecisionProof) -> bool,
     {
         if !self.needs_syncing(regency) {
             return Err(SyncError::OutOfSync);

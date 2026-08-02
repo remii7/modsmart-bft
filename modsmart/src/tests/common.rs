@@ -1,30 +1,32 @@
-use std::{error::Error, net::SocketAddr, time::Duration};
+use std::{net::SocketAddr, time::Duration};
 
 use tokio::sync::mpsc;
 
 use mockall::mock;
 use network::{
-    crypto::pk::{PrivateKey, Signed, Signer, Verifier},
-    p2p::peer::{BroadcastResultHandle, Contact, Message, Peer, SendResultHandle},
-    trust::Trusted,
+    crypto::pk::{PrivateKey, Signed, Signer},
+    p2p::peer::{BroadcastResultHandle, Message, Peer, PeerReceiver, PeerSender, SendResultHandle},
 };
 
-use crate::{node::config::FairnessPredicate, request::Request, vpconsensus::Decision};
+use crate::{node::config::FairnessPredicate, request::Request};
 
 pub(crate) const HOSTNAME: &str = "localhost";
 
 mock! {
     pub Peer {}
-    impl Peer for Peer {
-        fn send(&self, to: Contact, data: Vec<u8>) -> SendResultHandle;
-        fn broadcast(&self, peers: &[Contact], data: &[u8]) -> BroadcastResultHandle;
+    impl Peer for Peer {}
+    impl PeerSender for Peer {
+        fn send(&self, to: SocketAddr, data: Vec<u8>) -> SendResultHandle;
+        fn broadcast(&self, peers: &[SocketAddr], data: &[u8]) -> BroadcastResultHandle;
         fn address(&self) -> SocketAddr;
+    }
+    impl PeerReceiver for Peer {
         fn rx(&mut self) -> &mut mpsc::Receiver<Message>;
     }
 }
 
 pub(crate) fn mock_fair(max_batch: usize) -> Box<FairnessPredicate> {
-    Box::new(move |to_order| to_order.iter().take(max_batch).cloned().collect())
+    Box::new(move |to_order| to_order.values().take(max_batch).cloned().collect())
 }
 
 pub(crate) async fn assert_task_does_not_panic(task: tokio::task::JoinHandle<()>, wait: Duration) {
@@ -52,38 +54,4 @@ pub fn signed_request(
 ) -> Result<Signed<Request>, Box<dyn std::error::Error + Send + Sync>> {
     let signature = key.sign(&req)?;
     Ok(Signed::<Request>::new(req, signature))
-}
-
-/// Signs using the private key of a replica to simplify tests.
-pub struct MockDecisionSigner<'a> {
-    key: &'a PrivateKey,
-}
-
-impl<'a> Signer<Decision> for MockDecisionSigner<'a> {
-    fn sign(&self, decision: &Decision) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
-        self.key.sign(decision)
-    }
-}
-
-pub fn signed_decision(
-    decision: Decision, key: &PrivateKey,
-) -> Result<Signed<Decision>, Box<dyn Error + Send + Sync>> {
-    let signature = MockDecisionSigner { key }.sign(&decision)?;
-    Ok(Signed::<Decision>::new(decision, signature))
-}
-
-/// Verifies using the public key of the signer replica to simplify tests.
-pub struct MockDecisionVerifier {
-    pub replicas: Trusted,
-}
-
-impl Verifier<Decision> for MockDecisionVerifier {
-    fn verify(
-        &self, decision: &Decision, signature: &[u8],
-    ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let Some(key) = self.replicas.public_key(*decision.replica()) else {
-            return Err("Pubkey not found".into());
-        };
-        key.verify(decision, signature)
-    }
 }

@@ -1,7 +1,12 @@
-use std::{collections::HashSet, error::Error, fmt::Display, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    error::Error,
+    fmt::Display,
+    time::Duration,
+};
 
 use network::{
-    crypto::pk::{PrivateKey, Signed, Signer},
+    crypto::pk::{PrivateKey, Signature, Signed, Verifier},
     p2p::peer::Peer,
     trust::Trusted,
 };
@@ -9,98 +14,137 @@ use serde_wrapper::{deserialize, serialize};
 use tokio::time::timeout;
 
 use crate::{
-    common::derive_f,
+    common::{Command, CommandResult, NodeId, Sequence, derive_f},
     request::{Reply, Request},
-    types::{ReplicaAddr, Sequence},
 };
 
 pub struct ClientConfig {
+    id: NodeId,
     private_key: PrivateKey,
     recv_timeout: Duration,
 }
 
 /// Models a client as described in the Mod-SMaRt paper. Can be used to send a
 /// command to all known replicas via [`Client<P>::invoke`].
-pub struct Client<TPeer: Peer> {
+pub struct Client<P: Peer> {
     replicas: Trusted,
     next_sequence: Sequence,
-    replica_comm: TPeer,
+    peer: P,
     config: ClientConfig,
 }
 
 impl<P: Peer> Client<P> {
     /// Creates a new [`Client<P>`].
     ///
-    /// `replica_comm` will be used to communicate with the set of trusted replicas.
+    /// `net` will be used to communicate with the set of trusted replicas.
     /// `config` needs to be built via a `ClientConfigBuilder` instance.
-    pub fn new(replicas: Trusted, replica_comm: P, config: ClientConfig) -> Self {
-        Client { replicas, next_sequence: 0, replica_comm, config }
+    pub fn new(replicas: Trusted, peer: P, config: ClientConfig) -> Self {
+        Client { replicas, next_sequence: 0, peer, config }
     }
 
     /// Sends the given serialized command to all trusted replicas and waits for `f + 1` replies
     /// (where `f` is derived from the set of trusted replicas `R` as `(|R| - 1) / 3`), then returns
-    /// one of such replies.
+    /// the result of that command's execution.
     ///
     /// # Errors
     ///
     /// This function will return an error if the request cannot be signed or if replicas time out
     /// before enough valid replies are received.
-    pub async fn invoke(&mut self, cmd: Vec<u8>) -> Result<Reply, Box<dyn Error + Send + Sync>> {
+    pub async fn invoke(
+        &mut self, cmd: Command,
+    ) -> Result<CommandResult, Box<dyn Error + Send + Sync>> {
         self.next_sequence += 1;
-        let client_addr = self.replica_comm.address();
-        let request = Request::new(client_addr, self.next_sequence, cmd);
-        let proof = self.config.private_key.sign(&request)?;
-        let request = serialize(&Signed::<Request>::new(request, proof))?;
+        let request = Request::new(self.config.id, self.next_sequence, cmd);
+        let request = Signed::<Request>::from_signer(request, &self.config.private_key)?;
         // TODO Retry on error
-        log::info!("Broadcasting to {} replicas", self.replicas.contacts().len());
-        self.replica_comm.broadcast(self.replicas.contacts(), &request);
+        log::info!("Broadcasting to {} replicas", self.replicas.addresses().len());
+        self.peer.broadcast(self.replicas.addresses(), &serialize(&request)?);
+        self.gather_replies(self.next_sequence).await
+    }
 
-        let mut replies = HashSet::<(Reply, ReplicaAddr)>::new();
-        while !self.has_enough_replies(&replies)
-            && let Ok(Some(msg)) =
-                timeout(self.config.recv_timeout, self.replica_comm.rx().recv()).await
+    /// Gathers f+1 identical replies to the request with the given sequence number.
+    ///
+    /// Since the current logic is executed serially, there can never be more than one active
+    /// request at a time for this client and any replies with an unexpected sequence number must
+    /// be for already-resolved requests.
+    ///
+    /// TODO Concurrent requests
+    #[inline]
+    async fn gather_replies(
+        &mut self, expected: Sequence,
+    ) -> Result<CommandResult, Box<dyn Error + Send + Sync>> {
+        let mut replicas_by_result: HashMap<CommandResult, HashSet<NodeId>> = HashMap::new();
+        let mut final_result: Option<CommandResult> = None;
+
+        while final_result.is_none()
+            && let Ok(Some(msg)) = timeout(self.config.recv_timeout, self.peer.rx().recv()).await
         {
-            let Ok(reply) = deserialize::<Reply>(&msg.data) else {
+            let Ok(signed_reply) = deserialize::<Signed<Reply>>(&msg.data) else {
                 continue;
             };
-            let sequence = reply.sequence;
-            let to_insert = (reply, msg.source);
-            if sequence == self.next_sequence && !replies.contains(&to_insert) {
-                replies.insert(to_insert);
-                log::info!("New reply from {} (seq {})", msg.source, sequence);
-            } else {
-                log::warn!("Discarded reply from {} (seq {})", msg.source, sequence);
+            let (reply, signature): (Reply, Signature) = signed_reply.into();
+            let (replica_id, sequence) = *reply.id();
+            let Some(replica_key) = self.replicas.public_key(replica_id) else {
+                log::warn!("Discarded reply from unknown replica {replica_id} (seq {sequence})");
+                continue;
+            };
+            if let Err(_) = replica_key.verify(&reply, &signature) {
+                log::warn!("Invalid reply signature from replica {replica_id} (seq {sequence})");
+                continue;
+            }
+            if sequence != expected {
+                log::warn!(
+                    "Unexpected seq from replica {replica_id} ({sequence} instead of {expected})",
+                );
+                continue;
+            }
+            let result = reply.into_result();
+            let replicas = {
+                // Only clone the result if an entry does not already exist
+                match replicas_by_result.get_mut(&result) {
+                    Some(replicas) => replicas,
+                    None => replicas_by_result.entry(result.clone()).or_default(),
+                }
+            };
+            if !replicas.insert(replica_id) {
+                log::warn!(
+                    "Discarded duplicate reply from replica {} (seq {})",
+                    replica_id,
+                    sequence
+                );
+                continue;
+            }
+
+            log::info!("New reply from replica {} (seq {})", replica_id, sequence);
+            if replicas.len() >= self.reply_threshold() {
+                final_result = Some(result);
             }
         }
 
-        match replies.iter().last() {
-            Some((reply, _)) if self.has_enough_replies(&replies) => Ok(reply.clone()),
-            _ => Err(format!(
-                "Insufficient number of replies (got {}, but {} were needed)",
-                replies.len(),
-                self.reply_threshold()
-            )
-            .into()),
+        match final_result {
+            Some(result) => Ok(result),
+            None => {
+                Err(format!("Insufficient number of replies (needed {})", self.reply_threshold())
+                    .into())
+            }
         }
     }
 
-    fn has_enough_replies(&self, replies: &HashSet<(Reply, ReplicaAddr)>) -> bool {
-        replies.len() >= self.reply_threshold()
-    }
-
     fn reply_threshold(&self) -> usize {
-        derive_f(self.replicas.contacts().len()) + 1
+        derive_f(self.replicas.addresses().len()) + 1
     }
 }
 
 #[derive(Default)]
 pub struct ClientConfigBuilder {
+    id: Option<NodeId>,
     private_key: Option<PrivateKey>,
     recv_timeout: Duration,
 }
 
 #[derive(Debug)]
 pub enum ClientConfigError {
+    IdMissing,
     PrivateKeyMissing,
 }
 
@@ -108,7 +152,14 @@ impl ClientConfigBuilder {
     #[must_use]
     pub fn new() -> Self {
         const RECV_TIMEOUT: Duration = Duration::from_secs(1);
-        Self { private_key: None, recv_timeout: RECV_TIMEOUT }
+        Self { id: None, private_key: None, recv_timeout: RECV_TIMEOUT }
+    }
+
+    /// Numeric ID that uniquely identifies this client.
+    #[must_use]
+    pub fn id(mut self, id: NodeId) -> Self {
+        self.id = Some(id);
+        self
     }
 
     /// Private key that will be used to sign requests. Trusted replicas need to have access to
@@ -133,10 +184,13 @@ impl ClientConfigBuilder {
     ///
     /// This function will return an error if a private key was not supplied beforehand.
     pub fn build(self) -> Result<ClientConfig, ClientConfigError> {
+        let Some(id) = self.id else {
+            return Err(ClientConfigError::IdMissing);
+        };
         let Some(private_key) = self.private_key else {
             return Err(ClientConfigError::PrivateKeyMissing);
         };
-        Ok(ClientConfig { private_key, recv_timeout: self.recv_timeout })
+        Ok(ClientConfig { id, private_key, recv_timeout: self.recv_timeout })
     }
 }
 
@@ -144,6 +198,7 @@ impl Error for ClientConfigError {}
 impl Display for ClientConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            ClientConfigError::IdMissing => write!(f, "ID not set"),
             ClientConfigError::PrivateKeyMissing => write!(f, "Private key not set"),
         }
     }
@@ -151,11 +206,10 @@ impl Display for ClientConfigError {
 
 #[cfg(test)]
 mod tests {
-    use mockall::mock;
     use network::{
         crypto::{
-            keygen::{derive_private_public_keys, generate_key_pair},
-            pk::PublicKey,
+            keygen::{derive_private_public_keys, generate_key_pair, self_signed_cert},
+            pk::{CertificateDer, PrivateKey, PublicKey, Signed, Signer},
         },
         p2p::peer::*,
         trust::Trusted,
@@ -163,90 +217,119 @@ mod tests {
     use serde_wrapper::serialize;
     use tokio::sync::mpsc;
 
-    use std::net::SocketAddr;
+    use std::time::Duration;
 
     use crate::{
         client::{Client, ClientConfigBuilder, Reply},
-        tests::common::HOSTNAME,
+        common::{NodeAddr, Sequence},
+        tests::common::{HOSTNAME, MockPeer},
     };
 
     const REPLICA_COUNT: usize = 4;
-    const TEST_REP: &str = "test";
+    const TEST_RESULT: &str = "test";
 
     #[tokio::test]
     async fn receive_f_plus_1_replies_from_different_replicas() {
-        let (mut client, tx) = fixture(REPLICA_COUNT);
-        let rep = serialize(&Reply { sequence: 1, result: TEST_REP.as_bytes().to_vec() }).unwrap();
-        for Contact { address, .. } in client.replicas.contacts() {
-            tx.send(Message { data: rep.clone(), source: *address }).await.unwrap();
+        let (mut client, tx, replica_keys) = fixture(REPLICA_COUNT);
+        for (id, cert) in client.replicas.certs().iter().enumerate() {
+            let reply = Reply::new(id, 1, TEST_RESULT.as_bytes().to_vec());
+            let signature = replica_keys[id].sign(&reply).unwrap();
+            let signed = serialize(&Signed::new(reply, signature)).unwrap();
+            tx.send(Message::new(signed, cert.clone())).await.unwrap();
         }
         let res = client.invoke(Vec::new()).await.unwrap();
-        assert_eq!(res.sequence, 1);
-        assert_eq!(res.result, TEST_REP.as_bytes().to_vec());
+        assert_eq!(res, TEST_RESULT.as_bytes().to_vec());
+    }
+
+    #[tokio::test]
+    async fn discard_replies_with_invalid_signatures() {
+        let (mut client, tx, replica_keys) = fixture(REPLICA_COUNT);
+        // Sign all replies with the same key
+        let key = &replica_keys[0];
+        for (id, cert) in client.replicas.certs().iter().enumerate() {
+            let reply = Reply::new(id, 1, TEST_RESULT.as_bytes().to_vec());
+            let signature = key.sign(&reply).unwrap();
+            let signed = serialize(&Signed::new(reply, signature)).unwrap();
+            tx.send(Message::new(signed, cert.clone())).await.unwrap();
+        }
+        assert!(client.invoke(Vec::new()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn discard_replies_with_unexpected_sequence() {
+        const WRONG_SEQUENCE: Sequence = 10;
+        let (mut client, tx, replica_keys) = fixture(REPLICA_COUNT);
+        for (id, cert) in client.replicas.certs().iter().enumerate() {
+            let reply = Reply::new(id, WRONG_SEQUENCE, TEST_RESULT.as_bytes().to_vec());
+            let signature = replica_keys[id].sign(&reply).unwrap();
+            let signed = serialize(&Signed::new(reply, signature)).unwrap();
+            tx.send(Message::new(signed, cert.clone())).await.unwrap();
+        }
+        assert!(client.invoke(Vec::new()).await.is_err());
     }
 
     #[tokio::test]
     async fn discard_duplicate_replies() {
-        let (mut client, tx) = fixture(REPLICA_COUNT);
-        let rep = serialize(&Reply { sequence: 1, result: TEST_REP.as_bytes().to_vec() }).unwrap();
-        let source = client.replicas.contact(0).unwrap().address;
+        let (mut client, tx, replica_keys) = fixture(REPLICA_COUNT);
+        let reply = Reply::new(0, 1, TEST_RESULT.as_bytes().to_vec());
+        let signature = replica_keys[0].sign(&reply).unwrap();
+        let signed = serialize(&Signed::new(reply, signature)).unwrap();
+        let source = client.replicas.cert(0).unwrap();
+
         for _ in 0..REPLICA_COUNT {
-            tx.send(Message { data: rep.clone(), source }).await.unwrap();
+            tx.send(Message::new(signed.clone(), source.clone())).await.unwrap();
         }
         assert!(client.invoke(Vec::new()).await.is_err());
     }
 
     #[tokio::test]
     async fn discard_replies_if_they_cannot_be_deserialized() {
-        let (mut client, tx) = fixture(REPLICA_COUNT);
-        let wrong_format = TEST_REP.as_bytes().to_vec();
-        for Contact { address, .. } in client.replicas.contacts() {
-            tx.send(Message { data: wrong_format.clone(), source: *address }).await.unwrap();
+        let (mut client, tx, _) = fixture(REPLICA_COUNT);
+        let wrong_format = TEST_RESULT.as_bytes().to_vec();
+        for cert in client.replicas.certs() {
+            tx.send(Message::new(wrong_format.clone(), cert.clone())).await.unwrap();
         }
         assert!(client.invoke(Vec::new()).await.is_err());
     }
 
     #[tokio::test]
     async fn timeout_if_no_replies_received() {
-        let (mut client, _) = fixture(REPLICA_COUNT);
+        let (mut client, _, _) = fixture(REPLICA_COUNT);
         assert!(client.invoke(Vec::new()).await.is_err());
     }
 
-    fn fixture(replica_count: usize) -> (Client<MockPeer>, mpsc::Sender<Message>) {
+    fn fixture(replica_count: usize) -> (Client<MockPeer>, mpsc::Sender<Message>, Vec<PrivateKey>) {
+        const RECV_TIMEOUT: Duration = Duration::from_millis(250);
         let _ = env_logger::builder().filter_level(log::LevelFilter::Info).is_test(true).try_init();
 
-        let mut replica_comm = MockPeer::new();
-        replica_comm.expect_address().returning(|| "127.0.0.1:6000".parse().unwrap());
-        replica_comm.expect_send().returning(|_, _| tokio::spawn(async { Ok(()) }));
-        replica_comm.expect_broadcast().returning(|_, _| vec![]);
+        let mut peer = MockPeer::new();
+        peer.expect_address().returning(|| "127.0.0.1:6000".parse().unwrap());
+        peer.expect_send().returning(|_, _| tokio::spawn(async { Ok(()) }));
+        peer.expect_broadcast().returning(|_, _| vec![]);
         let (tx, rx) = mpsc::channel(32);
-        replica_comm.expect_rx().return_var(rx);
+        peer.expect_rx().return_var(rx);
 
-        let (private_key, _) = derive_private_public_keys(&generate_key_pair());
-        let config = ClientConfigBuilder::new().private_key(private_key).build().unwrap();
+        let (client_privkey, _) = derive_private_public_keys(&generate_key_pair());
+        let replica_pairs: Vec<_> = (0..replica_count).map(|_| generate_key_pair()).collect();
+        let replica_keys: Vec<_> =
+            replica_pairs.iter().map(|p| derive_private_public_keys(&p)).collect();
         // Supply fake addresses so that the client knows how many replies it has to wait for
-        let replicas: Vec<(Contact, PublicKey)> = (0..replica_count)
+        let replicas_info: Vec<(NodeAddr, PublicKey, CertificateDer<'static>)> = (0..replica_count)
             .map(|i| {
                 (
-                    Contact::new(
-                        format!("127.0.0.1:{}", 5000 + i).parse().unwrap(),
-                        HOSTNAME.to_string(),
-                    ),
-                    derive_private_public_keys(&generate_key_pair()).1,
+                    format!("127.0.0.1:{}", 5000 + i).parse().unwrap(),
+                    replica_keys[i].1,
+                    self_signed_cert(&replica_pairs[i], HOSTNAME),
                 )
             })
             .collect();
-        let client = Client::new(Trusted::new(replicas), replica_comm, config);
-        (client, tx)
-    }
-
-    mock! {
-        pub Peer {}
-        impl Peer for Peer {
-            fn send(&self, to: Contact, data: Vec<u8>) -> SendResultHandle;
-            fn broadcast(&self, peers: &[Contact], data: &[u8]) -> BroadcastResultHandle;
-            fn address(&self) -> SocketAddr;
-            fn rx(&mut self) -> &mut mpsc::Receiver<Message>;
-        }
+        let config = ClientConfigBuilder::new()
+            .id(0)
+            .private_key(client_privkey)
+            .recv_timeout(RECV_TIMEOUT)
+            .build()
+            .unwrap();
+        let client = Client::new(Trusted::new(replicas_info), peer, config);
+        (client, tx, replica_keys.into_iter().map(|p| p.0).collect())
     }
 }

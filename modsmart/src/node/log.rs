@@ -1,29 +1,149 @@
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, HashMap},
+    error::Error,
+};
 
 use network::crypto::pk::Signed;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::{types::ConsensusInstance, vpconsensus::Decision};
+use crate::{
+    common::{ConsensusInstance, NodeId, Sequence},
+    request::{Request, RequestId},
+    vpconsensus::{Decision, DecisionProof},
+};
 
-type LogType = BTreeMap<ConsensusInstance, Signed<Decision>>;
+pub type RequestsById = HashMap<RequestId, Signed<Request>>;
+
+/// Holds the ToOrder set of requests and keeps track of the last sequence number used by a client.
+#[derive(Default)]
+pub struct RequestLog {
+    to_order: RequestsById,
+    last_sequence: HashMap<NodeId, Sequence>,
+}
+
+impl RequestLog {
+    /// Returns an immutable reference to the ToOrder set.
+    pub fn to_order(&self) -> &RequestsById {
+        &self.to_order
+    }
+
+    pub fn ids(&self) -> impl Iterator<Item = RequestId> {
+        self.to_order.keys().copied()
+    }
+
+    /// Returns the last sequence number used by the given client, or 0 if that client has not sent
+    /// any requests yet.
+    pub fn last_sequence(&self, client: &NodeId) -> Sequence {
+        *self.last_sequence.get(client).unwrap_or(&0)
+    }
+
+    /// Returns the sequence number that the given client is expected to use for its next request.
+    pub fn next_sequence(&self, client: &NodeId) -> Sequence {
+        self.last_sequence(client) + 1
+    }
+
+    /// Adds the given request to this log and updates the last sequence number used by the client
+    /// that sent the request.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the request comes with an unexpected sequence number.
+    pub fn try_add(
+        &mut self, request: Signed<Request>,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let id = *request.data().id();
+        let seq = self.next_sequence(&request.data().client());
+        if request.data().sequence() != seq {
+            return Err(format!(
+                "Invalid request from {:?}: sequence is {}, expected {seq}",
+                id.0, id.1,
+            )
+            .into());
+        }
+        self.to_order.insert(id, request);
+        self.last_sequence.insert(id.0, seq);
+        Ok(())
+    }
+
+    /// Atomically adds the given batch to the ToOrder set. No changes will be made if any of
+    /// the requests are not valid with respect to the given predicate.
+    pub fn try_add_batch<F>(
+        &mut self, batch: &[Signed<Request>], validate: F,
+    ) -> Result<(), Box<dyn Error + Send + Sync>>
+    where
+        F: Fn(&Signed<Request>) -> Result<(), Box<dyn Error + Send + Sync>>,
+    {
+        // TODO Reduce the number of allocations
+        let mut temp_last_sequence = self.last_sequence.clone();
+        let mut batch = batch.to_owned();
+        // Make sure seq numbers appear monotonically, otherwise the last sequence check might fail
+        // too early
+        batch.sort_by(|a, b| a.data().sequence().cmp(&b.data().sequence()));
+        for request in batch.iter() {
+            let id = *request.data().id();
+            if self.is_already_validated(&id) {
+                continue;
+            }
+
+            validate(request)?;
+
+            let client = request.data().client();
+            let expected = temp_last_sequence.get(&client).copied().unwrap_or(0) + 1;
+            if request.data().sequence() != expected {
+                return Err(format!(
+                    "Invalid request from {:?}: got seq {}, expected {expected}",
+                    id.0, id.1,
+                )
+                .into());
+            }
+            temp_last_sequence.insert(client, expected);
+        }
+
+        for request in batch {
+            self.to_order.insert(*request.data().id(), request);
+            std::mem::swap(&mut self.last_sequence, &mut temp_last_sequence);
+        }
+
+        Ok(())
+    }
+
+    /// Returns `true` if a request with the given ID exists in the ToOrder set, `false` otherwise.
+    pub fn is_already_validated(&self, id: &RequestId) -> bool {
+        self.to_order.contains_key(id)
+    }
+
+    /// Removes the request with the given ID from the ToOrder set and returns it if it exists,
+    /// otherwise returns `None`.
+    pub(crate) fn remove(&mut self, id: &RequestId) -> Option<Signed<Request>> {
+        self.to_order.remove(id)
+    }
+
+    /// Extends the ToOrder set with the given requests.
+    pub(crate) fn extend(&mut self, other: RequestsById) {
+        // Does last_sequence also need to be updated even though algorithm 3 doesn't show it?
+        self.to_order.extend(other);
+    }
+}
 
 /// Container for [`Decision`] objects.
 #[derive(Default, Serialize, Deserialize, Clone)]
-pub(crate) struct DecisionLog {
-    log: LogType,
+#[serde(bound = "TProof: DeserializeOwned")]
+pub(crate) struct DecisionLog<TProof: DecisionProof> {
+    log: BTreeMap<ConsensusInstance, (Decision, TProof)>,
 }
 
-impl DecisionLog {
+impl<TProof: DecisionProof> DecisionLog<TProof> {
     pub(crate) fn new() -> Self {
         Self { log: BTreeMap::default() }
     }
 
-    pub(crate) fn insert(&mut self, decision: Signed<Decision>) -> Option<Signed<Decision>> {
-        self.log.insert(*decision.data().instance(), decision)
+    pub(crate) fn insert(&mut self, entry: (Decision, TProof)) -> Option<(Decision, TProof)> {
+        let instance = *entry.0.instance();
+        self.log.insert(instance, entry)
     }
 
     /// Consumes this `DecisionLog` and gives ownership of the underlying log to the caller.
-    pub(crate) fn into(self) -> LogType {
+    pub(crate) fn into(self) -> BTreeMap<ConsensusInstance, (Decision, TProof)> {
         self.log
     }
 
@@ -47,8 +167,8 @@ impl DecisionLog {
     /// Returns `true` if all proofs are valid, `false` otherwise.
     pub(crate) fn all_valid<'a, F>(&self, verify: F) -> bool
     where
-        F: Fn(&Signed<Decision>) -> bool,
+        F: Fn(&TProof) -> bool,
     {
-        self.log.iter().all(|d| verify(d.1))
+        self.log.iter().all(|(_, (_, proof))| verify(proof))
     }
 }

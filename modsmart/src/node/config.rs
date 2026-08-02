@@ -1,15 +1,15 @@
 use std::{error::Error, fmt::Display, time::Duration};
 
-use network::crypto::pk::Signed;
+use network::crypto::pk::{PrivateKey, Signed};
 
-use crate::{request::Request, types::ReplicaId};
+use crate::{common::NodeId, node::log::RequestsById, request::Request};
 
 /// Predicate used by replicas to select the next batch of requests when calling VP-Propose.
-pub type FairnessPredicate =
-    dyn for<'a> FnMut(&Vec<&'a Signed<Request>>) -> Vec<&'a Signed<Request>> + Send;
+pub type FairnessPredicate = dyn FnMut(&RequestsById) -> Vec<Signed<Request>> + Send;
 
 pub struct ReplicaConfig {
-    pub id: ReplicaId,
+    pub id: NodeId,
+    pub private_key: PrivateKey,
     pub request_timeout: Duration,
     pub timeout_buffer_size: usize,
     pub fairness_predicate: Box<FairnessPredicate>,
@@ -17,7 +17,8 @@ pub struct ReplicaConfig {
 
 #[derive(Default)]
 pub struct ReplicaConfigBuilder {
-    id: Option<ReplicaId>,
+    id: Option<NodeId>,
+    private_key: Option<PrivateKey>,
     request_timeout: Duration,
     timeout_buffer_size: usize,
     fairness_predicate: Option<Box<FairnessPredicate>>,
@@ -26,13 +27,14 @@ pub struct ReplicaConfigBuilder {
 #[derive(Debug)]
 pub enum ReplicaConfigError {
     IdMissing,
+    PrivateKeyMissing,
     PredicateMissing,
 }
 
 impl ReplicaConfigBuilder {
-    /// Creates a new [`ReplicaConfigBuilder`] for constructing [`ReplicaConfig`] objects.
+    /// Creates a new [`ReplicaConfigBuilder`] for constructing [`ReplicaConfig`] values.
     ///
-    /// `id` and `fairness_predicate` must be provided manually.
+    /// Id, private key and fairness predicate must be provided manually.
     /// Default values:
     /// - `request_timeout` (500 ms)
     /// - `timeout_buffer_size` (256)
@@ -43,6 +45,7 @@ impl ReplicaConfigBuilder {
 
         Self {
             id: None,
+            private_key: None,
             request_timeout: REQUEST_TIMEOUT,
             timeout_buffer_size: TIMEOUT_BUFFER_SIZE,
             fairness_predicate: None,
@@ -50,8 +53,14 @@ impl ReplicaConfigBuilder {
     }
 
     #[must_use]
-    pub fn id(mut self, id: ReplicaId) -> ReplicaConfigBuilder {
+    pub fn id(mut self, id: NodeId) -> ReplicaConfigBuilder {
         self.id = Some(id);
+        self
+    }
+
+    #[must_use]
+    pub fn private_key(mut self, key: PrivateKey) -> ReplicaConfigBuilder {
+        self.private_key = Some(key);
         self
     }
 
@@ -77,17 +86,21 @@ impl ReplicaConfigBuilder {
     ///
     /// # Errors
     ///
-    /// This function will return an error if either the id or the fairness predicate are
+    /// This function will return an error if either the id, private key or fairness predicate are
     /// not supplied manually.
     pub fn build(self) -> Result<ReplicaConfig, ReplicaConfigError> {
         let Some(id) = self.id else {
             return Err(ReplicaConfigError::IdMissing);
+        };
+        let Some(private_key) = self.private_key else {
+            return Err(ReplicaConfigError::PrivateKeyMissing);
         };
         let Some(predicate) = self.fairness_predicate else {
             return Err(ReplicaConfigError::PredicateMissing);
         };
         Ok(ReplicaConfig {
             id,
+            private_key,
             request_timeout: self.request_timeout,
             timeout_buffer_size: self.timeout_buffer_size,
             fairness_predicate: predicate,
@@ -100,6 +113,7 @@ impl Display for ReplicaConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ReplicaConfigError::IdMissing => write!(f, "Replica ID not set"),
+            ReplicaConfigError::PrivateKeyMissing => write!(f, "Private key not set"),
             ReplicaConfigError::PredicateMissing => write!(f, "Fairness predicate not set"),
         }
     }

@@ -1,69 +1,98 @@
 use std::error::Error;
 
-use network::crypto::pk::{Signable, Signed};
-use serde::{Deserialize, Serialize};
-use serde_wrapper::serialize_into_writer;
-use tokio::sync::mpsc;
-
-use crate::{
-    request::Request,
-    types::{ConsensusInstance, RegencyNumber, ReplicaId},
-};
-
 #[cfg(test)]
 use mockall::automock;
+use network::crypto::pk::{Signable, Signed};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-/// VP-Consensus primitives from the paper. `VP-Decide` is modelled separately as type `Decision`.
-#[cfg_attr(test, automock)]
+use crate::{
+    common::{ConsensusInstance, NodeId},
+    node::{log::RequestLog, regency::Regency, state::State},
+    request::{Request, RequestId},
+};
+
+pub trait ProtocolMessage: Serialize + DeserializeOwned + Signable {}
+pub trait DecisionProof: Serialize + DeserializeOwned + Clone + Default {}
+
+/// VP-Consensus primitives from the paper.
+#[cfg_attr(test, automock(type Protocol=test::MockVPProtocol; type Proof=test::MockProof;))]
 pub trait VPConsensus {
+    type Protocol: ProtocolMessage;
+    type Proof: DecisionProof;
+
     /// VP-Propose
-    // TODO Figure out how to pass gamma
-    fn propose<'a>(
-        &mut self, instance: ConsensusInstance, leader: ReplicaId, batch: Vec<&'a Signed<Request>>,
+    fn propose(
+        &mut self, instance: ConsensusInstance, batch: Vec<Signed<Request>>,
+        regency: &Regency<Self::Proof>,
     );
 
     /// VP-Timeout
-    fn timeout(&mut self, instance: ConsensusInstance, leader: ReplicaId, regency: RegencyNumber);
+    fn timeout(&mut self, instance: ConsensusInstance, regency: &Regency<Self::Proof>);
 
-    /// VP-Decide
-    fn on_decision(&mut self) -> &mut mpsc::Receiver<Signed<Decision>>;
+    // TODO Get rid of automock so I can use impl instead of dyn
+    fn handle_message(
+        &mut self, from: NodeId, message: Signed<Self::Protocol>, regency: &Regency<Self::Proof>,
+        requests: &mut RequestLog, state: &dyn State,
+    ) -> Option<Vec<(Decision, Self::Proof)>>;
+
+    fn verify_proof(&self, proof: &Self::Proof) -> Result<(), Box<dyn Error>>;
 }
 
 /// Models a decision made by the VP-Consensus module following a proposal from the leader.
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Decision {
-    replica: ReplicaId,
-    value: Vec<Signed<Request>>,
+    value: Vec<RequestId>,
     instance: ConsensusInstance,
 }
 
 impl Decision {
-    /// Creates a new `Decision` with the given replica ID, instance number and decided values.
-    pub fn new(
-        replica: ReplicaId, value: Vec<Signed<Request>>, instance: ConsensusInstance,
-    ) -> Self {
-        Self { replica, value, instance }
+    /// Creates a new `Decision` with the given instance number and decided values.
+    pub fn new(value: Vec<RequestId>, instance: ConsensusInstance) -> Self {
+        Self { value, instance }
     }
 
-    pub fn replica(&self) -> &ReplicaId {
-        &self.replica
-    }
-
-    pub fn value(&self) -> &[Signed<Request>] {
+    #[must_use]
+    pub fn value(&self) -> &[RequestId] {
         &self.value
     }
 
+    #[must_use]
     pub fn instance(&self) -> &ConsensusInstance {
         &self.instance
     }
 }
 
-impl Signable for Decision {
-    fn to_bytes(&self) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
-        let mut bytes = Vec::new();
-        serialize_into_writer(&self.replica, &mut bytes)?;
-        serialize_into_writer(&self.value, &mut bytes)?;
-        serialize_into_writer(&self.instance, &mut bytes)?;
-        Ok(bytes)
+// automock forces me to define this stuff here
+#[cfg(test)]
+pub(crate) mod test {
+    use crate::{
+        request::Request,
+        vpconsensus::{DecisionProof, ProtocolMessage},
+    };
+    use network::crypto::pk::{Signable, Signed};
+    use serde::{Deserialize, Serialize};
+    use serde_wrapper::serialize;
+
+    #[derive(Serialize, Deserialize)]
+    pub struct MockVPProtocol(pub Vec<Signed<Request>>);
+
+    #[derive(Clone, Serialize, Deserialize)]
+    pub enum MockProof {
+        Valid,
+        Invalid,
+    }
+
+    impl ProtocolMessage for MockVPProtocol {}
+    impl Signable for MockVPProtocol {
+        fn to_bytes(&self) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+            serialize(&self)
+        }
+    }
+
+    impl DecisionProof for MockProof {}
+    impl Default for MockProof {
+        fn default() -> Self {
+            Self::Valid
+        }
     }
 }
