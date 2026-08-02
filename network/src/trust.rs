@@ -1,46 +1,43 @@
 use std::net::SocketAddr;
 
-use crate::{crypto::pk::PublicKey, p2p::peer::Contact};
+use crate::crypto::pk::{CertificateDer, PublicKey};
 
-/// Set of trusted nodes that carries both their addresses and their public keys for signature
+/// Set of trusted nodes that stores their addresses, public keys and certificates for signature
 /// verification.
 #[derive(Clone)]
 pub struct Trusted {
-    contacts: Vec<Contact>,
+    addresses: Vec<SocketAddr>,
     keys: Vec<PublicKey>,
+    certs: Vec<CertificateDer<'static>>,
 }
 
 impl Trusted {
-    /// Creates a new [`Trusted`] set with the given contact-public key pairs.
+    /// Creates a new [`Trusted`] set with the given addresses, public keys and certificates.
     #[must_use]
-    pub fn new(nodes: Vec<(Contact, PublicKey)>) -> Self {
-        let mut contacts = Vec::with_capacity(nodes.len());
+    pub fn new(nodes: Vec<(SocketAddr, PublicKey, CertificateDer<'static>)>) -> Self {
+        let mut addresses = Vec::with_capacity(nodes.len());
         let mut keys = Vec::with_capacity(nodes.len());
+        let mut certs = Vec::with_capacity(nodes.len());
 
         for node in nodes {
-            contacts.push(node.0);
+            addresses.push(node.0);
             keys.push(node.1);
+            certs.push(node.2);
         }
 
-        Self { contacts, keys }
+        Self { addresses, keys, certs }
     }
 
-    /// Returns the contact info of the given node by index if it exists, `None` otherwise.
+    /// Returns the address of the given node by index if it exists, `None` otherwise.
     #[must_use]
-    pub fn contact(&self, node_idx: usize) -> Option<Contact> {
-        self.contacts.get(node_idx).cloned()
-    }
-
-    /// Returns the contact info of the given node by address if it exists, `None` otherwise.
-    #[must_use]
-    pub fn contact_by_addr(&self, addr: SocketAddr) -> Option<Contact> {
-        self.contacts.iter().find(|c| c.address == addr).cloned()
+    pub fn addr(&self, node_idx: usize) -> Option<SocketAddr> {
+        self.addresses.get(node_idx).copied()
     }
 
     /// Returns all known addresses.
     #[must_use]
-    pub fn contacts(&self) -> &[Contact] {
-        &self.contacts
+    pub fn addresses(&self) -> &[SocketAddr] {
+        &self.addresses
     }
 
     /// Returns the public key of the given node by index if it exists, `None` otherwise.
@@ -49,12 +46,21 @@ impl Trusted {
         self.keys.get(node_idx)
     }
 
-    /// Returns the public key of the given node by address if it exists, `None` otherwise.
+    /// Returns the certificate of the given node by index if it exists, `None` otherwise.
     #[must_use]
-    pub fn public_key_by_addr(&self, addr: SocketAddr) -> Option<&PublicKey> {
-        match self.contacts.iter().position(|c| c.address == addr) {
-            Some(idx) => self.keys.get(idx),
-            None => None,
-        }
+    pub fn cert(&self, id: usize) -> Option<&CertificateDer<'static>> {
+        self.certs.get(id)
+    }
+
+    /// Returns the ID of the given node by certificate if it exists, `None` otherwise.
+    #[must_use]
+    pub fn id_by_cert(&self, cert: &CertificateDer<'static>) -> Option<usize> {
+        self.certs.iter().position(|c| c == cert)
+    }
+
+    /// Returns all certificates.
+    #[must_use]
+    pub fn certs(&self) -> &[CertificateDer<'static>] {
+        &self.certs
     }
 }

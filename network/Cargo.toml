@@ -9,9 +9,10 @@ quinn = "0.11.9"
 tokio = { version = "1.52.3", features = ["macros", "sync", "time"] }
 tokio-util = { version = "0.7.18", features = ["rt"] }
 serde = { version = "1.0.228", features = ["derive"] }
-ed25519-dalek = { version = "2.2.0", features = ["pkcs8"] }
+ed25519-dalek = { version = "2.2.0", features = ["pkcs8", "serde"] }
 rcgen = "0.14.8"
-rustls = "0.23.41"
+# Need to keep aws-lc-rs disabled because it conflicts with quinn's own CryptoProvider
+rustls = { version = "0.23.41", default-features = false }
 log = "0.4.29"
 
 [dev-dependencies]

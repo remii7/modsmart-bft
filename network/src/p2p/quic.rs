@@ -1,6 +1,7 @@
 use crate::crypto::pk::{CertificateDer, PrivateKey};
 use crate::p2p::peer::{
-    BroadcastResultHandle, ConnectionError, Contact, Message, Peer, SendResultHandle, TaskError,
+    BroadcastResultHandle, Message, Peer, PeerReceiver, PeerSender, SendResultHandle, TaskError,
+    TaskErrorType,
 };
 
 use std::collections::{HashMap, HashSet};
@@ -18,12 +19,26 @@ const CONNECTION_TIMEOUT: Duration = Duration::from_millis(500);
 pub use quinn::ClientConfig;
 pub use quinn::ServerConfig;
 
-/// [`Peer`] implementation based on the QUIC protocol. Uses the `quinn` library.
-pub struct QuicPeer {
+type ConnectionId = usize;
+
+/// [`PeerSender`] implementation based on the QUIC protocol. Uses the `quinn` library.
+#[derive(Clone)]
+pub struct QuicSender {
     addr: SocketAddr,
     endpoint: Arc<quinn::Endpoint>,
+    hostnames_table: Arc<HashMap<SocketAddr, String>>,
     tx_sender: mpsc::Sender<SenderProtocol>,
+}
+
+/// [`PeerReceiver`] implementation that routes incoming messages through an mpsc channel.
+pub struct SimpleReceiver {
     rx_handle: mpsc::Receiver<Message>,
+}
+
+/// Combines [`QuicSender`] and [`SimpleReceiver`].
+pub struct QuicPeer {
+    sender: QuicSender,
+    receiver: SimpleReceiver,
 }
 
 impl QuicPeer {
@@ -38,6 +53,7 @@ impl QuicPeer {
     /// This function will return an error if the [`quinn::Endpoint`] configuration fails.
     pub fn new(
         bind_addr: SocketAddr, server_config: ServerConfig, client_config: ClientConfig,
+        hostnames_table: HashMap<SocketAddr, String>,
     ) -> Result<Self, Box<dyn Error>> {
         let mut endpoint = quinn::Endpoint::server(server_config, bind_addr)?;
         endpoint.set_default_client_config(client_config);
@@ -53,7 +69,11 @@ impl QuicPeer {
             SenderActor::new(rx_sender).run().await;
         });
 
-        Ok(QuicPeer { addr: bind_addr, endpoint, tx_sender, rx_handle })
+        let hostnames_table = Arc::new(hostnames_table);
+        Ok(QuicPeer {
+            sender: QuicSender { addr: bind_addr, endpoint, hostnames_table, tx_sender },
+            receiver: SimpleReceiver { rx_handle },
+        })
     }
 
     /// Creates a peer identified by a self-signed certificate `own_cert` and that will trust a
@@ -63,48 +83,82 @@ impl QuicPeer {
     ///
     /// This function will return an error if the [`quinn::Endpoint`] configuration fails.
     pub fn with_single_cert_configs(
-        bind_addr: SocketAddr, certs: &[CertificateDer<'static>], key: &PrivateKey,
+        bind_addr: SocketAddr, certs: &[CertificateDer<'static>],
+        hostnames_table: HashMap<SocketAddr, String>, key: &PrivateKey,
         own_cert: &CertificateDer<'static>,
     ) -> Result<Self, Box<dyn Error>> {
         let (server_config, client_config) = util::single_cert_configs(certs, key, own_cert)?;
-        Self::new(bind_addr, server_config, client_config)
+        Self::new(bind_addr, server_config, client_config, hostnames_table)
+    }
+
+    /// Clones the [`PeerSender`] component of this peer.
+    pub fn clone_sender(&self) -> QuicSender {
+        self.sender.clone()
     }
 }
 
-impl Peer for QuicPeer {
+impl Peer for QuicPeer {}
+
+impl PeerReceiver for QuicPeer {
+    #[inline]
+    fn rx(&mut self) -> &mut mpsc::Receiver<Message> {
+        self.receiver.rx()
+    }
+}
+
+impl PeerSender for QuicPeer {
+    #[inline]
+    fn send(&self, to: SocketAddr, data: Vec<u8>) -> SendResultHandle {
+        self.sender.send(to, data)
+    }
+
+    #[inline]
+    fn broadcast(&self, peers: &[SocketAddr], data: &[u8]) -> BroadcastResultHandle {
+        self.sender.broadcast(peers, data)
+    }
+
+    #[inline]
+    fn address(&self) -> SocketAddr {
+        self.sender.address()
+    }
+}
+
+impl PeerReceiver for SimpleReceiver {
     fn rx(&mut self) -> &mut mpsc::Receiver<Message> {
         &mut self.rx_handle
     }
+}
 
-    fn send(&self, to: Contact, data: Vec<u8>) -> SendResultHandle {
-        use SenderProtocol::{Connect, Send};
+impl PeerSender for QuicSender {
+    fn send(&self, address: SocketAddr, data: Vec<u8>) -> SendResultHandle {
+        use SenderProtocol::{AddConnection, IsConnected, Send};
 
         let ep = self.endpoint.clone();
-        let tx_sender = self.tx_sender.clone();
-        let Contact { address, hostname } = to;
+        let tx_command = self.tx_sender.clone();
+        let hostnames = self.hostnames_table.clone();
 
         tokio::spawn(async move {
-            let exec = async move |msg, rx_result| -> Result<(), TaskError> {
-                let () = tx_sender.send(msg).await?;
-                rx_result.await?
-            };
+            let (tx_connected, rx_connected) = oneshot::channel();
+            let () = tx_command.send(IsConnected { address, tx_result: tx_connected }).await?;
+            if !rx_connected.await? {
+                let hostname =
+                    hostnames.get(&address).ok_or(TaskErrorType::UnknownPeer(address))?;
+                let Ok(connection) = try_connect(address, &ep, &hostname).await else {
+                    return Err(TaskError::from(TaskErrorType::ConnectionFailed(address)));
+                };
+                let () = tx_command.send(AddConnection { address, connection }).await?;
+            }
 
-            let (tx, rx) = oneshot::channel();
-            if let e @ Err(_) = exec(Connect { address, hostname, ep, tx_result: tx }, rx).await {
-                return e;
-            }
-            let (tx, rx) = oneshot::channel();
-            if let e @ Err(_) = exec(Send { address, data, tx_result: tx }, rx).await {
-                return e;
-            }
-            Ok(())
+            let (tx_send_result, rx_send_result) = oneshot::channel();
+            let () = tx_command.send(Send { address, data, tx_result: tx_send_result }).await?;
+            rx_send_result.await?
         })
     }
 
-    fn broadcast(&self, peers: &[Contact], data: &[u8]) -> BroadcastResultHandle {
+    fn broadcast(&self, peers: &[SocketAddr], data: &[u8]) -> BroadcastResultHandle {
         let mut results = Vec::with_capacity(peers.len());
-        for to in peers.iter().cloned() {
-            results.push(self.send(to, data.to_owned()));
+        for to in peers {
+            results.push(self.send(*to, data.to_owned()));
         }
         results
     }
@@ -114,18 +168,17 @@ impl Peer for QuicPeer {
     }
 }
 
+#[inline]
+async fn try_connect(
+    to: SocketAddr, ep: &quinn::Endpoint, hostname: &str,
+) -> Result<quinn::Connection, TaskError> {
+    Ok(timeout(CONNECTION_TIMEOUT, ep.connect(to, hostname)?).await??)
+}
+
 enum SenderProtocol {
-    Connect {
-        address: SocketAddr,
-        hostname: String,
-        ep: Arc<quinn::Endpoint>,
-        tx_result: oneshot::Sender<Result<(), TaskError>>,
-    },
-    Send {
-        address: SocketAddr,
-        data: Vec<u8>,
-        tx_result: oneshot::Sender<Result<(), TaskError>>,
-    },
+    IsConnected { address: SocketAddr, tx_result: oneshot::Sender<bool> },
+    AddConnection { address: SocketAddr, connection: quinn::Connection },
+    Send { address: SocketAddr, data: Vec<u8>, tx_result: oneshot::Sender<Result<(), TaskError>> },
 }
 
 struct SenderActor {
@@ -144,35 +197,30 @@ impl SenderActor {
         }
     }
 
+    #[inline]
     async fn handle_message(&mut self, msg: SenderProtocol) {
         match msg {
-            SenderProtocol::Connect { address, hostname, ep, tx_result } => {
-                if let Some(conn) = self.connections.get(&address)
-                    && conn.close_reason().is_none()
-                {
-                    let _ = tx_result.send(Ok(()));
-                    return;
+            SenderProtocol::IsConnected { address, tx_result } => {
+                match self.connections.get(&address) {
+                    Some(connection) => {
+                        let _ = tx_result.send(connection.close_reason().is_none());
+                    }
+                    _ => {
+                        let _ = tx_result.send(false);
+                    }
                 }
-                let Ok(conn) = self.try_connect(address, &ep, &hostname).await else {
-                    let _ = tx_result.send(Err(TaskError::from(ConnectionError(address))));
-                    return;
-                };
-                self.connections.insert(address, conn);
-                let _ = tx_result.send(Ok(()));
+            }
+            SenderProtocol::AddConnection { address, connection } => {
+                self.connections.insert(address, connection);
             }
             SenderProtocol::Send { address, data, tx_result } => {
-                let send_res = self.try_send(address, &data).await;
-                let _ = tx_result.send(send_res);
+                let send_result = self.try_send(address, &data).await;
+                let _ = tx_result.send(send_result);
             }
         }
     }
 
-    async fn try_connect(
-        &self, to: SocketAddr, ep: &quinn::Endpoint, hostname: &str,
-    ) -> Result<quinn::Connection, TaskError> {
-        Ok(timeout(CONNECTION_TIMEOUT, ep.connect(to, hostname)?).await??)
-    }
-
+    #[inline]
     async fn try_send(&self, to: SocketAddr, msg: &[u8]) -> Result<(), TaskError> {
         if let Some(conn) = self.connections.get(&to) {
             let mut stream = conn.open_uni().await?;
@@ -186,7 +234,7 @@ impl SenderActor {
 }
 
 struct ReceiverActor {
-    known_peers: HashSet<SocketAddr>,
+    known_peers: HashSet<ConnectionId>,
     tx_handle: mpsc::Sender<Message>,
     endpoint: Arc<quinn::Endpoint>,
 }
@@ -197,17 +245,17 @@ impl ReceiverActor {
     }
 
     async fn run(&mut self) {
-        let (tx_forget, mut rx_forget) = mpsc::channel::<SocketAddr>(PEER_CHANNEL_BUFFER);
+        let (tx_forget, mut rx_forget) = mpsc::channel::<ConnectionId>(PEER_CHANNEL_BUFFER);
         loop {
             tokio::select! {
-                Some(addr) = rx_forget.recv() => {
-                    self.known_peers.remove(&addr);
+                Some(connection_id) = rx_forget.recv() => {
+                    self.known_peers.remove(&connection_id);
                 },
                 Some(incoming) = self.endpoint.accept() => {
                     let Ok(connection) = incoming.await.inspect_err(|e| log::error!("{e}")) else {
                         continue;
                     };
-                    if !self.known_peers.insert(connection.remote_address()) {
+                    if !self.known_peers.insert(connection.stable_id()) {
                         connection.close(quinn::VarInt::from_u32(1), b"Already established");
                         continue;
                     }
@@ -219,20 +267,24 @@ impl ReceiverActor {
         }
     }
 
+    #[inline]
     async fn on_connection(
         connection: quinn::Connection, tx_handle: mpsc::Sender<Message>,
-        tx_forget: mpsc::Sender<SocketAddr>,
+        tx_forget: mpsc::Sender<ConnectionId>,
     ) {
-        let addr = connection.remote_address();
+        let connection_id = connection.stable_id();
         let _: Result<(), TaskError> = async move {
             while let Ok(mut recv) = connection.accept_uni().await {
                 let data = recv.read_to_end(QUINN_RECV_BOUND).await?;
-                tx_handle.send(Message { data, source: connection.remote_address() }).await?;
+                let id = connection.peer_identity().map(|i| i.downcast::<Vec<CertificateDer>>());
+                // TODO Clean this up
+                let id: CertificateDer<'static> = id.unwrap().unwrap().remove(0);
+                tx_handle.send(Message { data, source: id }).await?;
             }
             Ok(())
         }
         .await;
-        let _ = tx_forget.send(addr).await;
+        let _ = tx_forget.send(connection_id).await;
     }
 }
 
@@ -242,25 +294,37 @@ mod util {
     use crate::crypto::pk::{CertificateDer, PrivateKey, PrivatePkcs8KeyDer};
     use ed25519_dalek::pkcs8::EncodePrivateKey;
     use quinn::rustls::{self, pki_types::PrivateKeyDer};
+    use rustls::server::WebPkiClientVerifier;
 
     use crate::p2p::quic::{ClientConfig, ServerConfig};
 
-    /// Generates a single-cert [`ServerConfig`] and a [`ClientConfig`] trusting the given certificates.
+    /// Generates a single-cert [`ServerConfig`] and a [`ClientConfig`] trusting the given
+    /// certificates.
     pub fn single_cert_configs(
         certs: &[CertificateDer<'static>], key: &PrivateKey, own_cert: &CertificateDer<'static>,
     ) -> Result<(ServerConfig, ClientConfig), Box<dyn Error>> {
-        let roots = {
+        let roots = Arc::new({
             let mut roots = rustls::RootCertStore::empty();
             for cert in certs {
                 let _ = roots.add(cert.clone());
             }
             roots
-        };
+        });
         let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
             key.0.to_pkcs8_der()?.as_bytes().to_owned(),
         ));
-        let server_config = ServerConfig::with_single_cert(vec![own_cert.clone()], key_der)?;
-        let client_config = ClientConfig::with_root_certificates(Arc::new(roots))?;
+        let server_config = rustls::ServerConfig::builder()
+            .with_client_cert_verifier(WebPkiClientVerifier::builder(roots.clone()).build()?)
+            .with_single_cert(vec![own_cert.clone()], key_der.clone_key())?;
+        let server_config = ServerConfig::with_crypto(Arc::new(
+            quinn::crypto::rustls::QuicServerConfig::try_from(server_config)?,
+        ));
+        let client_config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots.clone())
+            .with_client_auth_cert(vec![own_cert.clone()], key_der)?;
+        let client_config = ClientConfig::new(Arc::new(
+            quinn::crypto::rustls::QuicClientConfig::try_from(client_config)?,
+        ));
 
         Ok((server_config, client_config))
     }
@@ -269,7 +333,7 @@ mod util {
 #[cfg(test)]
 mod tests {
     use crate::p2p::{
-        peer::{Contact, Peer},
+        peer::{PeerReceiver, PeerSender},
         quic::tests::helpers::*,
     };
 
@@ -279,10 +343,12 @@ mod tests {
     #[tokio::test]
     async fn send_fails_if_peer_is_unavailable() {
         let certs = generate_cert_key_pairs(2);
-        let peer1 = local_peer(&certs, 0).unwrap();
-        let other = Contact::new("127.0.0.1:6000".parse().unwrap(), HOSTNAME.to_string());
+        let ips = ["127.0.0.1:5000", "127.0.0.1:5001"];
+        let hostname_map = create_hostname_map(&ips);
+        let peer1 = local_peer(ips[0], &certs, 0, hostname_map).unwrap();
+        let unknown = "127.0.0.1:6000".parse().unwrap();
 
-        let res = peer1.send(other, TEST_STRING.as_bytes().to_vec());
+        let res = peer1.send(unknown, TEST_STRING.as_bytes().to_vec());
         assert!(res.await.unwrap().is_err());
     }
 
@@ -290,33 +356,37 @@ mod tests {
     async fn send_fails_if_peer_certificate_is_unknown() {
         let cert_set1 = generate_cert_key_pairs(1);
         let cert_set2 = generate_cert_key_pairs(1);
-        let peer1 = local_peer_with_port(5000, &cert_set1, 0).unwrap();
-        let peer2 = local_peer_with_port(5001, &cert_set2, 0).unwrap();
-        let peer2_contact = Contact::new(peer2.address(), HOSTNAME.to_string());
+        let ips = ["127.0.0.1:5000", "127.0.0.1:5001"];
+        let hostname_map = create_hostname_map(&ips);
+        let peer1 = local_peer_with_port(ips[0], &cert_set1, 0, hostname_map.clone()).unwrap();
+        let peer2 = local_peer_with_port(ips[1], &cert_set2, 0, hostname_map.clone()).unwrap();
 
-        let res = peer1.send(peer2_contact, TEST_STRING.as_bytes().to_vec());
+        let res = peer1.send(peer2.address(), TEST_STRING.as_bytes().to_vec());
         assert!(res.await.unwrap().is_err());
     }
 
     #[tokio::test]
     async fn send_to_live_peer() {
         let certs = generate_cert_key_pairs(2);
-        let peer1 = local_peer(&certs, 0).unwrap();
-        let mut peer2 = local_peer(&certs, 1).unwrap();
-        let peer2_contact = Contact::new(peer2.address(), HOSTNAME.to_string());
+        let ips = ["127.0.0.1:5000", "127.0.0.1:5001"];
+        let hostname_map = create_hostname_map(&ips);
+        let peer1 = local_peer(ips[0], &certs, 0, hostname_map.clone()).unwrap();
+        let mut peer2 = local_peer(ips[1], &certs, 1, hostname_map.clone()).unwrap();
 
         tokio::task::yield_now().await;
-        peer1.send(peer2_contact, TEST_STRING.as_bytes().to_vec());
+        peer1.send(peer2.address(), TEST_STRING.as_bytes().to_vec());
         assert_eq!(String::from_utf8(peer2.rx().recv().await.unwrap().data).unwrap(), TEST_STRING);
     }
 
     #[tokio::test]
     async fn broadcast_fails_if_peers_are_unavailable() {
         let certs = generate_cert_key_pairs(2);
-        let peer1 = local_peer(&certs, 0).unwrap();
-        let other = Contact::new("127.0.0.1:6000".parse().unwrap(), HOSTNAME.to_string());
+        let ips = ["127.0.0.1:5000", "127.0.0.1:5001"];
+        let hostname_map = create_hostname_map(&ips);
+        let peer1 = local_peer(ips[0], &certs, 0, hostname_map.clone()).unwrap();
+        let unknown = "127.0.0.1:6000".parse().unwrap();
 
-        let results = peer1.broadcast(&[other], TEST_STRING.as_bytes());
+        let results = peer1.broadcast(&[unknown], TEST_STRING.as_bytes());
         for r in results {
             assert!(r.await.unwrap().is_err());
         }
@@ -326,11 +396,12 @@ mod tests {
     async fn broadcast_fails_if_certificates_are_unknown() {
         let cert_set1 = generate_cert_key_pairs(1);
         let cert_set2 = generate_cert_key_pairs(1);
-        let peer1 = local_peer_with_port(5000, &cert_set1, 0).unwrap();
-        let peer2 = local_peer_with_port(5001, &cert_set2, 0).unwrap();
+        let ips = ["127.0.0.1:5000", "127.0.0.1:5001"];
+        let hostname_map = create_hostname_map(&ips);
+        let peer1 = local_peer_with_port(ips[0], &cert_set1, 0, hostname_map.clone()).unwrap();
+        let peer2 = local_peer_with_port(ips[1], &cert_set2, 0, hostname_map.clone()).unwrap();
 
-        let to = [Contact::new(peer2.address(), HOSTNAME.to_string())];
-        let results = peer1.broadcast(&to, TEST_STRING.as_bytes());
+        let results = peer1.broadcast(&[peer2.address()], TEST_STRING.as_bytes());
         for r in results {
             assert!(r.await.unwrap().is_err());
         }
@@ -339,13 +410,16 @@ mod tests {
     #[tokio::test]
     async fn broadcast_to_live_peers() {
         let certs_keys = generate_cert_key_pairs(3);
+        let ips = ["127.0.0.1:5000", "127.0.0.1:5001", "127.0.0.1:5002"];
+        let hostname_map = create_hostname_map(&ips);
 
-        let mut peers: Vec<_> = (0..=2).map(|id| local_peer(&certs_keys, id).unwrap()).collect();
-        let contacts: Vec<Contact> =
-            peers.iter().map(|p| Contact::new(p.address(), HOSTNAME.to_string())).collect();
+        let mut peers: Vec<_> = (0..=2)
+            .map(|id| local_peer(ips[id], &certs_keys, id, hostname_map.clone()).unwrap())
+            .collect();
+        let addresses: Vec<_> = peers.iter().map(|p| p.address()).collect();
         let [peer1, peer2, peer3] = peers.as_mut_slice() else { panic!() };
 
-        let results = peer1.broadcast(&contacts, TEST_STRING.as_bytes());
+        let results = peer1.broadcast(&addresses, TEST_STRING.as_bytes());
         for r in results {
             assert!(r.await.unwrap().is_ok());
         }
@@ -354,10 +428,7 @@ mod tests {
     }
 
     mod helpers {
-        use std::{
-            error::Error,
-            net::{IpAddr, Ipv4Addr, SocketAddr},
-        };
+        use std::{collections::HashMap, error::Error, net::SocketAddr};
 
         use crate::{
             crypto::{
@@ -367,10 +438,10 @@ mod tests {
             p2p::quic::tests::HOSTNAME,
         };
 
-        use crate::p2p::{peer::Peer, quic::QuicPeer};
-
-        const HOST: Ipv4Addr = Ipv4Addr::LOCALHOST;
-        const BASE_PORT: u16 = 5000;
+        use crate::p2p::{
+            peer::{PeerReceiver, PeerSender},
+            quic::QuicPeer,
+        };
 
         pub(crate) fn generate_cert_key_pairs(
             n: usize,
@@ -381,19 +452,28 @@ mod tests {
                 .collect()
         }
 
+        pub(crate) fn create_hostname_map(addrs: &[&str]) -> HashMap<SocketAddr, String> {
+            addrs
+                .iter()
+                .map(|addr| (addr.parse::<SocketAddr>().unwrap(), HOSTNAME.to_owned()))
+                .collect()
+        }
+
         pub(crate) fn local_peer(
-            certs: &Vec<(CertificateDer<'static>, PrivateKey)>, idx: usize,
-        ) -> Result<impl Peer, Box<dyn Error>> {
-            local_peer_with_port(BASE_PORT + idx as u16, certs, idx)
+            addr: &str, certs: &Vec<(CertificateDer<'static>, PrivateKey)>, idx: usize,
+            hostname_map: HashMap<SocketAddr, String>,
+        ) -> Result<impl PeerSender + PeerReceiver, Box<dyn Error>> {
+            local_peer_with_port(addr, certs, idx, hostname_map)
         }
 
         pub(crate) fn local_peer_with_port(
-            port: u16, certs: &Vec<(CertificateDer<'static>, PrivateKey)>, idx: usize,
-        ) -> Result<impl Peer, Box<dyn Error>> {
-            let addr = SocketAddr::new(IpAddr::V4(HOST), port);
+            addr: &str, certs: &Vec<(CertificateDer<'static>, PrivateKey)>, idx: usize,
+            hostname_map: HashMap<SocketAddr, String>,
+        ) -> Result<impl PeerSender + PeerReceiver, Box<dyn Error>> {
+            let addr: SocketAddr = addr.parse().unwrap();
             let (my_cert, my_key) = &certs[idx];
             let certs_only: Vec<_> = certs.iter().map(|p| p.0.clone()).collect();
-            QuicPeer::with_single_cert_configs(addr, &certs_only, my_key, my_cert)
+            QuicPeer::with_single_cert_configs(addr, &certs_only, hostname_map, my_key, my_cert)
         }
     }
 }
