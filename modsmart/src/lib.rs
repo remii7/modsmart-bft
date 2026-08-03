@@ -8,7 +8,7 @@ pub mod vpconsensus;
 pub use network::crypto::keygen;
 #[cfg(feature = "quic")]
 pub use network::p2p::quic;
-pub use network::{crypto::pk, p2p::peer, trust};
+pub use network::{crypto::signing, p2p::peer, trust};
 
 #[cfg(test)]
 mod tests;

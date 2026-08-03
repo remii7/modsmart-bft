@@ -1,7 +1,7 @@
 use ed25519_dalek::pkcs8::DecodePrivateKey;
 use rcgen::{CertificateParams, KeyPair};
 
-use crate::crypto::pk::{CertificateDer, PrivateKey, PublicKey};
+use crate::crypto::signing::{CertificateDer, PrivateKey, PublicKey};
 
 /// Generates a new [`KeyPair`].
 ///

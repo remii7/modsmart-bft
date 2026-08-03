@@ -2,7 +2,7 @@ use std::error::Error;
 
 #[cfg(test)]
 use mockall::automock;
-use network::crypto::pk::{Signable, Signed};
+use network::crypto::signing::{Signable, Signed};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
@@ -75,7 +75,7 @@ pub(crate) mod test {
         request::Request,
         vpconsensus::{DecisionProof, ProtocolMessage},
     };
-    use network::crypto::pk::{Signable, Signed};
+    use network::crypto::signing::{Signable, Signed};
     use serde::{Deserialize, Serialize};
     use serde_wrapper::serialize;
 

@@ -1,6 +1,6 @@
 use std::error::Error;
 
-use network::crypto::pk::Signable;
+use network::crypto::signing::Signable;
 use serde::{Deserialize, Serialize};
 use serde_wrapper::serialize_into_writer;
 

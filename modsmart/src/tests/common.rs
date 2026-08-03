@@ -4,7 +4,7 @@ use tokio::sync::mpsc;
 
 use mockall::mock;
 use network::{
-    crypto::pk::{PrivateKey, Signed, Signer},
+    crypto::signing::{PrivateKey, Signed, Signer},
     p2p::peer::{BroadcastResultHandle, Message, Peer, PeerReceiver, PeerSender, SendResultHandle},
 };
 

@@ -1,7 +1,7 @@
 use std::{collections::HashMap, error::Error, mem};
 
 use network::{
-    crypto::pk::{Signed, Verifier},
+    crypto::signing::{Signed, Verifier},
     p2p::peer::Peer,
     trust::Trusted,
 };
@@ -423,7 +423,7 @@ mod tests {
     use network::crypto::keygen::{
         derive_private_public_keys, generate_key_pair, self_signed_cert,
     };
-    use network::crypto::pk::{CertificateDer, PrivateKey, PublicKey, Signed};
+    use network::crypto::signing::{CertificateDer, PrivateKey, PublicKey, Signed};
     use network::p2p::peer::*;
     use network::trust::Trusted;
     use rcgen::KeyPair;

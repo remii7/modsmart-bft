@@ -83,7 +83,7 @@ mod fixture {
     use network::{
         crypto::{
             keygen::{derive_private_public_keys, generate_key_pair, self_signed_cert},
-            pk::{CertificateDer, PrivateKey, PublicKey, Signable, Signature, Signed},
+            signing::{CertificateDer, PrivateKey, PublicKey, Signable, Signature, Signed},
         },
         p2p::{
             peer::PeerSender,

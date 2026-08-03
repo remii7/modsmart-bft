@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 
-use crate::crypto::pk::{CertificateDer, PublicKey};
+use crate::crypto::signing::{CertificateDer, PublicKey};
 
 /// Set of trusted nodes that stores their addresses, public keys and certificates for signature
 /// verification.

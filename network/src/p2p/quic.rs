@@ -1,4 +1,4 @@
-use crate::crypto::pk::{CertificateDer, PrivateKey};
+use crate::crypto::signing::{CertificateDer, PrivateKey};
 use crate::p2p::peer::{
     BroadcastResultHandle, Message, Peer, PeerReceiver, PeerSender, SendResultHandle, TaskError,
     TaskErrorType,
@@ -294,7 +294,7 @@ impl ReceiverActor {
 mod util {
     use std::{error::Error, sync::Arc};
 
-    use crate::crypto::pk::{CertificateDer, PrivateKey, PrivatePkcs8KeyDer};
+    use crate::crypto::signing::{CertificateDer, PrivateKey, PrivatePkcs8KeyDer};
     use ed25519_dalek::pkcs8::EncodePrivateKey;
     use quinn::rustls::{self, pki_types::PrivateKeyDer};
     use rustls::server::WebPkiClientVerifier;
@@ -436,7 +436,7 @@ mod tests {
         use crate::{
             crypto::{
                 keygen::{derive_private_public_keys, generate_key_pair, self_signed_cert},
-                pk::{CertificateDer, PrivateKey},
+                signing::{CertificateDer, PrivateKey},
             },
             p2p::quic::tests::HOSTNAME,
         };

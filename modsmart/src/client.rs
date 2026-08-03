@@ -6,7 +6,7 @@ use std::{
 };
 
 use network::{
-    crypto::pk::{PrivateKey, Signature, Signed, Verifier},
+    crypto::signing::{PrivateKey, Signature, Signed, Verifier},
     p2p::peer::Peer,
     trust::Trusted,
 };
@@ -209,7 +209,7 @@ mod tests {
     use network::{
         crypto::{
             keygen::{derive_private_public_keys, generate_key_pair, self_signed_cert},
-            pk::{CertificateDer, PrivateKey, PublicKey, Signed, Signer},
+            signing::{CertificateDer, PrivateKey, PublicKey, Signed, Signer},
         },
         p2p::peer::*,
         trust::Trusted,

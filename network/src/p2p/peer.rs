@@ -3,7 +3,7 @@ use std::{error::Error, net::SocketAddr};
 
 use tokio::{sync::mpsc, task::JoinHandle};
 
-use crate::crypto::pk::CertificateDer;
+use crate::crypto::signing::CertificateDer;
 
 /// P2P node that can both send and receive messages.
 pub trait Peer: PeerSender + PeerReceiver {}

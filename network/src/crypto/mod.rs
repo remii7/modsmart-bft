@@ -1,2 +1,2 @@
 pub mod keygen;
-pub mod pk;
+pub mod signing;

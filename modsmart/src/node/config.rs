@@ -1,6 +1,6 @@
 use std::{error::Error, fmt::Display, time::Duration};
 
-use network::crypto::pk::{PrivateKey, Signed};
+use network::crypto::signing::{PrivateKey, Signed};
 
 use crate::{common::NodeId, node::log::RequestsById, request::Request};
 

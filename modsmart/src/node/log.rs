@@ -3,7 +3,7 @@ use std::{
     error::Error,
 };
 
-use network::crypto::pk::Signed;
+use network::crypto::signing::Signed;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
