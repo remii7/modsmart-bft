@@ -1,8 +1,8 @@
 pub mod client;
 pub mod common;
-pub mod node;
+pub mod replica;
 pub mod request;
-pub mod vpconsensus;
+pub mod state;
 
 #[cfg(feature = "keygen")]
 pub use network::crypto::keygen;

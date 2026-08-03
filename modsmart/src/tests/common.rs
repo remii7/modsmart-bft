@@ -8,7 +8,7 @@ use network::{
     p2p::peer::{BroadcastResultHandle, Message, Peer, PeerReceiver, PeerSender, SendResultHandle},
 };
 
-use crate::{node::config::FairnessPredicate, request::Request};
+use crate::{replica::config::FairnessPredicate, request::Request};
 
 pub(crate) const HOSTNAME: &str = "localhost";
 

@@ -1,3 +1,13 @@
+//! Provides data structures and logic related to replica behavior across all phases of the
+//! Mod-SMaRT algorithm.
+
+pub mod config;
+pub mod logs;
+pub mod regency;
+pub mod vpconsensus;
+
+mod timeout;
+
 use std::{collections::HashMap, error::Error, mem};
 
 use network::{
@@ -10,15 +20,15 @@ use serde_wrapper::{deserialize_no_log, serialize};
 
 use crate::{
     common::{ConsensusInstance, NodeAddr, NodeId, RegencyNumber},
-    node::{
+    replica::{
         config::ReplicaConfig,
-        log::{DecisionLog, RequestLog, RequestsById},
+        logs::{DecisionLog, RequestLog, RequestsById},
         regency::{Regency, StopDataError, StopError, StopQuorum, StopQuorumThreshold, SyncError},
-        state::State,
         timeout::TimeoutManager,
+        vpconsensus::{Decision, DecisionProof, VPConsensus},
     },
     request::{Reply, Request, RequestId},
-    vpconsensus::{Decision, DecisionProof, VPConsensus},
+    state::State,
 };
 
 /// Types of Mod-SMaRt messages sent among replicas as per the paper.
@@ -420,12 +430,14 @@ impl<'a, P: DecisionProof> LargestLog<'a, P> {
 
 #[cfg(test)]
 mod tests {
-    use network::crypto::keygen::{
-        derive_private_public_keys, generate_key_pair, self_signed_cert,
+    use network::{
+        crypto::{
+            keygen::{derive_private_public_keys, generate_key_pair, self_signed_cert},
+            signing::{CertificateDer, PrivateKey, PublicKey, Signed},
+        },
+        p2p::peer::*,
+        trust::Trusted,
     };
-    use network::crypto::signing::{CertificateDer, PrivateKey, PublicKey, Signed};
-    use network::p2p::peer::*;
-    use network::trust::Trusted;
     use rcgen::KeyPair;
     use serde::Serialize;
     use serde_wrapper::{deserialize, deserialize_no_log, serialize};
@@ -436,20 +448,22 @@ mod tests {
     };
     use tokio::{sync::mpsc, time::timeout};
 
-    use crate::tests::common::{MockPeer, signed_request};
-    use crate::vpconsensus::test::MockVPProtocol;
-    use crate::vpconsensus::{MockVPConsensus, test::MockProof};
     use crate::{
         common::{NodeAddr, NodeId, RegencyNumber},
-        node::{
+        replica::{
             config::{ReplicaConfig, ReplicaConfigBuilder},
-            log::DecisionLog,
-            replica::{Replica, ReplicaMessage},
-            state::MockState,
+            logs::DecisionLog,
+            vpconsensus::{
+                Decision, MockVPConsensus,
+                test::{MockProof, MockVPProtocol},
+            },
+            {Replica, ReplicaMessage},
         },
         request::{Reply, Request},
-        tests::common::{HOSTNAME, assert_task_does_not_panic, mock_fair},
-        vpconsensus::Decision,
+        state::MockState,
+        tests::common::{
+            HOSTNAME, MockPeer, assert_task_does_not_panic, mock_fair, signed_request,
+        },
     };
 
     const REPLICA_ID_COUNT: usize = 4;

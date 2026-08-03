@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
     common::{ConsensusInstance, NodeId, Sequence},
+    replica::vpconsensus::{Decision, DecisionProof},
     request::{Request, RequestId},
-    vpconsensus::{Decision, DecisionProof},
 };
 
 pub type RequestsById = HashMap<RequestId, Signed<Request>>;

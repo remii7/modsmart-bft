@@ -2,8 +2,10 @@ use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 use crate::{
     common::{NodeId, RegencyNumber, derive_f},
-    node::log::{DecisionLog, RequestsById},
-    vpconsensus::DecisionProof,
+    replica::{
+        logs::{DecisionLog, RequestsById},
+        vpconsensus::DecisionProof,
+    },
 };
 
 /// Handles part of the synchronization phase by tracking `Stop`, `StopData` and `Sync` messages and

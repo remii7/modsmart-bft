@@ -2,7 +2,7 @@ use std::{error::Error, fmt::Display, time::Duration};
 
 use network::crypto::signing::{PrivateKey, Signed};
 
-use crate::{common::NodeId, node::log::RequestsById, request::Request};
+use crate::{common::NodeId, replica::logs::RequestsById, request::Request};
 
 /// Predicate used by replicas to select the next batch of requests when calling VP-Propose.
 pub type FairnessPredicate = dyn FnMut(&RequestsById) -> Vec<Signed<Request>> + Send;

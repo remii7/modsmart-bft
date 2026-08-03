@@ -3,7 +3,7 @@ use std::time::Duration;
 use tokio::task::JoinSet;
 
 use crate::{
-    node::state::MockState,
+    state::MockState,
     tests::{
         client_replica_quic::fixture::{DEFAULT_REPLICA_COUNT, Fixture, RoleType},
         common::assert_tasks_do_not_panic,
@@ -96,18 +96,18 @@ mod fixture {
     use serde_wrapper::serialize;
 
     use crate::{
-        client::{Client, ClientConfigBuilder},
+        client::{Client, config::ClientConfigBuilder},
         common::{ConsensusInstance, NodeAddr, NodeId},
-        node::{
+        replica::{
+            Replica,
             config::{ReplicaConfig, ReplicaConfigBuilder},
-            log::RequestLog,
+            logs::RequestLog,
             regency::Regency,
-            replica::Replica,
-            state::{MockState, State},
+            vpconsensus::{Decision, ProtocolMessage, VPConsensus, test::MockProof},
         },
         request::Request,
+        state::{MockState, State},
         tests::common::mock_fair,
-        vpconsensus::{Decision, ProtocolMessage, VPConsensus, test::MockProof},
     };
 
     pub(crate) const DEFAULT_REPLICA_COUNT: usize = 4;

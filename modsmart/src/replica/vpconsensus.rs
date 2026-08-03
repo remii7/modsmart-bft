@@ -7,8 +7,9 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
     common::{ConsensusInstance, NodeId},
-    node::{log::RequestLog, regency::Regency, state::State},
+    replica::{logs::RequestLog, regency::Regency},
     request::{Request, RequestId},
+    state::State,
 };
 
 pub trait ProtocolMessage: Serialize + DeserializeOwned + Signable {}
@@ -72,8 +73,8 @@ impl Decision {
 #[cfg(test)]
 pub(crate) mod test {
     use crate::{
+        replica::vpconsensus::{DecisionProof, ProtocolMessage},
         request::Request,
-        vpconsensus::{DecisionProof, ProtocolMessage},
     };
     use network::crypto::signing::{Signable, Signed};
     use serde::{Deserialize, Serialize};
