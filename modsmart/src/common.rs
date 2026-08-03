@@ -15,6 +15,7 @@ pub(crate) fn derive_f(replica_count: usize) -> usize {
 }
 
 /// Returns the id of the current leader (`creg mod |R|`).
+#[must_use]
 pub fn select_leader(regency: RegencyNumber, replica_count: usize) -> NodeId {
     regency % replica_count
 }

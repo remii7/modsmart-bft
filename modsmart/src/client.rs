@@ -88,7 +88,7 @@ impl<P: Peer> Client<P> {
                 log::warn!("Discarded reply from unknown replica {replica_id} (seq {sequence})");
                 continue;
             };
-            if let Err(_) = replica_key.verify(&reply, &signature) {
+            if replica_key.verify(&reply, &signature).is_err() {
                 log::warn!("Invalid reply signature from replica {replica_id} (seq {sequence})");
                 continue;
             }
@@ -311,8 +311,7 @@ mod tests {
 
         let (client_privkey, _) = derive_private_public_keys(&generate_key_pair());
         let replica_pairs: Vec<_> = (0..replica_count).map(|_| generate_key_pair()).collect();
-        let replica_keys: Vec<_> =
-            replica_pairs.iter().map(|p| derive_private_public_keys(&p)).collect();
+        let replica_keys: Vec<_> = replica_pairs.iter().map(derive_private_public_keys).collect();
         // Supply fake addresses so that the client knows how many replies it has to wait for
         let replicas_info: Vec<(NodeAddr, PublicKey, CertificateDer<'static>)> = (0..replica_count)
             .map(|i| {

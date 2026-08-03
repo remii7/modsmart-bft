@@ -4,6 +4,7 @@ use crate::p2p::peer::{
     TaskErrorType,
 };
 
+use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use std::{error::Error, net::SocketAddr, sync::Arc};
@@ -92,6 +93,7 @@ impl QuicPeer {
     }
 
     /// Clones the [`PeerSender`] component of this peer.
+    #[must_use]
     pub fn clone_sender(&self) -> QuicSender {
         self.sender.clone()
     }
@@ -143,7 +145,7 @@ impl PeerSender for QuicSender {
             if !rx_connected.await? {
                 let hostname =
                     hostnames.get(&address).ok_or(TaskErrorType::UnknownPeer(address))?;
-                let Ok(connection) = try_connect(address, &ep, &hostname).await else {
+                let Ok(connection) = try_connect(address, &ep, hostname).await else {
                     return Err(TaskError::from(TaskErrorType::ConnectionFailed(address)));
                 };
                 let () = tx_command.send(AddConnection { address, connection }).await?;
@@ -276,7 +278,8 @@ impl ReceiverActor {
         let _: Result<(), TaskError> = async move {
             while let Ok(mut recv) = connection.accept_uni().await {
                 let data = recv.read_to_end(QUINN_RECV_BOUND).await?;
-                let id = connection.peer_identity().map(|i| i.downcast::<Vec<CertificateDer>>());
+                let id =
+                    connection.peer_identity().map(Box::<dyn Any>::downcast::<Vec<CertificateDer>>);
                 // TODO Clean this up
                 let id: CertificateDer<'static> = id.unwrap().unwrap().remove(0);
                 tx_handle.send(Message { data, source: id }).await?;
@@ -416,7 +419,7 @@ mod tests {
         let mut peers: Vec<_> = (0..=2)
             .map(|id| local_peer(ips[id], &certs_keys, id, hostname_map.clone()).unwrap())
             .collect();
-        let addresses: Vec<_> = peers.iter().map(|p| p.address()).collect();
+        let addresses: Vec<_> = peers.iter().map(PeerSender::address).collect();
         let [peer1, peer2, peer3] = peers.as_mut_slice() else { panic!() };
 
         let results = peer1.broadcast(&addresses, TEST_STRING.as_bytes());

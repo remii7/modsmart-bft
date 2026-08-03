@@ -74,22 +74,32 @@ impl<TDecisionProof: DecisionProof> Regency<TDecisionProof> {
         }
     }
 
+    /// Returns this replica's ID.
+    #[must_use]
+    pub fn my_id(&self) -> NodeId {
+        self.replica_id
+    }
+
     /// Returns the current regency number (`creg`).
+    #[must_use]
     pub fn current(&self) -> RegencyNumber {
         self.current
     }
 
     /// Returns the next regency number (`nreg`).
+    #[must_use]
     pub fn next(&self) -> RegencyNumber {
         self.next
     }
 
     /// Returns the id of the current leader (`creg mod |R|`).
+    #[must_use]
     pub fn current_leader_id(&self) -> NodeId {
         crate::common::select_leader(self.current, self.replica_count)
     }
 
     /// Returns `true` if the synchronization phase is in progress, `false` otherwise.
+    #[must_use]
     pub fn changing(&self) -> bool {
         matches!(self.state, RegencyState::Changing)
     }

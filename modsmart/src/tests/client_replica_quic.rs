@@ -14,7 +14,7 @@ const DEFAULT_ASSERT_WAIT: Duration = Duration::from_millis(750);
 
 #[tokio::test]
 async fn receive_expected_reply_using_only_correct_replicas() {
-    let (mut fixture, tasks) = setup_correct_replicas_for_echo(DEFAULT_REPLICA_COUNT).await;
+    let (mut fixture, tasks) = setup_correct_replicas_for_echo(DEFAULT_REPLICA_COUNT);
     let echo_string = b"hi";
     let reply = fixture.client.invoke(echo_string.to_vec()).await.expect("Failed to receive reply");
     assert_eq!(&reply, echo_string, "Wrong result");
@@ -24,7 +24,7 @@ async fn receive_expected_reply_using_only_correct_replicas() {
 #[tokio::test]
 async fn cannot_reach_reply_quorum_with_1_correct_replica_and_3_unresponsive() {
     // Pretending the other 3 are dead
-    let (mut fixture, tasks) = setup_correct_replicas_for_echo(1).await;
+    let (mut fixture, tasks) = setup_correct_replicas_for_echo(1);
     let echo_string = b"hi";
     let res = fixture.client.invoke(echo_string.to_vec()).await.inspect_err(|e| log::info!("{e}"));
     assert!(res.is_err());
@@ -62,7 +62,7 @@ async fn faulty_leader_triggers_a_regency_change_with_3_correct_replicas() {
     assert_tasks_do_not_panic(set, DEFAULT_ASSERT_WAIT).await;
 }
 
-async fn setup_correct_replicas_for_echo(correct: usize) -> (Fixture, JoinSet<()>) {
+fn setup_correct_replicas_for_echo(correct: usize) -> (Fixture, JoinSet<()>) {
     let mut fixture = Fixture::new(DEFAULT_REPLICA_COUNT);
     let mut set = JoinSet::new();
 
@@ -180,7 +180,7 @@ mod fixture {
                     self.sender.send(self.own_address, serialize(&signed).unwrap());
                 }
                 RoleType::RegencyChangeFaultyLeader => {
-                    log::error!("Faulty leader: ignoring propose")
+                    log::error!("Faulty leader: ignoring propose");
                 }
                 RoleType::RegencyChangeCorrectReplica => {
                     mem::swap(&mut self.pending, &mut batch);
@@ -192,7 +192,7 @@ mod fixture {
             match self.role {
                 RoleType::Echo => {}
                 RoleType::RegencyChangeFaultyLeader => {
-                    log::error!("Faulty leader: ignoring timeout")
+                    log::error!("Faulty leader: ignoring timeout");
                 }
                 RoleType::RegencyChangeCorrectReplica => {
                     let values = mem::take(&mut self.pending);
@@ -246,8 +246,8 @@ mod fixture {
                 replica_pairs.iter().map(|p| self_signed_cert(p, HOSTNAME)).collect();
             let replica_info: Vec<_> = replica_addresses
                 .iter()
-                .cloned()
-                .zip(replica_keys.iter().map(|k| k.1.clone()))
+                .copied()
+                .zip(replica_keys.iter().map(|k| k.1))
                 .zip(replica_certs.iter().cloned())
                 .map(|it| (it.0.0, it.0.1, it.1))
                 .collect();
@@ -266,7 +266,7 @@ mod fixture {
             let peer = local_peer(
                 client_address,
                 &client_plus_replica_certs,
-                &vec![client_keys.clone()],
+                std::slice::from_ref(&client_keys),
                 0,
                 hostname_map.clone(),
             )
@@ -301,7 +301,7 @@ mod fixture {
                 "Exceeded replica count ({DEFAULT_REPLICA_COUNT})"
             );
             self.last_replica_id = id + 1;
-            FixtureReplica::new(id, state, role, &self)
+            FixtureReplica::new(id, state, role, self)
         }
     }
 
@@ -334,8 +334,8 @@ mod fixture {
             let replicas_info: Vec<_> = fixture
                 .replica_addresses
                 .iter()
-                .cloned()
-                .zip(fixture.replica_keys.iter().map(|p| p.1.clone()))
+                .copied()
+                .zip(fixture.replica_keys.iter().map(|p| p.1))
                 .zip(fixture.replica_certs.iter().cloned())
                 .map(|it| (it.0.0, it.0.1, it.1))
                 .collect();
@@ -343,14 +343,13 @@ mod fixture {
             let trusted_replicas = Trusted::new(replicas_info);
             let trusted_client = Trusted::new(vec![(
                 fixture.client_address,
-                fixture.client_keys.1.clone(),
+                fixture.client_keys.1,
                 fixture.client_cert.clone(),
             )]);
 
             let sender = peer.clone_sender();
             let signer = fixture.replica_keys[id].0.clone();
-            let consensus =
-                MockConsensus::new(role, sender, fixture.replica_addresses[id].clone(), signer);
+            let consensus = MockConsensus::new(role, sender, fixture.replica_addresses[id], signer);
 
             FixtureReplica(Replica::new(
                 trusted_replicas,

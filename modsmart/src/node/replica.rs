@@ -123,23 +123,20 @@ where
     /// Forwards a consensus protocol message to the VP-Consensus module and optionally handles
     /// any consensus decisions that might have been reached.
     fn handle_consensus_message(&mut self, message: Signed<C::Protocol>, from: NodeId) {
-        match self.consensus.handle_message(
+        if let Some(decisions) = self.consensus.handle_message(
             from,
             message,
             &self.regency,
             &mut self.requests,
             &self.state,
         ) {
-            Some(decisions) => {
-                for (decision, proof) in decisions {
-                    if let Err(e) = self.consensus.verify_proof(&proof) {
-                        log::warn!("{e}");
-                    } else {
-                        self.handle_decision((decision, proof));
-                    }
+            for (decision, proof) in decisions {
+                if let Err(e) = self.consensus.verify_proof(&proof) {
+                    log::warn!("{e}");
+                } else {
+                    self.handle_decision((decision, proof));
                 }
             }
-            None => (),
         }
     }
 
@@ -168,7 +165,7 @@ where
         };
         if let Err(e) = client_pub_key.verify(request.data(), request.signature()) {
             return Err(format!("Invalid proof for request {:?}: {e}", request.data().id()).into());
-        };
+        }
         self.requests.try_add(request)
     }
 
@@ -179,7 +176,7 @@ where
             return;
         }
 
-        let batch = (self.config.fairness_predicate)(&self.requests.to_order());
+        let batch = (self.config.fairness_predicate)(self.requests.to_order());
         if batch.is_empty() {
             log::error!("Selected an empty batch while there are still pending requests");
             return;
@@ -288,9 +285,8 @@ where
         match self.regency.try_add_stop_vote(reg, sender, requests) {
             Err(StopError::OutOfSync(expected)) => {
                 log::warn!("Invalid Stop from {sender}: got regency {reg}, expected {expected}");
-                return;
             }
-            Ok(StopQuorum::NotReached) => return,
+            Ok(StopQuorum::NotReached) => (),
             Ok(StopQuorum::Reached(threshold, tmp)) => {
                 // TODO Extract into a function without borrowing self
                 let m_prime = tmp
@@ -300,7 +296,7 @@ where
                         let Some(key) = self.clients.public_key(req_data.client()) else {
                             return false;
                         };
-                        key.verify(req_data, &r.1.signature()).is_ok()
+                        key.verify(req_data, r.1.signature()).is_ok()
                             && req_data.sequence() > self.requests.last_sequence(&req_data.client())
                     })
                     .map(|r| (*r.0, r.1.clone()))
@@ -538,12 +534,12 @@ mod tests {
         });
 
         // Send 3 Stop messages to reach the 2f+1 quorum
-        for (_, _, cert) in fixture.replicas_info[..REPLICA_ID_COUNT - 1].iter() {
+        for (_, _, cert) in &fixture.replicas_info[..REPLICA_ID_COUNT - 1] {
             let stop = ReplicaMessage::<MockProof>::Stop(next_regency, HashMap::default());
             replica_to_replica.send(serialize_message(stop, cert.clone())).await.unwrap();
         }
         // Send 3 StopData messages to reach the n-f quorum
-        for (_, _, cert) in fixture.replicas_info[..REPLICA_ID_COUNT - 1].iter() {
+        for (_, _, cert) in &fixture.replicas_info[..REPLICA_ID_COUNT - 1] {
             let stopdata = ReplicaMessage::<MockProof>::StopData(next_regency, DecisionLog::new());
             replica_to_replica.send(serialize_message(stopdata, cert.clone())).await.unwrap();
         }
@@ -574,9 +570,7 @@ mod tests {
         fixture.replica.peer.expect_rx().return_var(rx);
         // Expected to execute once upon reaching the Stop quorum.
         fixture.replica.peer.expect_send().return_once(|_, msg| {
-            if deserialize_no_log::<Reply>(&msg).is_ok() {
-                panic!("Made it past the sync phase")
-            }
+            assert!(deserialize_no_log::<Reply>(&msg).is_err(), "Made it past the sync phase");
             tokio::spawn(async { Ok(()) })
         });
         // Executed once upon reaching the StopData quorum
@@ -871,7 +865,7 @@ mod tests {
                     log::info!("Broadcasting Stop");
                     assert_eq!(regency, 1, "Regency number mismatch");
                     assert_eq!(requests.len(), 1, "Requests count mismatch");
-                    assert!(requests.iter().last().unwrap().1.data().client() == CLIENT_ID);
+                    assert_eq!(requests.iter().last().unwrap().1.data().client(), CLIENT_ID);
                 }
                 _ => panic!("Should not be reachable"),
             }
@@ -998,7 +992,7 @@ mod tests {
         });
         fixture.replica.state.expect_execute().in_sequence(&mut seq).return_once(|n| {
             log::info!("Replica executes the command");
-            let number = deserialize::<u32>(&n).unwrap();
+            let number = deserialize::<u32>(n).unwrap();
             serialize(&(number + 1)).unwrap()
         });
         let (tx_answer, mut rx_answer) = mpsc::channel(CHANNEL_SIZE);
@@ -1211,10 +1205,10 @@ mod tests {
     }
 
     fn generate_private_public_keys(keypairs: &[KeyPair]) -> Vec<(PrivateKey, PublicKey)> {
-        keypairs.iter().map(|p| derive_private_public_keys(&p)).collect()
+        keypairs.iter().map(derive_private_public_keys).collect()
     }
 
     fn generate_certs(keypairs: &[KeyPair]) -> Vec<CertificateDer<'static>> {
-        keypairs.iter().map(|p| self_signed_cert(&p, HOSTNAME)).collect()
+        keypairs.iter().map(|p| self_signed_cert(p, HOSTNAME)).collect()
     }
 }

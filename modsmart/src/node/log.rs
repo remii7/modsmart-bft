@@ -14,7 +14,8 @@ use crate::{
 
 pub type RequestsById = HashMap<RequestId, Signed<Request>>;
 
-/// Holds the ToOrder set of requests and keeps track of the last sequence number used by a client.
+/// Holds the `ToOrder` set of requests and keeps track of the last sequence number used by a
+/// client.
 #[derive(Default)]
 pub struct RequestLog {
     to_order: RequestsById,
@@ -22,7 +23,8 @@ pub struct RequestLog {
 }
 
 impl RequestLog {
-    /// Returns an immutable reference to the ToOrder set.
+    /// Returns an immutable reference to the `ToOrder` set.
+    #[must_use]
     pub fn to_order(&self) -> &RequestsById {
         &self.to_order
     }
@@ -33,11 +35,13 @@ impl RequestLog {
 
     /// Returns the last sequence number used by the given client, or 0 if that client has not sent
     /// any requests yet.
+    #[must_use]
     pub fn last_sequence(&self, client: &NodeId) -> Sequence {
         *self.last_sequence.get(client).unwrap_or(&0)
     }
 
     /// Returns the sequence number that the given client is expected to use for its next request.
+    #[must_use]
     pub fn next_sequence(&self, client: &NodeId) -> Sequence {
         self.last_sequence(client) + 1
     }
@@ -65,8 +69,12 @@ impl RequestLog {
         Ok(())
     }
 
-    /// Atomically adds the given batch to the ToOrder set. No changes will be made if any of
+    /// Atomically adds the given batch to the `ToOrder` set. No changes will be made if any of
     /// the requests are not valid with respect to the given predicate.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a request from the given batch is invalid.
     pub fn try_add_batch<F>(
         &mut self, batch: &[Signed<Request>], validate: F,
     ) -> Result<(), Box<dyn Error + Send + Sync>>
@@ -78,8 +86,8 @@ impl RequestLog {
         let mut batch = batch.to_owned();
         // Make sure seq numbers appear monotonically, otherwise the last sequence check might fail
         // too early
-        batch.sort_by(|a, b| a.data().sequence().cmp(&b.data().sequence()));
-        for request in batch.iter() {
+        batch.sort_by_key(|a| a.data().sequence());
+        for request in &batch {
             let id = *request.data().id();
             if self.is_already_validated(&id) {
                 continue;
@@ -107,18 +115,20 @@ impl RequestLog {
         Ok(())
     }
 
-    /// Returns `true` if a request with the given ID exists in the ToOrder set, `false` otherwise.
+    /// Returns `true` if a request with the given ID exists in the `ToOrder` set, `false`
+    /// otherwise.
+    #[must_use]
     pub fn is_already_validated(&self, id: &RequestId) -> bool {
         self.to_order.contains_key(id)
     }
 
-    /// Removes the request with the given ID from the ToOrder set and returns it if it exists,
+    /// Removes the request with the given ID from the `ToOrder` set and returns it if it exists,
     /// otherwise returns `None`.
     pub(crate) fn remove(&mut self, id: &RequestId) -> Option<Signed<Request>> {
         self.to_order.remove(id)
     }
 
-    /// Extends the ToOrder set with the given requests.
+    /// Extends the `ToOrder` set with the given requests.
     pub(crate) fn extend(&mut self, other: RequestsById) {
         // Does last_sequence also need to be updated even though algorithm 3 doesn't show it?
         self.to_order.extend(other);
@@ -165,7 +175,7 @@ impl<TProof: DecisionProof> DecisionLog<TProof> {
     /// Verifies that all `Decision`s in this log have valid proofs based on the given verification
     /// logic.
     /// Returns `true` if all proofs are valid, `false` otherwise.
-    pub(crate) fn all_valid<'a, F>(&self, verify: F) -> bool
+    pub(crate) fn all_valid<F>(&self, verify: F) -> bool
     where
         F: Fn(&TProof) -> bool,
     {

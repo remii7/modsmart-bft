@@ -1,5 +1,6 @@
-use std::error::Error;
+use std::{error::Error, path::Path};
 
+use ed25519_dalek::pkcs8::{DecodePrivateKey, DecodePublicKey};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone)]
@@ -26,6 +27,10 @@ pub struct Signed<T> {
 /// Type that can be converted to a format suitable for cryptographic signing.
 pub trait Signable {
     /// Converts this value to a format suitable for cryptographic signing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the conversion fails. Depends on the implementation.
     fn to_bytes(&self) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>>;
 }
 
@@ -83,9 +88,9 @@ impl<T> Signed<T> {
     }
 }
 
-impl<T> Into<(T, Signature)> for Signed<T> {
-    fn into(self) -> (T, Signature) {
-        (self.data, self.signature)
+impl<T> From<Signed<T>> for (T, Signature) {
+    fn from(value: Signed<T>) -> Self {
+        (value.data, value.signature)
     }
 }
 
@@ -102,5 +107,29 @@ impl<T: Signable> Verifier<T> for PublicKey {
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let bytes = signable.to_bytes()?;
         Ok(ed25519_dalek::Verifier::verify(&self.0, &bytes, &signature.0)?)
+    }
+}
+
+impl PublicKey {
+    /// Reads a public key in PEM format from a file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file cannot be read or the key is not in a valid format.
+    pub fn from_pem(path: &Path) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        let pem = std::fs::read_to_string(path)?;
+        Ok(PublicKey(ed25519_dalek::VerifyingKey::from_public_key_pem(&pem)?))
+    }
+}
+
+impl PrivateKey {
+    /// Reads a private key in PKCS8 format from a file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file cannot be read or the key is not in a valid format.
+    pub fn from_pkcs8_pem(path: &Path) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        let pkcs8 = std::fs::read_to_string(path)?;
+        Ok(PrivateKey(ed25519_dalek::SigningKey::from_pkcs8_pem(&pkcs8)?))
     }
 }

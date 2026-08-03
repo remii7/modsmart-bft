@@ -30,6 +30,7 @@ impl Request {
     /// # Errors
     ///
     /// Returns an error if a cryptographic proof could not be generated.
+    #[must_use]
     pub fn new(client: NodeId, sequence: Sequence, command: Command) -> Self {
         Self { id: (client, sequence), command }
     }
@@ -56,6 +57,7 @@ impl Request {
 }
 
 impl Reply {
+    #[must_use]
     pub fn new(replica: NodeId, sequence: Sequence, result: CommandResult) -> Self {
         Self { id: (replica, sequence), result }
     }
@@ -75,6 +77,7 @@ impl Reply {
         self.id.1
     }
 
+    #[must_use]
     pub fn into_result(self) -> CommandResult {
         self.result
     }

@@ -35,6 +35,11 @@ pub trait VPConsensus {
         requests: &mut RequestLog, state: &dyn State,
     ) -> Option<Vec<(Decision, Self::Proof)>>;
 
+    /// Validates the given decision proof.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the proof is invalid.
     fn verify_proof(&self, proof: &Self::Proof) -> Result<(), Box<dyn Error>>;
 }
 
@@ -47,6 +52,7 @@ pub struct Decision {
 
 impl Decision {
     /// Creates a new `Decision` with the given instance number and decided values.
+    #[must_use]
     pub fn new(value: Vec<RequestId>, instance: ConsensusInstance) -> Self {
         Self { value, instance }
     }
@@ -76,8 +82,9 @@ pub(crate) mod test {
     #[derive(Serialize, Deserialize)]
     pub struct MockVPProtocol(pub Vec<Signed<Request>>);
 
-    #[derive(Clone, Serialize, Deserialize)]
+    #[derive(Clone, Serialize, Deserialize, Default)]
     pub enum MockProof {
+        #[default]
         Valid,
         Invalid,
     }
@@ -90,9 +97,4 @@ pub(crate) mod test {
     }
 
     impl DecisionProof for MockProof {}
-    impl Default for MockProof {
-        fn default() -> Self {
-            Self::Valid
-        }
-    }
 }
