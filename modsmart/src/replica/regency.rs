@@ -96,7 +96,7 @@ impl<TDecisionProof: DecisionProof> Regency<TDecisionProof> {
 
     /// Returns the id of the current leader (`creg mod |R|`).
     #[must_use]
-    pub fn current_leader_id(&self) -> NodeId {
+    pub fn leader_id(&self) -> NodeId {
         crate::common::select_leader(self.current, self.replica_count)
     }
 
@@ -197,7 +197,7 @@ impl<TDecisionProof: DecisionProof> Regency<TDecisionProof> {
         if regency != self.current {
             return Err(StopDataError::OutOfSync);
         }
-        if self.replica_id != self.current_leader_id() {
+        if self.replica_id != self.leader_id() {
             return Err(StopDataError::WrongLeader);
         }
         if !(log.has_no_gaps() && log.all_valid(&verify)) {

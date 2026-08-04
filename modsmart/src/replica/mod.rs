@@ -359,7 +359,7 @@ where
         &mut self, regency: RegencyNumber, logs: HashMap<NodeId, DecisionLog<C::Proof>>,
         sender: NodeId,
     ) {
-        let leader = self.regency.current_leader_id();
+        let leader = self.regency.leader_id();
         if sender != leader {
             log::warn!("Invalid Sync from {sender}: replica {leader} is the current leader");
             return;
@@ -404,7 +404,7 @@ where
     }
 
     fn leader_addr(&self) -> NodeAddr {
-        self.replicas.addr(self.regency.current_leader_id()).unwrap()
+        self.replicas.addr(self.regency.leader_id()).unwrap()
     }
 }
 
