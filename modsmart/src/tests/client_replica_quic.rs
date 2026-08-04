@@ -101,12 +101,12 @@ mod fixture {
         replica::{
             Replica,
             config::{ReplicaConfig, ReplicaConfigBuilder},
-            logs::RequestLog,
-            regency::Regency,
-            vpconsensus::{Decision, ProtocolMessage, VPConsensus, test::MockProof},
+            vpconsensus::{
+                Decision, ProtocolMessage, ReplicaContext, VPConsensus, test::MockProof,
+            },
         },
         request::Request,
-        state::{MockState, State},
+        state::MockState,
         tests::common::mock_fair,
     };
 
@@ -160,8 +160,7 @@ mod fixture {
         }
 
         fn handle_message(
-            &mut self, _: NodeId, proto: Signed<Self::Protocol>, _: &Regency<Self::Proof>,
-            _: &mut RequestLog, _: &dyn State,
+            &mut self, _: NodeId, proto: Signed<Self::Protocol>, _: ReplicaContext<'_, Self::Proof>,
         ) -> Option<Vec<(Decision, Self::Proof)>> {
             let (decision_with_proof, _): (FakeProtocol, Signature) = proto.into();
             Some(vec![decision_with_proof.0])
@@ -169,7 +168,7 @@ mod fixture {
 
         fn propose(
             &mut self, instance: ConsensusInstance, mut batch: Vec<Signed<Request>>,
-            _: &Regency<Self::Proof>,
+            _: ReplicaContext<'_, Self::Proof>,
         ) {
             match self.role {
                 RoleType::Echo => {
@@ -188,7 +187,7 @@ mod fixture {
             }
         }
 
-        fn timeout(&mut self, instance: ConsensusInstance, _: &Regency<Self::Proof>) {
+        fn timeout(&mut self, instance: ConsensusInstance, _: ReplicaContext<'_, Self::Proof>) {
             match self.role {
                 RoleType::Echo => {}
                 RoleType::RegencyChangeFaultyLeader => {

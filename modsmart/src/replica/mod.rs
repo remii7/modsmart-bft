@@ -25,7 +25,7 @@ use crate::{
         logs::{DecisionLog, RequestLog, RequestsById},
         regency::{Regency, StopDataError, StopError, StopQuorum, StopQuorumThreshold, SyncError},
         timeout::TimeoutManager,
-        vpconsensus::{Decision, DecisionProof, VPConsensus},
+        vpconsensus::{Decision, DecisionProof, ReplicaContext, VPConsensus},
     },
     request::{Reply, Request, RequestId},
     state::State,
@@ -136,9 +136,7 @@ where
         if let Some(decisions) = self.consensus.handle_message(
             from,
             message,
-            &self.regency,
-            &mut self.requests,
-            &self.state,
+            ReplicaContext::new(&self.regency, &mut self.requests, &self.state),
         ) {
             for (decision, proof) in decisions {
                 if let Err(e) = self.consensus.verify_proof(&proof) {
@@ -194,7 +192,11 @@ where
         log::info!("Proposing batch of {} request(s)", batch.len());
         let instance = self.decision_log.highest_instance() + 1;
         self.current_instance = Some(instance);
-        self.consensus.propose(instance, batch, &self.regency);
+        self.consensus.propose(
+            instance,
+            batch,
+            ReplicaContext::new(&self.regency, &mut self.requests, &self.state),
+        );
     }
 
     /// Implementation of the VP-Decide handler from algorithm 2, line 7.
@@ -395,7 +397,9 @@ where
         self.decided = DecisionLog::new();
 
         match self.current_instance {
-            Some(i) if i == largest_next_instance => self.consensus.timeout(i, &self.regency),
+            Some(i) if i == largest_next_instance => self
+                .consensus
+                .timeout(i, ReplicaContext::new(&self.regency, &mut self.requests, &self.state)),
             _ => self.current_instance = None,
         }
 
@@ -995,7 +999,7 @@ mod tests {
             },
         );
         fixture.replica.consensus.expect_handle_message().in_sequence(&mut seq).return_once(
-            move |_, batch, _, _, _| {
+            move |_, batch, _| {
                 log::info!("VP-Consensus sends its decision to the Replica");
                 let ids = batch.data().0.iter().map(|r| *r.data().id()).collect();
                 Some(vec![(Decision::new(ids, 1), MockProof::Valid)])

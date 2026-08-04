@@ -15,25 +15,32 @@ use crate::{
 pub trait ProtocolMessage: Serialize + DeserializeOwned + Signable {}
 pub trait DecisionProof: Serialize + DeserializeOwned + Clone + Default {}
 
+pub struct ReplicaContext<'a, P: DecisionProof> {
+    pub regency: &'a Regency<P>,
+    pub requests: &'a mut RequestLog,
+    pub state: &'a dyn State,
+}
+
 /// VP-Consensus primitives from the paper.
 #[cfg_attr(test, automock(type Protocol=test::MockVPProtocol; type Proof=test::MockProof;))]
+// TODO Get rid of automock so I can actually elide all lifetimes
+#[allow(clippy::elidable_lifetime_names)]
 pub trait VPConsensus {
     type Protocol: ProtocolMessage;
     type Proof: DecisionProof;
 
     /// VP-Propose
-    fn propose(
+    fn propose<'a>(
         &mut self, instance: ConsensusInstance, batch: Vec<Signed<Request>>,
-        regency: &Regency<Self::Proof>,
+        ctx: ReplicaContext<'a, Self::Proof>,
     );
 
     /// VP-Timeout
-    fn timeout(&mut self, instance: ConsensusInstance, regency: &Regency<Self::Proof>);
+    fn timeout<'a>(&mut self, instance: ConsensusInstance, ctx: ReplicaContext<'a, Self::Proof>);
 
-    // TODO Get rid of automock so I can use impl instead of dyn
-    fn handle_message(
-        &mut self, from: NodeId, message: Signed<Self::Protocol>, regency: &Regency<Self::Proof>,
-        requests: &mut RequestLog, state: &dyn State,
+    fn handle_message<'a>(
+        &mut self, from: NodeId, message: Signed<Self::Protocol>,
+        ctx: ReplicaContext<'a, Self::Proof>,
     ) -> Option<Vec<(Decision, Self::Proof)>>;
 
     /// Validates the given decision proof.
@@ -49,6 +56,14 @@ pub trait VPConsensus {
 pub struct Decision {
     value: Vec<RequestId>,
     instance: ConsensusInstance,
+}
+
+impl<'a, P: DecisionProof> ReplicaContext<'a, P> {
+    pub fn new(
+        regency: &'a Regency<P>, requests: &'a mut RequestLog, state: &'a dyn State,
+    ) -> Self {
+        Self { regency, requests, state }
+    }
 }
 
 impl Decision {
