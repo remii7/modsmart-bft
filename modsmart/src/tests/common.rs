@@ -5,7 +5,7 @@ use tokio::sync::mpsc;
 use mockall::mock;
 use network::{
     crypto::signing::{PrivateKey, Signed, Signer},
-    p2p::peer::{BroadcastResultHandle, Message, Peer, PeerReceiver, PeerSender, SendResultHandle},
+    p2p::peer::{BroadcastResultHandle, Message, PeerReceiver, PeerSender, SendResultHandle},
 };
 
 use crate::{replica::config::FairnessPredicate, request::Request};
@@ -13,14 +13,16 @@ use crate::{replica::config::FairnessPredicate, request::Request};
 pub(crate) const HOSTNAME: &str = "localhost";
 
 mock! {
-    pub Peer {}
-    impl Peer for Peer {}
-    impl PeerSender for Peer {
+    pub Sender {}
+    impl PeerSender for Sender {
         fn send(&self, to: SocketAddr, data: Vec<u8>) -> SendResultHandle;
         fn broadcast(&self, peers: &[SocketAddr], data: &[u8]) -> BroadcastResultHandle;
         fn address(&self) -> SocketAddr;
     }
-    impl PeerReceiver for Peer {
+}
+mock! {
+    pub Receiver {}
+    impl PeerReceiver for Receiver {
         fn rx(&mut self) -> &mut mpsc::Receiver<Message>;
     }
 }

@@ -1,6 +1,6 @@
 use crate::crypto::signing::{CertificateDer, PrivateKey};
 use crate::p2p::peer::{
-    BroadcastResultHandle, Message, Peer, PeerReceiver, PeerSender, SendResultHandle, TaskError,
+    BroadcastResultHandle, Message, PeerReceiver, PeerSender, SendResultHandle, TaskError,
     TaskErrorType,
 };
 
@@ -91,15 +91,13 @@ impl QuicPeer {
         let (server_config, client_config) = util::single_cert_configs(certs, key, own_cert)?;
         Self::new(bind_addr, server_config, client_config, hostnames_table)
     }
-
-    /// Clones the [`PeerSender`] component of this peer.
-    #[must_use]
-    pub fn clone_sender(&self) -> QuicSender {
-        self.sender.clone()
-    }
 }
 
-impl Peer for QuicPeer {}
+impl From<QuicPeer> for (QuicSender, SimpleReceiver) {
+    fn from(value: QuicPeer) -> Self {
+        (value.sender, value.receiver)
+    }
+}
 
 impl PeerReceiver for QuicPeer {
     #[inline]

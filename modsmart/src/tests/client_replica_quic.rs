@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use tokio::task::JoinSet;
+use tokio::{task::JoinSet, time::timeout};
 
 use crate::{
     state::MockState,
@@ -16,8 +16,9 @@ const DEFAULT_ASSERT_WAIT: Duration = Duration::from_millis(750);
 async fn receive_expected_reply_using_only_correct_replicas() {
     let (mut fixture, tasks) = setup_correct_replicas_for_echo(DEFAULT_REPLICA_COUNT);
     let echo_string = b"hi";
-    let reply = fixture.client.invoke(echo_string.to_vec()).await.expect("Failed to receive reply");
-    assert_eq!(&reply, echo_string, "Wrong result");
+    fixture.client.invoke(echo_string.to_vec()).expect("Invoke failed");
+    let (_, result) = fixture.client.recv_result().await.expect("Failed to receive reply");
+    assert_eq!(&result, echo_string, "Wrong result");
     assert_tasks_do_not_panic(tasks, DEFAULT_ASSERT_WAIT).await;
 }
 
@@ -26,7 +27,8 @@ async fn cannot_reach_reply_quorum_with_1_correct_replica_and_3_unresponsive() {
     // Pretending the other 3 are dead
     let (mut fixture, tasks) = setup_correct_replicas_for_echo(1);
     let echo_string = b"hi";
-    let res = fixture.client.invoke(echo_string.to_vec()).await.inspect_err(|e| log::info!("{e}"));
+    fixture.client.invoke(echo_string.to_vec()).expect("Invoke failed");
+    let res = timeout(Duration::from_millis(500), fixture.client.recv_result()).await;
     assert!(res.is_err());
     assert_tasks_do_not_panic(tasks, DEFAULT_ASSERT_WAIT).await;
 }
@@ -57,8 +59,9 @@ async fn faulty_leader_triggers_a_regency_change_with_3_correct_replicas() {
     }
 
     let echo_string = b"hi";
-    let reply = fixture.client.invoke(echo_string.to_vec()).await.expect("Failed to receive reply");
-    assert_eq!(&reply, echo_string, "Wrong result");
+    fixture.client.invoke(echo_string.to_vec()).expect("Invoke failed");
+    let (_, result) = fixture.client.recv_result().await.expect("Failed to receive reply");
+    assert_eq!(&result, echo_string, "Wrong result");
     assert_tasks_do_not_panic(set, DEFAULT_ASSERT_WAIT).await;
 }
 
@@ -87,7 +90,7 @@ mod fixture {
         },
         p2p::{
             peer::PeerSender,
-            quic::{QuicPeer, QuicSender},
+            quic::{QuicPeer, QuicSender, SimpleReceiver},
         },
         trust::Trusted,
     };
@@ -114,7 +117,6 @@ mod fixture {
     const REPLICA_BASE_PORT: usize = 5000;
 
     const CLIENT_PORT: u16 = 6000;
-    const CLIENT_RECV_TIMEOUT: Duration = Duration::from_secs(2);
 
     const HOSTNAME: &str = "localhost";
 
@@ -215,7 +217,7 @@ mod fixture {
     }
 
     pub(crate) struct Fixture {
-        pub client: Client<QuicPeer>,
+        pub client: Client<QuicSender>,
         replica_keys: Vec<(PrivateKey, PublicKey)>,
         replica_certs: Vec<CertificateDer<'static>>,
         client_pair: KeyPair,
@@ -257,7 +259,7 @@ mod fixture {
 
             let client_plus_replica_certs: Vec<_> =
                 std::iter::once(client_cert.clone()).chain(replica_certs.clone()).collect();
-            let client_address: SocketAddr = format!("127.0.0.1:{}", CLIENT_PORT).parse().unwrap();
+            let client_address: SocketAddr = format!("127.0.0.1:{CLIENT_PORT}").parse().unwrap();
             let hostname_map: HashMap<_, _> = std::iter::once(&client_address)
                 .chain(replica_addresses.iter())
                 .map(|addr| (*addr, HOSTNAME.to_owned()))
@@ -273,11 +275,10 @@ mod fixture {
             let client_config = ClientConfigBuilder::new()
                 .id(0)
                 .private_key(client_keys.0.clone())
-                .recv_timeout(CLIENT_RECV_TIMEOUT)
                 .build()
                 .unwrap();
 
-            let client = Client::new(Trusted::new(replica_info), peer, client_config);
+            let client = Client::new(Trusted::new(replica_info), peer.into(), client_config);
 
             Fixture {
                 client,
@@ -304,7 +305,9 @@ mod fixture {
         }
     }
 
-    pub(crate) struct FixtureReplica(pub Replica<MockState, QuicPeer, MockConsensus<QuicSender>>);
+    pub(crate) struct FixtureReplica(
+        pub Replica<MockState, QuicSender, SimpleReceiver, MockConsensus<QuicSender>>,
+    );
 
     impl FixtureReplica {
         fn new(id: usize, state: MockState, role: RoleType, fixture: &Fixture) -> Self {
@@ -346,9 +349,10 @@ mod fixture {
                 fixture.client_cert.clone(),
             )]);
 
-            let sender = peer.clone_sender();
-            let signer = fixture.replica_keys[id].0.clone();
-            let consensus = MockConsensus::new(role, sender, fixture.replica_addresses[id], signer);
+            let key = fixture.replica_keys[id].0.clone();
+            let (sender, receiver) = peer.into();
+            let cloned = sender.clone();
+            let consensus = MockConsensus::new(role, cloned, fixture.replica_addresses[id], key);
 
             FixtureReplica(Replica::new(
                 trusted_replicas,
@@ -356,7 +360,7 @@ mod fixture {
                 consensus,
                 default_replica_config(id, fixture.replica_keys[id].0.clone()),
                 state,
-                peer,
+                (sender, receiver),
             ))
         }
     }

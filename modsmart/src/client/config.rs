@@ -1,4 +1,4 @@
-use std::{error::Error, fmt::Display, time::Duration};
+use std::{error::Error, fmt::Display};
 
 use network::crypto::signing::PrivateKey;
 
@@ -7,14 +7,12 @@ use crate::common::NodeId;
 pub struct ClientConfig {
     pub(super) id: NodeId,
     pub(super) private_key: PrivateKey,
-    pub(super) recv_timeout: Duration,
 }
 
 #[derive(Default)]
 pub struct ClientConfigBuilder {
     id: Option<NodeId>,
     private_key: Option<PrivateKey>,
-    recv_timeout: Duration,
 }
 
 #[derive(Debug)]
@@ -26,8 +24,7 @@ pub enum ClientConfigError {
 impl ClientConfigBuilder {
     #[must_use]
     pub fn new() -> Self {
-        const RECV_TIMEOUT: Duration = Duration::from_secs(1);
-        Self { id: None, private_key: None, recv_timeout: RECV_TIMEOUT }
+        Self { id: None, private_key: None }
     }
 
     /// Numeric ID that uniquely identifies this client.
@@ -45,14 +42,6 @@ impl ClientConfigBuilder {
         self
     }
 
-    /// Specifies how long the client should wait for the next reply from any replica when calling
-    /// [`Client<P>::invoke`].
-    #[must_use]
-    pub fn recv_timeout(mut self, recv_timeout: Duration) -> Self {
-        self.recv_timeout = recv_timeout;
-        self
-    }
-
     /// Consumes this builder and creates a `ClientConfig`.
     ///
     /// # Errors
@@ -65,7 +54,7 @@ impl ClientConfigBuilder {
         let Some(private_key) = self.private_key else {
             return Err(ClientConfigError::PrivateKeyMissing);
         };
-        Ok(ClientConfig { id, private_key, recv_timeout: self.recv_timeout })
+        Ok(ClientConfig { id, private_key })
     }
 }
 

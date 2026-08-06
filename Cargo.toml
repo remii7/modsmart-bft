@@ -5,9 +5,5 @@ members = ["modsmart", "kv", "serde-wrapper", "network"]
 [workspace.lints.clippy]
 #pedantic = "deny"
 pedantic = { priority = -1, level = "deny" }
-uninlined_format_args = "allow"
-no_effect_underscore_binding = "allow"
-cast_possible_truncation = "allow"
-cast_sign_loss = "allow"
 similar_names = "allow"
 struct_field_names = "allow"

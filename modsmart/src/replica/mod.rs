@@ -12,7 +12,7 @@ use std::{collections::HashMap, error::Error, mem};
 
 use network::{
     crypto::signing::{Signed, Verifier},
-    p2p::peer::Peer,
+    p2p::peer::{PeerReceiver, PeerSender},
     trust::Trusted,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -43,10 +43,11 @@ enum ReplicaMessage<TDecisionProof: DecisionProof> {
 
 /// Models a Mod-SMaRt replica holding a [`State`] (the service), a VP-Consensus implementation and
 /// a [`Peer`] instance for communicating with trusted clients and replicas.
-pub struct Replica<S, P, C>
+pub struct Replica<S, PS, PR, C>
 where
     S: State,
-    P: Peer,
+    PS: PeerSender,
+    PR: PeerReceiver,
     C: VPConsensus,
 {
     replicas: Trusted,
@@ -54,7 +55,8 @@ where
     consensus: C,
     config: ReplicaConfig,
     state: S,
-    peer: P,
+    sender: PS,
+    receiver: PR,
     regency: Regency<C::Proof>,
     requests: RequestLog,
     timer: TimeoutManager,
@@ -64,25 +66,29 @@ where
     current_instance: Option<ConsensusInstance>, // currentCons
 }
 
-impl<S, P, C> Replica<S, P, C>
+impl<S, PS, PR, C> Replica<S, PS, PR, C>
 where
     S: State,
-    P: Peer,
+    PS: PeerSender,
+    PR: PeerReceiver,
     C: VPConsensus,
 {
     /// Creates a new [`Replica`].
     pub fn new(
-        replicas: Trusted, clients: Trusted, consensus: C, config: ReplicaConfig, state: S, peer: P,
+        replicas: Trusted, clients: Trusted, consensus: C, config: ReplicaConfig, state: S,
+        peer: (PS, PR),
     ) -> Self {
         let regency = Regency::new(config.id, replicas.addresses().len());
         let timer = TimeoutManager::new(config.timeout_buffer_size, config.request_timeout);
+        let (sender, receiver) = peer;
         Self {
             replicas,
             clients,
             config,
             consensus,
             state,
-            peer,
+            sender,
+            receiver,
             regency,
             requests: RequestLog::default(),
             timer,
@@ -102,7 +108,7 @@ where
         let mut second_timeouts = Vec::with_capacity(bufsize);
         loop {
             tokio::select! {
-                Some(msg) = self.peer.rx().recv() => {
+                Some(msg) = self.receiver.rx().recv() => {
                     if let Ok(from_cons) = deserialize_no_log::<Signed<C::Protocol>>(&msg.data) {
                         let Some(id) = self.replicas.id_by_cert(&msg.source) else {
                             continue;
@@ -152,12 +158,12 @@ where
     fn handle_request(&mut self, request: Signed<Request>) {
         let request_id = *request.data().id();
         if let Err(e) = self.try_add_request(request) {
-            log::warn!("{e}");
+            log::debug!("{e}");
             return;
         }
         log::info!("Processing new request: {request_id:?}");
         if self.regency.changing() {
-            log::info!("VP-Propose delayed due to ongoing regency change");
+            log::debug!("VP-Propose delayed due to ongoing regency change");
         } else {
             self.timer.start_first(request_id);
             self.try_propose();
@@ -169,7 +175,7 @@ where
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let client = request.data().client();
         let Some(client_pub_key) = self.clients.public_key(client) else {
-            return Err(format!("Unknown client ID ({})", client).into());
+            return Err(format!("Unknown client (c{client})").into());
         };
         if let Err(e) = client_pub_key.verify(request.data(), request.signature()) {
             return Err(format!("Invalid proof for request {:?}: {e}", request.data().id()).into());
@@ -224,7 +230,7 @@ where
                 continue;
             };
             if let Ok(reply) = serialize(&reply) {
-                self.peer.send(self.clients.addr(request.data().client()).unwrap(), reply);
+                self.sender.send(self.clients.addr(request.data().client()).unwrap(), reply);
             }
         }
 
@@ -242,7 +248,7 @@ where
         let Ok(msg) = serialize(&ReplicaMessage::<C::Proof>::Forwarded(to_forward)) else {
             return;
         };
-        self.peer.broadcast(self.replicas.addresses(), &msg);
+        self.sender.broadcast(self.replicas.addresses(), &msg);
         for id in timeouts.iter() {
             self.timer.start_second(*id);
         }
@@ -268,7 +274,7 @@ where
         self.timer.cancel_all(self.requests.ids());
         let stop_message = ReplicaMessage::<C::Proof>::Stop(self.regency.next(), timed_out.clone());
         if let Ok(stop_message) = serialize(&stop_message) {
-            self.peer.broadcast(self.replicas.addresses(), &stop_message);
+            self.sender.broadcast(self.replicas.addresses(), &stop_message);
         }
     }
 
@@ -276,7 +282,7 @@ where
     fn handle_replica_message(&mut self, msg: ReplicaMessage<C::Proof>, sender: NodeId) {
         match msg {
             ReplicaMessage::Forwarded(requests) => {
-                log::info!("{} request(s) forwarded by {}", requests.len(), sender);
+                log::debug!("{} request(s) forwarded by r{}", requests.len(), sender);
                 for request in requests {
                     self.handle_request(request);
                 }
@@ -296,7 +302,7 @@ where
     fn handle_stop(&mut self, reg: RegencyNumber, requests: RequestsById, sender: NodeId) {
         match self.regency.try_add_stop_vote(reg, sender, requests) {
             Err(StopError::OutOfSync(expected)) => {
-                log::warn!("Invalid Stop from {sender}: got regency {reg}, expected {expected}");
+                log::warn!("Invalid Stop from r{sender}: got regency {reg}, expected {expected}");
             }
             Ok(StopQuorum::NotReached) => (),
             Ok(StopQuorum::Reached(threshold, tmp)) => {
@@ -320,13 +326,13 @@ where
                 if matches!(threshold, StopQuorumThreshold::GreaterThanF) {
                     return;
                 }
-                log::info!("New leader: {}", self.leader_addr());
+                log::info!("New leader: r{}", self.regency.leader_id());
                 for request_id in self.requests.to_order().keys() {
                     self.timer.start_first(*request_id);
                 }
                 let stopdata = ReplicaMessage::StopData(reg, self.decision_log.clone());
                 if let Ok(stopdata) = serialize(&stopdata) {
-                    self.peer.send(self.leader_addr(), stopdata);
+                    self.sender.send(self.leader_addr(), stopdata);
                 }
             }
         }
@@ -338,22 +344,25 @@ where
         let predicate = |p: &C::Proof| self.consensus.verify_proof(p).is_ok();
         let sync = match self.regency.try_add_stopdata_log(regency, log, sender, predicate) {
             Err(StopDataError::OutOfSync) => {
-                log::warn!("Invalid StopData from {sender}: regency {regency} is not current");
+                log::warn!("Invalid StopData from r{sender}: regency {regency} is not current");
                 return;
             }
             Err(StopDataError::WrongLeader) => {
-                log::warn!("Invalid StopData from {sender}: I'm not the current leader");
+                log::warn!(
+                    "Invalid StopData from r{sender}: current leader is r{}",
+                    self.regency.leader_id()
+                );
                 return;
             }
             Err(StopDataError::InvalidLog) => {
-                log::warn!("Invalid StopData from {sender}: log is not valid");
+                log::warn!("Invalid StopData from r{sender}: log is not valid");
                 return;
             }
             Ok(None) => return,
             Ok(Some(res)) => res,
         };
         if let Ok(sync_msg) = serialize(&ReplicaMessage::Sync(regency, sync)) {
-            self.peer.broadcast(self.replicas.addresses(), &sync_msg);
+            self.sender.broadcast(self.replicas.addresses(), &sync_msg);
         }
     }
 
@@ -363,13 +372,13 @@ where
     ) {
         let leader = self.regency.leader_id();
         if sender != leader {
-            log::warn!("Invalid Sync from {sender}: replica {leader} is the current leader");
+            log::warn!("Invalid Sync from r{sender}: r{leader} is the current leader");
             return;
         }
         let predicate = |p: &C::Proof| self.consensus.verify_proof(p).is_ok();
         let mut largest_sync = match self.regency.check_sync_logs(regency, logs, predicate) {
             Err(SyncError::OutOfSync) => {
-                log::warn!("Invalid Sync from {sender}: regency {regency} does not need syncing");
+                log::warn!("Invalid Sync from r{sender}: regency {regency} does not need syncing");
                 return;
             }
             Ok(None) => return,
@@ -455,18 +464,19 @@ mod tests {
     use crate::{
         common::{NodeAddr, NodeId, RegencyNumber},
         replica::{
+            Replica, ReplicaMessage,
             config::{ReplicaConfig, ReplicaConfigBuilder},
             logs::DecisionLog,
             vpconsensus::{
                 Decision, MockVPConsensus,
                 test::{MockProof, MockVPProtocol},
             },
-            {Replica, ReplicaMessage},
         },
         request::{Reply, Request},
         state::MockState,
         tests::common::{
-            HOSTNAME, MockPeer, assert_task_does_not_panic, mock_fair, signed_request,
+            HOSTNAME, MockReceiver, MockSender, assert_task_does_not_panic, mock_fair,
+            signed_request,
         },
     };
 
@@ -489,7 +499,7 @@ mod tests {
             Fixture::new(REPLICA_ID_COUNT, config, public_key).with_default_consensus();
 
         let (client_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
-        fixture.replica.peer.expect_rx().return_var(rx);
+        fixture.replica.receiver.expect_rx().return_var(rx);
         fixture.replica.consensus.expect_propose().never();
 
         let task = tokio::spawn(async move {
@@ -513,7 +523,7 @@ mod tests {
             Fixture::new(REPLICA_ID_COUNT, config, public_key).with_default_consensus();
 
         let (replica_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
-        fixture.replica.peer.expect_rx().return_var(rx);
+        fixture.replica.receiver.expect_rx().return_var(rx);
         fixture.replica.consensus.expect_propose().never();
 
         let task = tokio::spawn(async move {
@@ -539,11 +549,11 @@ mod tests {
             Fixture::new(REPLICA_ID_COUNT, config, public_key).with_default_consensus();
 
         let (replica_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
-        fixture.replica.peer.expect_rx().return_var(rx);
+        fixture.replica.receiver.expect_rx().return_var(rx);
         // Executed once upon reaching the second Stop quorum and upon triggering VP-Decide
-        fixture.replica.peer.expect_send().returning(|_, _| tokio::spawn(async { Ok(()) }));
+        fixture.replica.sender.expect_send().returning(|_, _| tokio::spawn(async { Ok(()) }));
         // Executed once upon reaching the StopData quorum
-        fixture.replica.peer.expect_broadcast().return_once(|_, _| vec![]);
+        fixture.replica.sender.expect_broadcast().return_once(|_, _| vec![]);
         let _ = fixture.replica.regency.start_change();
         let next_regency = fixture.replica.regency.next();
 
@@ -585,14 +595,14 @@ mod tests {
             Fixture::new(REPLICA_ID_COUNT, config, public_key).with_default_consensus();
 
         let (replica_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
-        fixture.replica.peer.expect_rx().return_var(rx);
+        fixture.replica.receiver.expect_rx().return_var(rx);
         // Expected to execute once upon reaching the Stop quorum.
-        fixture.replica.peer.expect_send().return_once(|_, msg| {
+        fixture.replica.sender.expect_send().return_once(|_, msg| {
             assert!(deserialize_no_log::<Reply>(&msg).is_err(), "Made it past the sync phase");
             tokio::spawn(async { Ok(()) })
         });
         // Executed once upon reaching the StopData quorum
-        fixture.replica.peer.expect_broadcast().return_once(|_, _| vec![]);
+        fixture.replica.sender.expect_broadcast().return_once(|_, _| vec![]);
         let _ = fixture.replica.regency.start_change();
         let next_regency = fixture.replica.regency.next();
         let send_sync = async |regency: RegencyNumber,
@@ -647,11 +657,11 @@ mod tests {
             Fixture::new(REPLICA_ID_COUNT, config, public_key).with_default_consensus();
 
         let (replica_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
-        fixture.replica.peer.expect_rx().return_var(rx);
+        fixture.replica.receiver.expect_rx().return_var(rx);
         // Executed once upon reaching the quorum
-        fixture.replica.peer.expect_send().return_once(|_, _| tokio::spawn(async { Ok(()) }));
+        fixture.replica.sender.expect_send().return_once(|_, _| tokio::spawn(async { Ok(()) }));
         // Should never be executed when rejecting StopData
-        fixture.replica.peer.expect_broadcast().never();
+        fixture.replica.sender.expect_broadcast().never();
         let _ = fixture.replica.regency.start_change();
         let next_regency = fixture.replica.regency.next();
         let send_stopdata = async |log: DecisionLog<MockProof>| {
@@ -696,11 +706,11 @@ mod tests {
             Fixture::new(REPLICA_ID_COUNT, config, public_key).with_default_consensus();
 
         let (replica_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
-        fixture.replica.peer.expect_rx().return_var(rx);
+        fixture.replica.receiver.expect_rx().return_var(rx);
         // Executed once upon reaching the quorum
-        fixture.replica.peer.expect_send().return_once(|_, _| tokio::spawn(async { Ok(()) }));
+        fixture.replica.sender.expect_send().return_once(|_, _| tokio::spawn(async { Ok(()) }));
         // Should never be executed when rejecting StopData
-        fixture.replica.peer.expect_broadcast().never();
+        fixture.replica.sender.expect_broadcast().never();
         let _ = fixture.replica.regency.start_change();
         let next_regency = fixture.replica.regency.next();
 
@@ -736,11 +746,11 @@ mod tests {
         let my_cert = fixture.replicas_info[MY_ID].2.clone();
 
         let (replica_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
-        fixture.replica.peer.expect_rx().return_var(rx);
+        fixture.replica.receiver.expect_rx().return_var(rx);
         // Executed once upon reaching the quorum
-        fixture.replica.peer.expect_send().return_once(|_, _| tokio::spawn(async { Ok(()) }));
+        fixture.replica.sender.expect_send().return_once(|_, _| tokio::spawn(async { Ok(()) }));
         // Should never be executed when rejecting StopData
-        fixture.replica.peer.expect_broadcast().never();
+        fixture.replica.sender.expect_broadcast().never();
         let _ = fixture.replica.regency.start_change();
         // Replica 1 is expected to be the new leader
         let next_regency = fixture.replica.regency.next();
@@ -771,8 +781,8 @@ mod tests {
         let expected_leader_addr = fixture.replicas_info[1].0;
 
         let (replica_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
-        fixture.replica.peer.expect_rx().return_var(rx);
-        fixture.replica.peer.expect_send().return_once(move |leader, msg| {
+        fixture.replica.receiver.expect_rx().return_var(rx);
+        fixture.replica.sender.expect_send().return_once(move |leader, msg| {
             assert_eq!(leader, expected_leader_addr);
             let msg = deserialize::<ReplicaMessage<MockProof>>(&msg).expect("Wrong type");
             match msg {
@@ -811,8 +821,8 @@ mod tests {
             Fixture::new(REPLICA_ID_COUNT, config, public_key).with_default_consensus();
 
         let (replica_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
-        fixture.replica.peer.expect_rx().return_var(rx);
-        fixture.replica.peer.expect_send().never();
+        fixture.replica.receiver.expect_rx().return_var(rx);
+        fixture.replica.sender.expect_send().never();
 
         // Go straight to the synchronization phase
         let _ = fixture.replica.regency.start_change();
@@ -840,8 +850,8 @@ mod tests {
             Fixture::new(REPLICA_ID_COUNT, config, public_key).with_default_consensus();
 
         let (client_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
-        fixture.replica.peer.expect_rx().return_var(rx);
-        fixture.replica.peer.expect_broadcast().never();
+        fixture.replica.receiver.expect_rx().return_var(rx);
+        fixture.replica.sender.expect_broadcast().never();
         fixture.replica.consensus.expect_propose().never();
 
         // Go straight to the synchronization phase
@@ -873,9 +883,9 @@ mod tests {
             Fixture::new(REPLICA_ID_COUNT, config, public_key).with_default_consensus();
 
         let (client_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
-        fixture.replica.peer.expect_rx().return_var(rx);
+        fixture.replica.receiver.expect_rx().return_var(rx);
         fixture.replica.consensus.expect_propose().return_once(|_, _, _| {});
-        fixture.replica.peer.expect_broadcast().returning(|_, msg| {
+        fixture.replica.sender.expect_broadcast().returning(|_, msg| {
             let msg = deserialize::<ReplicaMessage<MockProof>>(msg).expect("Wrong type");
             match msg {
                 ReplicaMessage::Forwarded(_) => log::info!("Broadcasting Forwarded"),
@@ -917,7 +927,7 @@ mod tests {
             Fixture::new(REPLICA_ID_COUNT, config, public_key).with_default_consensus();
 
         let (replica_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
-        fixture.replica.peer.expect_rx().return_var(rx);
+        fixture.replica.receiver.expect_rx().return_var(rx);
         fixture.replica.consensus.expect_propose().return_once(move |_, batch, _| {
             let request_id = *batch[0].data().id();
             log::info!("VP-Propose on request with seq {}", request_id.1);
@@ -939,17 +949,16 @@ mod tests {
     #[tokio::test]
     async fn trigger_first_timeout() {
         // Wait just enough so as to trigger the first timeout, but not the second
-        const ASSERT_WAIT: Duration =
-            Duration::from_millis(DEFAULT_REQUEST_TIMEOUT.as_millis() as u64 + 10);
+        let assert_wait: Duration = DEFAULT_REQUEST_TIMEOUT + Duration::from_millis(10);
         let (private_key, public_key) = derive_private_public_keys(&generate_key_pair());
         let config = default_config(0, private_key);
         let mut fixture =
             Fixture::new(REPLICA_ID_COUNT, config, public_key).with_default_consensus();
 
         let (client_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
-        fixture.replica.peer.expect_rx().return_var(rx);
+        fixture.replica.receiver.expect_rx().return_var(rx);
         fixture.replica.consensus.expect_propose().return_once(|_, _, _| {});
-        fixture.replica.peer.expect_broadcast().return_once(|_, msg| {
+        fixture.replica.sender.expect_broadcast().return_once(|_, msg| {
             let forwarded = deserialize::<ReplicaMessage<MockProof>>(msg).expect("Wrong type");
             assert!(matches!(forwarded, ReplicaMessage::Forwarded(_)), "Wrong variant");
             vec![]
@@ -962,7 +971,7 @@ mod tests {
         let request = Request::new(CLIENT_ID, 1, vec![]);
         let request = signed_request(request, &fixture.client_signer).unwrap();
         client_to_replica.send(serialize_message(request, fixture.client_cert)).await.unwrap();
-        assert_task_does_not_panic(task, ASSERT_WAIT).await;
+        assert_task_does_not_panic(task, assert_wait).await;
     }
 
     #[tokio::test]
@@ -981,7 +990,7 @@ mod tests {
             .unwrap();
         let mut fixture = Fixture::new(REPLICA_ID_COUNT, config, public_key);
         let (net_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
-        fixture.replica.peer.expect_rx().return_var(rx);
+        fixture.replica.receiver.expect_rx().return_var(rx);
 
         let mut seq = mockall::Sequence::new();
 
@@ -1014,7 +1023,7 @@ mod tests {
             serialize(&(number + 1)).unwrap()
         });
         let (tx_answer, mut rx_answer) = mpsc::channel(CHANNEL_SIZE);
-        fixture.replica.peer.expect_send().in_sequence(&mut seq).return_once(move |_, msg| {
+        fixture.replica.sender.expect_send().in_sequence(&mut seq).return_once(move |_, msg| {
             log::info!("Client receives a reply from the replica");
             let signed = deserialize::<Signed<Reply>>(&msg).unwrap();
             let (reply, _signature) = signed.into();
@@ -1055,7 +1064,7 @@ mod tests {
             Fixture::new(REPLICA_ID_COUNT, config, public_key).with_default_consensus();
 
         let (client_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
-        fixture.replica.peer.expect_rx().return_var(rx);
+        fixture.replica.receiver.expect_rx().return_var(rx);
         fixture.replica.consensus.expect_propose().never();
 
         let task = tokio::spawn(async move {
@@ -1085,7 +1094,7 @@ mod tests {
             Fixture::new(REPLICA_ID_COUNT, config, public_key).with_default_consensus();
 
         let (client_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
-        fixture.replica.peer.expect_rx().return_var(rx);
+        fixture.replica.receiver.expect_rx().return_var(rx);
         fixture.replica.consensus.expect_propose().return_once(|instance, batch, _| {
             assert!(!batch.is_empty());
             assert_eq!(*batch[0].data().id(), (CLIENT_ID, 1));
@@ -1110,7 +1119,7 @@ mod tests {
             Fixture::new(REPLICA_ID_COUNT, config, public_key).with_default_consensus();
 
         let (client_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
-        fixture.replica.peer.expect_rx().return_var(rx);
+        fixture.replica.receiver.expect_rx().return_var(rx);
         // Expecting VP-Propose not to be called
         fixture.replica.consensus.expect_propose().never();
 
@@ -1133,7 +1142,7 @@ mod tests {
             Fixture::new(REPLICA_ID_COUNT, config, public_key).with_default_consensus();
 
         let (client_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
-        fixture.replica.peer.expect_rx().return_var(rx);
+        fixture.replica.receiver.expect_rx().return_var(rx);
         // Expecting VP-Propose not to be called
         fixture.replica.consensus.expect_propose().never();
 
@@ -1147,7 +1156,7 @@ mod tests {
     }
 
     struct Fixture {
-        replica: Replica<MockState, MockPeer, MockVPConsensus>,
+        replica: Replica<MockState, MockSender, MockReceiver, MockVPConsensus>,
         replicas_info: Vec<(NodeAddr, PublicKey, CertificateDer<'static>)>,
         replica_signer: PrivateKey,
         client_cert: CertificateDer<'static>,
@@ -1156,10 +1165,8 @@ mod tests {
 
     impl Fixture {
         fn new(replica_count: usize, config: ReplicaConfig, public_key: PublicKey) -> Self {
-            let _ = env_logger::builder()
-                .filter_level(log::LevelFilter::Trace)
-                .is_test(true)
-                .try_init();
+            let _ =
+                env_logger::builder().filter_level(log::LevelFilter::Info).is_test(true).try_init();
 
             let keypairs: Vec<_> = (0..replica_count).map(|_| generate_key_pair()).collect();
             let mut keys = generate_private_public_keys(&keypairs);
@@ -1169,7 +1176,7 @@ mod tests {
             let replicas_info: Vec<_> = (0..replica_count)
                 .map(|i| {
                     (
-                        format!("127.0.0.1:{}", 5000 + i as u16).parse().unwrap(),
+                        format!("127.0.0.1:{}", 5000 + i).parse().unwrap(),
                         keys[i].1,
                         certs[i].clone(),
                     )
@@ -1189,7 +1196,7 @@ mod tests {
                     MockVPConsensus::new(),
                     config,
                     MockState::new(),
-                    MockPeer::new(),
+                    (MockSender::new(), MockReceiver::new()),
                 ),
                 replicas_info,
                 replica_signer,

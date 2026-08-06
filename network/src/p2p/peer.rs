@@ -5,9 +5,6 @@ use tokio::{sync::mpsc, task::JoinHandle};
 
 use crate::crypto::signing::CertificateDer;
 
-/// P2P node that can both send and receive messages.
-pub trait Peer: PeerSender + PeerReceiver {}
-
 /// Network node that can send messages over the network.
 pub trait PeerSender {
     /// Makes a non-blocking attempt at connecting to the given peer and sending it a message.
