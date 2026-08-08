@@ -42,7 +42,7 @@ enum ReplicaMessage<TDecisionProof: DecisionProof> {
 }
 
 /// Models a Mod-SMaRt replica holding a [`State`] (the service), a VP-Consensus implementation and
-/// a [`Peer`] instance for communicating with trusted clients and replicas.
+/// a [`PeerSender`] - [`PeerReceiver`] pair for communicating with trusted clients and replicas.
 pub struct Replica<S, PS, PR, C>
 where
     S: State,
