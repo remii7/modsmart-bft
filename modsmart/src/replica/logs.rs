@@ -109,8 +109,8 @@ impl RequestLog {
 
         for request in batch {
             self.to_order.insert(*request.data().id(), request);
-            std::mem::swap(&mut self.last_sequence, &mut temp_last_sequence);
         }
+        std::mem::swap(&mut self.last_sequence, &mut temp_last_sequence);
 
         Ok(())
     }
