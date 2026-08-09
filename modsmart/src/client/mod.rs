@@ -2,10 +2,7 @@ pub mod config;
 
 mod aggregator;
 
-use std::{
-    error::Error,
-    sync::{Arc, Mutex},
-};
+use std::{error::Error, sync::Arc};
 
 use network::{
     crypto::signing::{Signed, Verifier},
@@ -28,7 +25,7 @@ pub struct Client<S: PeerSender> {
     next_sequence: Sequence,
     sender: S,
     config: ClientConfig,
-    aggregator: Arc<Mutex<Aggregator>>,
+    aggregator: Arc<Aggregator>,
     rx_reply: mpsc::UnboundedReceiver<(Sequence, CommandResult)>,
 }
 
@@ -43,7 +40,7 @@ impl<S: PeerSender> Client<S> {
         let reply_threshold = reply_threshold(replicas.addresses().len());
         let (sender, receiver) = peer;
         let (tx_reply, rx_reply) = mpsc::unbounded_channel();
-        let aggregator = Arc::new(Mutex::new(Aggregator::new(reply_threshold, tx_reply)));
+        let aggregator = Arc::new(Aggregator::new(reply_threshold, tx_reply));
         let replicas = Arc::new(replicas);
 
         let aggregator_ = aggregator.clone();
@@ -62,10 +59,6 @@ impl<S: PeerSender> Client<S> {
     /// # Errors
     ///
     /// Returns an error if the request cannot be signed or serialized.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the mutex lock on an internal field gets poisoned before this method is called.
     pub fn invoke(&mut self, cmd: Command) -> Result<(), Box<dyn Error + Send + Sync>> {
         self.next_sequence += 1;
         let request = Request::new(self.config.id, self.next_sequence, cmd);
@@ -73,7 +66,7 @@ impl<S: PeerSender> Client<S> {
         // TODO Retry on error
         log::info!("Broadcasting to {} replicas", self.replicas.addresses().len());
         self.sender.broadcast(self.replicas.addresses(), &serialize(&request)?);
-        self.aggregator.lock().unwrap().track(self.next_sequence);
+        self.aggregator.track(self.next_sequence);
         Ok(())
     }
 
@@ -81,7 +74,7 @@ impl<S: PeerSender> Client<S> {
     /// [`Aggregator`] process and potentially count them towards the reply quorum of the request
     /// that shares their sequence number.
     async fn listen(
-        mut receiver: impl PeerReceiver, replicas: Arc<Trusted>, aggregator: Arc<Mutex<Aggregator>>,
+        mut receiver: impl PeerReceiver, replicas: Arc<Trusted>, aggregator: Arc<Aggregator>,
     ) {
         while let Some(msg) = receiver.rx().recv().await {
             if let Ok(reply) = deserialize::<Signed<Reply>>(&msg.data) {
@@ -97,7 +90,7 @@ impl<S: PeerSender> Client<S> {
                     log::debug!("Invalid reply signature from r{replica_id} (seq {sequence})");
                     continue;
                 }
-                aggregator.lock().unwrap().process(reply);
+                aggregator.process(reply);
             }
         }
     }
