@@ -63,7 +63,6 @@ impl<S: PeerSender> Client<S> {
         self.next_sequence += 1;
         let request = Request::new(self.config.id, self.next_sequence, cmd);
         let request = Signed::<Request>::from_signer(request, &self.config.private_key)?;
-        // TODO Retry on error
         log::info!("Broadcasting to {} replicas", self.replicas.addresses().len());
         self.sender.broadcast(self.replicas.addresses(), &serialize(&request)?);
         self.aggregator.track(self.next_sequence);

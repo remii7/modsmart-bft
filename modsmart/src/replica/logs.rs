@@ -14,7 +14,7 @@ use crate::{
 
 pub type RequestsById = HashMap<RequestId, Signed<Request>>;
 
-/// Holds the `ToOrder` set of requests and keeps track of the last sequence number used by a
+/// Holds the `ToOrder` set of requests and keeps track of the last sequence number used by every
 /// client.
 #[derive(Default)]
 pub struct RequestLog {
@@ -59,7 +59,7 @@ impl RequestLog {
         let seq = self.next_sequence(&request.data().client());
         if request.data().sequence() != seq {
             return Err(format!(
-                "Invalid request from {:?}: sequence is {}, expected {seq}",
+                "Invalid request from r{}: sequence is {}, expected {seq}",
                 id.0, id.1,
             )
             .into());

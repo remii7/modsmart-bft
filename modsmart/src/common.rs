@@ -3,8 +3,7 @@ pub type NodeAddr = std::net::SocketAddr;
 
 pub type ConsensusInstance = u64;
 pub type RegencyNumber = usize;
-
-pub(crate) type Sequence = u64;
+pub type Sequence = u64;
 
 pub type Command = Vec<u8>;
 pub type CommandResult = Vec<u8>;
