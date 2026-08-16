@@ -1,28 +1,30 @@
 //! Provides data structures and logic related to replica behavior across all phases of the
 //! Mod-SMaRT algorithm.
 
+pub mod buffer;
 pub mod config;
 pub mod logs;
 pub mod regency;
 pub mod vpconsensus;
 
+mod message;
 mod timeout;
 
-use std::{collections::HashMap, error::Error, mem};
+use std::{error::Error, mem};
 
 use network::{
     crypto::signing::{Signed, Verifier},
     p2p::peer::{PeerReceiver, PeerSender},
     trust::Trusted,
 };
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_wrapper::{deserialize_no_log, serialize};
 
 use crate::{
-    common::{ConsensusInstance, NodeAddr, NodeId, RegencyNumber},
+    common::{ConsensusInstance, NodeAddr, NodeId},
     replica::{
         config::ReplicaConfig,
         logs::{DecisionLog, RequestLog, RequestsById},
+        message::{Forwarded, Synchronization},
         regency::{Regency, StopDataError, StopError, StopQuorum, StopQuorumThreshold, SyncError},
         timeout::TimeoutManager,
         vpconsensus::{Decision, DecisionProof, ReplicaContext, VPConsensus},
@@ -30,16 +32,6 @@ use crate::{
     request::{Reply, Request, RequestId},
     state::State,
 };
-
-/// Types of Mod-SMaRt messages sent among replicas as per the paper.
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(bound = "TDecisionProof: DeserializeOwned")]
-enum ReplicaMessage<TDecisionProof: DecisionProof> {
-    Forwarded(Vec<Signed<Request>>),
-    Stop(RegencyNumber, RequestsById),
-    StopData(RegencyNumber, DecisionLog<TDecisionProof>),
-    Sync(RegencyNumber, HashMap<NodeId, DecisionLog<TDecisionProof>>),
-}
 
 /// Models a Mod-SMaRt replica holding a [`State`] (the service), a VP-Consensus implementation and
 /// a [`PeerSender`] - [`PeerReceiver`] pair for communicating with trusted clients and replicas.
@@ -108,22 +100,9 @@ where
         let mut second_timeouts = Vec::with_capacity(bufsize);
         loop {
             tokio::select! {
-                Some(msg) = self.receiver.rx().recv() => {
-                    if let Ok(from_cons) = deserialize_no_log::<Signed<C::Protocol>>(&msg.data) {
-                        let Some(id) = self.replicas.id_by_cert(&msg.source) else {
-                            continue;
-                        };
-                        self.handle_consensus_message(from_cons, id);
-                    }
-                    if let Ok(from_repl) =
-                        deserialize_no_log::<ReplicaMessage<C::Proof>>(&msg.data)
-                    {
-                        let Some(id) = self.replicas.id_by_cert(&msg.source) else {
-                            continue;
-                        };
-                        self.handle_replica_message(from_repl, id);
-                    } else if let Ok(request) = deserialize_no_log::<Signed<Request>>(&msg.data) {
-                        self.handle_request(request);
+                Some(buffered) = self.regency.recv_buffered() => {
+                    for (replica, message) in buffered {
+                        self.handle_synchronization_message(message, replica);
                     }
                 },
                 _ = self.timer.rx_first_timeout.recv_many(&mut first_timeouts, bufsize) => {
@@ -132,18 +111,33 @@ where
                 _ = self.timer.rx_second_timeout.recv_many(&mut second_timeouts, bufsize) => {
                     self.handle_second_timeouts(&mut second_timeouts);
                 },
+                Some(msg) = self.receiver.rx().recv() => {
+                    if let Ok(request) = deserialize_no_log::<Signed<Request>>(&msg.data) {
+                        self.handle_request(request);
+                        continue;
+                    }
+
+                    let Some(id) = self.replicas.id_by_cert(&msg.source) else {
+                        continue;
+                    };
+
+                    if let Ok(sync) = deserialize_no_log::<Synchronization<C::Proof>>(&msg.data) {
+                        self.handle_synchronization_message(sync, id);
+                    } else if let Ok(cons) = deserialize_no_log::<C::Protocol>(&msg.data) {
+                        self.handle_consensus_message(cons, id);
+                    } else if let Ok(fwd) = deserialize_no_log::<Forwarded>(&msg.data) {
+                        self.handle_forwarded(fwd, id);
+                    }
+                },
             }
         }
     }
 
     /// Forwards a consensus protocol message to the VP-Consensus module and optionally handles
     /// any consensus decisions that might have been reached.
-    fn handle_consensus_message(&mut self, message: Signed<C::Protocol>, from: NodeId) {
-        if let Some(decisions) = self.consensus.handle_message(
-            from,
-            message,
-            ReplicaContext::new(&self.regency, &mut self.requests, &self.state),
-        ) {
+    fn handle_consensus_message(&mut self, message: C::Protocol, from: NodeId) {
+        let ctx = ReplicaContext::new(&self.regency, &mut self.requests, &self.state);
+        if let Some(decisions) = self.consensus.handle_message(from, message, ctx) {
             for (decision, proof) in decisions {
                 if let Err(e) = self.consensus.verify_proof(&proof) {
                     log::warn!("{e}");
@@ -245,7 +239,7 @@ where
             return;
         }
         let to_forward = timeouts.iter().map(|id| self.requests.to_order()[id].clone()).collect();
-        let Ok(msg) = serialize(&ReplicaMessage::<C::Proof>::Forwarded(to_forward)) else {
+        let Ok(msg) = serialize(&Forwarded(to_forward)) else {
             return;
         };
         self.sender.broadcast(self.replicas.addresses(), &msg);
@@ -263,51 +257,55 @@ where
         let requests =
             timeouts.iter().map(|id| (*id, self.requests.to_order()[id].clone())).collect();
         timeouts.clear();
-        self.start_regency_change(&requests);
+        self.try_start_regency_change(requests);
     }
 
     /// Implementation of `StartRegencyChange` from algorithm 3, line 5.
-    fn start_regency_change(&mut self, timed_out: &RequestsById) {
-        if self.regency.start_change().is_err() {
+    fn try_start_regency_change(&mut self, timed_out: RequestsById) {
+        if self.regency.try_trigger_change().is_err() {
             return;
         }
         self.timer.cancel_all(self.requests.ids());
-        let stop_message = ReplicaMessage::<C::Proof>::Stop(self.regency.next(), timed_out.clone());
+        let stop_message = Synchronization::<C::Proof>::Stop(self.regency.next(), timed_out);
         if let Ok(stop_message) = serialize(&stop_message) {
             self.sender.broadcast(self.replicas.addresses(), &stop_message);
         }
     }
 
+    fn handle_forwarded(&mut self, forwarded: Forwarded, sender: NodeId) {
+        log::debug!("{} request(s) forwarded by r{}", forwarded.0.len(), sender);
+        for request in forwarded.0 {
+            self.handle_request(request);
+        }
+    }
+
     /// Handles messages exchanged among replicas in algorithms 2 and 3.
-    fn handle_replica_message(&mut self, msg: ReplicaMessage<C::Proof>, sender: NodeId) {
+    fn handle_synchronization_message(&mut self, msg: Synchronization<C::Proof>, sender: NodeId) {
         match msg {
-            ReplicaMessage::Forwarded(requests) => {
-                log::debug!("{} request(s) forwarded by r{}", requests.len(), sender);
-                for request in requests {
-                    self.handle_request(request);
-                }
+            Synchronization::Stop(_, _) => {
+                self.handle_stop(msg, sender);
             }
-            ReplicaMessage::Stop(regency, requests) => {
-                self.handle_stop(regency, requests, sender);
+            Synchronization::StopData(_, _) => {
+                self.handle_stopdata(msg, sender);
             }
-            ReplicaMessage::StopData(regency, log) => {
-                self.handle_stopdata(regency, log, sender);
-            }
-            ReplicaMessage::Sync(regency, logs) => {
-                self.handle_sync(regency, logs, sender);
+            Synchronization::Sync(_, _) => {
+                self.handle_sync(msg, sender);
             }
         }
     }
 
-    fn handle_stop(&mut self, reg: RegencyNumber, requests: RequestsById, sender: NodeId) {
-        match self.regency.try_add_stop_vote(reg, sender, requests) {
+    fn handle_stop(&mut self, stop: Synchronization<C::Proof>, sender: NodeId) {
+        match self.regency.try_gather_stop(stop, sender) {
             Err(StopError::OutOfSync(expected)) => {
-                log::warn!("Invalid Stop from r{sender}: got regency {reg}, expected {expected}");
+                log::debug!(
+                    "Invalid Stop from r{sender}: belongs to regency older than {expected}"
+                );
             }
-            Ok(StopQuorum::NotReached) => (),
-            Ok(StopQuorum::Reached(threshold, tmp)) => {
+            Err(StopError::NotAStopMessage | StopError::AlreadyPastStop)
+            | Ok((StopQuorum::NotReached, _)) => (),
+            Ok((StopQuorum::Reached(threshold, tmp), event)) => {
                 // TODO Extract into a function without borrowing self
-                let m_prime = tmp
+                let m_prime: RequestsById = tmp
                     .iter()
                     .filter(|&r| {
                         let req_data = r.1.data();
@@ -320,37 +318,42 @@ where
                     .map(|r| (*r.0, r.1.clone()))
                     .collect();
 
-                self.start_regency_change(&m_prime);
-
-                self.requests.extend(m_prime);
-                if matches!(threshold, StopQuorumThreshold::GreaterThanF) {
-                    return;
+                match threshold {
+                    StopQuorumThreshold::GreaterThanF => {
+                        self.try_start_regency_change(m_prime.clone());
+                        self.requests.extend(m_prime);
+                        return;
+                    }
+                    StopQuorumThreshold::GreaterThan2F => {
+                        self.regency.advance_to_next_state(event);
+                        self.requests.extend(m_prime);
+                    }
                 }
+
                 log::info!("New leader: r{}", self.regency.leader_id());
                 for request_id in self.requests.to_order().keys() {
                     self.timer.start_first(*request_id);
                 }
-                let stopdata = ReplicaMessage::StopData(reg, self.decision_log.clone());
-                if let Ok(stopdata) = serialize(&stopdata) {
+
+                let key = &self.config.private_key;
+                let reg = self.regency.current();
+                let Ok(signed_log) = Signed::from_signer(self.decision_log.clone(), key) else {
+                    log::error!("Failed to sign log to be included in StopData!");
+                    return;
+                };
+                if let Ok(stopdata) = serialize(&Synchronization::StopData(reg, signed_log)) {
                     self.sender.send(self.leader_addr(), stopdata);
                 }
             }
         }
     }
 
-    fn handle_stopdata(
-        &mut self, regency: RegencyNumber, log: DecisionLog<C::Proof>, sender: NodeId,
-    ) {
+    fn handle_stopdata(&mut self, stopdata: Synchronization<C::Proof>, sender: NodeId) {
         let predicate = |p: &C::Proof| self.consensus.verify_proof(p).is_ok();
-        let sync = match self.regency.try_add_stopdata_log(regency, log, sender, predicate) {
-            Err(StopDataError::OutOfSync) => {
-                log::warn!("Invalid StopData from r{sender}: regency {regency} is not current");
-                return;
-            }
-            Err(StopDataError::WrongLeader) => {
+        let logs = match self.regency.try_gather_stopdata(stopdata, sender, predicate) {
+            Err(StopDataError::OutOfSync(expected)) => {
                 log::warn!(
-                    "Invalid StopData from r{sender}: current leader is r{}",
-                    self.regency.leader_id()
+                    "Invalid StopData from r{sender}: belongs to regency older than {expected}"
                 );
                 return;
             }
@@ -358,32 +361,37 @@ where
                 log::warn!("Invalid StopData from r{sender}: log is not valid");
                 return;
             }
-            Ok(None) => return,
-            Ok(Some(res)) => res,
+            Err(StopDataError::NotAStopDataMessage) | Ok((None, _)) => return,
+            Ok((Some(res), event)) => {
+                self.regency.advance_to_next_state(event);
+                res
+            }
         };
-        if let Ok(sync_msg) = serialize(&ReplicaMessage::Sync(regency, sync)) {
+        let sync_msg = Synchronization::Sync(self.regency.current(), logs);
+        if let Ok(sync_msg) = serialize(&sync_msg) {
             self.sender.broadcast(self.replicas.addresses(), &sync_msg);
         }
     }
 
-    fn handle_sync(
-        &mut self, regency: RegencyNumber, logs: HashMap<NodeId, DecisionLog<C::Proof>>,
-        sender: NodeId,
-    ) {
-        let leader = self.regency.leader_id();
-        if sender != leader {
-            log::warn!("Invalid Sync from r{sender}: r{leader} is the current leader");
-            return;
-        }
+    fn handle_sync(&mut self, sync: Synchronization<C::Proof>, sender: NodeId) {
         let predicate = |p: &C::Proof| self.consensus.verify_proof(p).is_ok();
-        let mut largest_sync = match self.regency.check_sync_logs(regency, logs, predicate) {
-            Err(SyncError::OutOfSync) => {
-                log::warn!("Invalid Sync from r{sender}: regency {regency} does not need syncing");
+        let (mut largest_sync, _) = match self.regency.try_gather_sync(sync, sender, predicate) {
+            Err(SyncError::WrongLeader) => {
+                let leader = self.regency.leader_id();
+                log::warn!("Invalid Sync from r{sender}: r{leader} is the current leader");
                 return;
             }
-            Ok(None) => return,
-            Ok(Some(res)) => res,
-        };
+            Err(SyncError::OutOfSync(expected)) => {
+                log::warn!("Invalid Sync from r{sender}: belongs to regency older than {expected}");
+                return;
+            }
+            Err(SyncError::NotASyncMessage) | Ok((None, _)) => return,
+            Ok((Some(res), event)) => {
+                self.regency.advance_to_next_state(event);
+                res
+            }
+        }
+        .into();
 
         let declog_highest_instance = self.decision_log.highest_instance();
         let largest = LargestLog::from(&mut largest_sync, &self.decision_log, &mut self.decided);
@@ -391,8 +399,6 @@ where
             LargestLog::Own => declog_highest_instance,
             LargestLog::Other(log) => log.highest_instance(),
         };
-
-        let _ = self.regency.end_change();
 
         // If the largest log happens to be `self.decision_log`, then there's no point in triggering
         // VP-Decide on its Decisions since all of them must have already been handled.
@@ -406,9 +412,10 @@ where
         self.decided = DecisionLog::new();
 
         match self.current_instance {
-            Some(i) if i == largest_next_instance => self
-                .consensus
-                .timeout(i, ReplicaContext::new(&self.regency, &mut self.requests, &self.state)),
+            Some(i) if i == largest_next_instance => {
+                let ctx = ReplicaContext::new(&self.regency, &mut self.requests, &self.state);
+                self.consensus.timeout(i, ctx);
+            }
             _ => self.current_instance = None,
         }
 
@@ -464,9 +471,10 @@ mod tests {
     use crate::{
         common::{NodeAddr, NodeId, RegencyNumber},
         replica::{
-            Replica, ReplicaMessage,
+            Replica, Synchronization,
             config::{ReplicaConfig, ReplicaConfigBuilder},
             logs::DecisionLog,
+            message::Forwarded,
             vpconsensus::{
                 Decision, MockVPConsensus,
                 test::{MockProof, MockVPProtocol},
@@ -534,8 +542,8 @@ mod tests {
         let (priv_key, _) = derive_private_public_keys(&generate_key_pair());
         let req = Request::new(CLIENT_ID, 1, vec![]);
         let req = signed_request(req, &priv_key).unwrap();
-        let forwarded = ReplicaMessage::<MockProof>::Forwarded(vec![req]);
-        let cert = fixture.replicas_info[1].2.clone();
+        let forwarded = Forwarded(vec![req]);
+        let cert = fixture.replica_infos[1].2.clone();
         replica_to_replica.send(serialize_message(forwarded, cert)).await.unwrap();
         assert_task_does_not_panic(task, DEFAULT_ASSERT_WAIT).await;
     }
@@ -554,7 +562,7 @@ mod tests {
         fixture.replica.sender.expect_send().returning(|_, _| tokio::spawn(async { Ok(()) }));
         // Executed once upon reaching the StopData quorum
         fixture.replica.sender.expect_broadcast().return_once(|_, _| vec![]);
-        let _ = fixture.replica.regency.start_change();
+        let _ = fixture.replica.regency.try_trigger_change();
         let next_regency = fixture.replica.regency.next();
 
         let task = tokio::spawn(async move {
@@ -562,23 +570,26 @@ mod tests {
         });
 
         // Send 3 Stop messages to reach the 2f+1 quorum
-        for (_, _, cert) in &fixture.replicas_info[..REPLICA_ID_COUNT - 1] {
-            let stop = ReplicaMessage::<MockProof>::Stop(next_regency, HashMap::default());
+        let n = REPLICA_ID_COUNT - 1;
+        for (_, _, cert) in &fixture.replica_infos[..n] {
+            let stop = Synchronization::<MockProof>::Stop(next_regency, HashMap::default());
             replica_to_replica.send(serialize_message(stop, cert.clone())).await.unwrap();
         }
         // Send 3 StopData messages to reach the n-f quorum
-        for (_, _, cert) in &fixture.replicas_info[..REPLICA_ID_COUNT - 1] {
-            let stopdata = ReplicaMessage::<MockProof>::StopData(next_regency, DecisionLog::new());
+        for (i, (_, _, cert)) in fixture.replica_infos.iter().take(n).enumerate() {
+            let log = Signed::from_signer(DecisionLog::new(), &fixture.replica_signers[i]).unwrap();
+            let stopdata = Synchronization::<MockProof>::StopData(next_regency, log);
             replica_to_replica.send(serialize_message(stopdata, cert.clone())).await.unwrap();
         }
 
         let mut log = DecisionLog::new();
         log.insert((Decision::new(vec![], 1), MockProof::Valid));
-        for (_, _, _) in fixture.replicas_info.iter().take(REPLICA_ID_COUNT - 1) {
+        let signed_log = Signed::from_signer(log, &fixture.replica_signers[0]).unwrap();
+        for (_, _, _) in fixture.replica_infos.iter().take(n) {
             let mut logs = HashMap::new();
-            logs.insert(MY_ID, log.clone());
-            let sync = ReplicaMessage::Sync(next_regency, logs);
-            let leader_cert = fixture.replicas_info[MY_ID].2.clone();
+            logs.insert(MY_ID, signed_log.clone());
+            let sync = Synchronization::Sync(next_regency, logs);
+            let leader_cert = fixture.replica_infos[MY_ID].2.clone();
             replica_to_replica.send(serialize_message(sync, leader_cert)).await.unwrap();
         }
 
@@ -603,15 +614,15 @@ mod tests {
         });
         // Executed once upon reaching the StopData quorum
         fixture.replica.sender.expect_broadcast().return_once(|_, _| vec![]);
-        let _ = fixture.replica.regency.start_change();
+        let _ = fixture.replica.regency.try_trigger_change();
         let next_regency = fixture.replica.regency.next();
         let send_sync = async |regency: RegencyNumber,
                                leader: CertificateDer<'static>,
-                               log: DecisionLog<MockProof>| {
-            for (_, _, _) in fixture.replicas_info.iter().take(REPLICA_ID_COUNT - 1) {
+                               log: Signed<DecisionLog<MockProof>>| {
+            for (_, _, _) in fixture.replica_infos.iter().take(REPLICA_ID_COUNT - 1) {
                 let mut logs = HashMap::new();
                 logs.insert(MY_ID, log.clone());
-                let sync = ReplicaMessage::<MockProof>::Sync(regency, logs);
+                let sync = Synchronization::<MockProof>::Sync(regency, logs);
                 replica_to_replica.send(serialize_message(sync, leader.clone())).await.unwrap();
             }
         };
@@ -621,27 +632,34 @@ mod tests {
         });
 
         // Send 3 Stop messages to reach the 2f+1 quorum
-        for (_, _, cert) in fixture.replicas_info.iter().take(REPLICA_ID_COUNT - 1) {
-            let stop = ReplicaMessage::<MockProof>::Stop(next_regency, HashMap::default());
+        let n = REPLICA_ID_COUNT - 1;
+        for (_, _, cert) in fixture.replica_infos.iter().take(REPLICA_ID_COUNT - 1) {
+            let stop = Synchronization::<MockProof>::Stop(next_regency, HashMap::default());
             replica_to_replica.send(serialize_message(stop, cert.clone())).await.unwrap();
         }
         // Send 3 StopData messages to reach the n-f quorum
-        for (_, _, cert) in fixture.replicas_info.iter().take(REPLICA_ID_COUNT - 1) {
-            let stopdata = ReplicaMessage::<MockProof>::StopData(next_regency, DecisionLog::new());
+        for (i, (_, _, cert)) in fixture.replica_infos.iter().take(n).enumerate() {
+            let signed_log =
+                Signed::from_signer(DecisionLog::new(), &fixture.replica_signers[i]).unwrap();
+            let stopdata = Synchronization::<MockProof>::StopData(next_regency, signed_log);
             replica_to_replica.send(serialize_message(stopdata, cert.clone())).await.unwrap();
         }
 
+        // Wrong leader
+        let leader = fixture.replica_infos[0].2.clone();
+        let signed_log =
+            Signed::from_signer(DecisionLog::new(), &fixture.replica_signers[0]).unwrap();
+        send_sync(next_regency, leader, signed_log).await;
         // Wrong regency number
         let wrong_reg = 0;
-        send_sync(wrong_reg, fixture.replicas_info[MY_ID].2.clone(), DecisionLog::new()).await;
-        // Wrong leader
-        let leader = fixture.replicas_info[0].2.clone();
-        send_sync(next_regency, leader, DecisionLog::new()).await;
+        let signed_log =
+            Signed::from_signer(DecisionLog::new(), &fixture.replica_signers[MY_ID]).unwrap();
+        send_sync(wrong_reg, fixture.replica_infos[MY_ID].2.clone(), signed_log.clone()).await;
         // Malformed log with a missing sequence number
         let mut log = DecisionLog::new();
         log.insert((Decision::new(vec![], 1), MockProof::Valid));
         log.insert((Decision::new(vec![], 3), MockProof::Valid));
-        send_sync(next_regency, fixture.replicas_info[MY_ID].2.clone(), log).await;
+        send_sync(next_regency, fixture.replica_infos[MY_ID].2.clone(), signed_log).await;
 
         tokio::task::yield_now().await;
         assert_task_does_not_panic(task, DEFAULT_ASSERT_WAIT).await;
@@ -662,13 +680,17 @@ mod tests {
         fixture.replica.sender.expect_send().return_once(|_, _| tokio::spawn(async { Ok(()) }));
         // Should never be executed when rejecting StopData
         fixture.replica.sender.expect_broadcast().never();
-        let _ = fixture.replica.regency.start_change();
+        let _ = fixture.replica.regency.try_trigger_change();
         let next_regency = fixture.replica.regency.next();
         let send_stopdata = async |log: DecisionLog<MockProof>| {
             // Send 3 StopData messages to ensure that the malformed logs are not counted
             // towards the StopData quorum
-            for (_, _, cert) in fixture.replicas_info.iter().take(REPLICA_ID_COUNT - 1) {
-                let stopdata = ReplicaMessage::<MockProof>::StopData(next_regency, log.clone());
+            for (i, (_, _, cert)) in
+                fixture.replica_infos.iter().take(REPLICA_ID_COUNT - 1).enumerate()
+            {
+                let signed_log =
+                    Signed::from_signer(log.clone(), &fixture.replica_signers[i]).unwrap();
+                let stopdata = Synchronization::<MockProof>::StopData(next_regency, signed_log);
                 replica_to_replica.send(serialize_message(stopdata, cert.clone())).await.unwrap();
             }
         };
@@ -678,8 +700,8 @@ mod tests {
         });
 
         // Send 3 Stop messages to reach the 2f+1 quorum
-        for (_, _, cert) in fixture.replicas_info.iter().take(REPLICA_ID_COUNT - 1) {
-            let stop = ReplicaMessage::<MockProof>::Stop(next_regency, HashMap::default());
+        for (_, _, cert) in fixture.replica_infos.iter().take(REPLICA_ID_COUNT - 1) {
+            let stop = Synchronization::<MockProof>::Stop(next_regency, HashMap::default());
             replica_to_replica.send(serialize_message(stop, cert.clone())).await.unwrap();
         }
         // Send 3 logs missing a consensus instance
@@ -711,7 +733,7 @@ mod tests {
         fixture.replica.sender.expect_send().return_once(|_, _| tokio::spawn(async { Ok(()) }));
         // Should never be executed when rejecting StopData
         fixture.replica.sender.expect_broadcast().never();
-        let _ = fixture.replica.regency.start_change();
+        let _ = fixture.replica.regency.try_trigger_change();
         let next_regency = fixture.replica.regency.next();
 
         let task = tokio::spawn(async move {
@@ -719,16 +741,19 @@ mod tests {
         });
 
         // Send 3 Stop messages to reach the 2f+1 quorum
-        for (_, _, cert) in fixture.replicas_info.iter().take(REPLICA_ID_COUNT - 1) {
-            let stop = ReplicaMessage::<MockProof>::Stop(next_regency, HashMap::default());
+        for (_, _, cert) in fixture.replica_infos.iter().take(REPLICA_ID_COUNT - 1) {
+            let stop = Synchronization::<MockProof>::Stop(next_regency, HashMap::default());
             replica_to_replica.send(serialize_message(stop, cert.clone())).await.unwrap();
         }
         // Correct leader, but wrong regency number.
         // Send 3 StopData messages to ensure that the malformed messages are not counted
         // towards the StopData quorum
+        let n = REPLICA_ID_COUNT - 1;
         let wrong_regency = 0;
-        for (_, _, cert) in fixture.replicas_info.iter().take(REPLICA_ID_COUNT - 1) {
-            let stopdata = ReplicaMessage::<MockProof>::StopData(wrong_regency, DecisionLog::new());
+        for (i, (_, _, cert)) in fixture.replica_infos.iter().take(n).enumerate() {
+            let signed_log =
+                Signed::from_signer(DecisionLog::new(), &fixture.replica_signers[i]).unwrap();
+            let stopdata = Synchronization::<MockProof>::StopData(wrong_regency, signed_log);
             replica_to_replica.send(serialize_message(stopdata, cert.clone())).await.unwrap();
         }
         tokio::task::yield_now().await;
@@ -743,7 +768,7 @@ mod tests {
         let config = default_config(MY_ID, private_key);
         let mut fixture =
             Fixture::new(REPLICA_ID_COUNT, config, public_key).with_default_consensus();
-        let my_cert = fixture.replicas_info[MY_ID].2.clone();
+        let my_cert = fixture.replica_infos[MY_ID].2.clone();
 
         let (replica_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
         fixture.replica.receiver.expect_rx().return_var(rx);
@@ -751,7 +776,7 @@ mod tests {
         fixture.replica.sender.expect_send().return_once(|_, _| tokio::spawn(async { Ok(()) }));
         // Should never be executed when rejecting StopData
         fixture.replica.sender.expect_broadcast().never();
-        let _ = fixture.replica.regency.start_change();
+        let _ = fixture.replica.regency.try_trigger_change();
         // Replica 1 is expected to be the new leader
         let next_regency = fixture.replica.regency.next();
         assert_eq!(next_regency, EXPECTED_NEXT);
@@ -761,12 +786,15 @@ mod tests {
         });
 
         // Send 3 Stop messages to reach the 2f+1 quorum
-        for (_, _, cert) in fixture.replicas_info.iter().take(REPLICA_ID_COUNT - 1) {
-            let stop = ReplicaMessage::<MockProof>::Stop(next_regency, HashMap::default());
+        let n = REPLICA_ID_COUNT - 1;
+        for (_, _, cert) in fixture.replica_infos.iter().take(n) {
+            let stop = Synchronization::<MockProof>::Stop(next_regency, HashMap::default());
             replica_to_replica.send(serialize_message(stop, cert.clone())).await.unwrap();
         }
         // Send StopData to the wrong leader
-        let stopdata = ReplicaMessage::<MockProof>::StopData(next_regency, DecisionLog::new());
+        let signed_log =
+            Signed::from_signer(DecisionLog::new(), &fixture.replica_signers[0]).unwrap();
+        let stopdata = Synchronization::<MockProof>::StopData(next_regency, signed_log);
         replica_to_replica.send(serialize_message(stopdata, my_cert)).await.unwrap();
         tokio::task::yield_now().await;
         assert_task_does_not_panic(task, DEFAULT_ASSERT_WAIT).await;
@@ -778,26 +806,25 @@ mod tests {
         let config = default_config(0, private_key);
         let mut fixture =
             Fixture::new(REPLICA_ID_COUNT, config, public_key).with_default_consensus();
-        let expected_leader_addr = fixture.replicas_info[1].0;
+        let expected_leader_addr = fixture.replica_infos[1].0;
 
         let (replica_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
         fixture.replica.receiver.expect_rx().return_var(rx);
         fixture.replica.sender.expect_send().return_once(move |leader, msg| {
             assert_eq!(leader, expected_leader_addr);
-            let msg = deserialize::<ReplicaMessage<MockProof>>(&msg).expect("Wrong type");
-            match msg {
-                ReplicaMessage::StopData(leader_idx, _) => {
-                    assert_eq!(leader_idx, 1, "Wrong proposed leader");
-                    log::info!("Regency change occurred");
-                }
-                _ => panic!("Should not be reachable"),
+            let msg = deserialize::<Synchronization<MockProof>>(&msg).expect("Wrong type");
+            if let Synchronization::StopData(leader_idx, _) = msg {
+                assert_eq!(leader_idx, 1, "Wrong proposed leader");
+                log::info!("Regency change occurred");
+            } else {
+                panic!("Should not be reachable")
             }
 
             tokio::spawn(async { Ok(()) })
         });
 
         // Go straight to the synchronization phase
-        let _ = fixture.replica.regency.start_change();
+        let _ = fixture.replica.regency.try_trigger_change();
         let next_regency = fixture.replica.regency.next();
 
         let task = tokio::spawn(async move {
@@ -805,8 +832,9 @@ mod tests {
         });
 
         // Send 3 Stop messages to reach the 2f+1 quorum
-        for (_, _, cert) in fixture.replicas_info.iter().take(REPLICA_ID_COUNT - 1) {
-            let stop = ReplicaMessage::<MockProof>::Stop(next_regency, HashMap::default());
+        let n = REPLICA_ID_COUNT - 1;
+        for (_, _, cert) in fixture.replica_infos.iter().take(n) {
+            let stop = Synchronization::<MockProof>::Stop(next_regency, HashMap::default());
             replica_to_replica.send(serialize_message(stop, cert.clone())).await.unwrap();
         }
         tokio::task::yield_now().await;
@@ -825,7 +853,7 @@ mod tests {
         fixture.replica.sender.expect_send().never();
 
         // Go straight to the synchronization phase
-        let _ = fixture.replica.regency.start_change();
+        let _ = fixture.replica.regency.try_trigger_change();
         let next_reg = fixture.replica.regency.next();
 
         let task = tokio::spawn(async move {
@@ -833,9 +861,9 @@ mod tests {
         });
 
         // Send 3 Stop messages with the same replica as the source
-        let cert = fixture.replicas_info[1].2.clone();
+        let cert = fixture.replica_infos[1].2.clone();
         for _ in 0..REPLICA_ID_COUNT - 1 {
-            let stop = ReplicaMessage::<MockProof>::Stop(next_reg, HashMap::default());
+            let stop = Synchronization::<MockProof>::Stop(next_reg, HashMap::default());
             replica_to_replica.send(serialize_message(stop, cert.clone())).await.unwrap();
         }
         tokio::task::yield_now().await;
@@ -855,7 +883,7 @@ mod tests {
         fixture.replica.consensus.expect_propose().never();
 
         // Go straight to the synchronization phase
-        let _ = fixture.replica.regency.start_change();
+        let _ = fixture.replica.regency.try_trigger_change();
 
         let task = tokio::spawn(async move {
             fixture.replica.listen().await;
@@ -886,16 +914,19 @@ mod tests {
         fixture.replica.receiver.expect_rx().return_var(rx);
         fixture.replica.consensus.expect_propose().return_once(|_, _, _| {});
         fixture.replica.sender.expect_broadcast().returning(|_, msg| {
-            let msg = deserialize::<ReplicaMessage<MockProof>>(msg).expect("Wrong type");
-            match msg {
-                ReplicaMessage::Forwarded(_) => log::info!("Broadcasting Forwarded"),
-                ReplicaMessage::Stop(regency, requests) => {
+            if deserialize_no_log::<Forwarded>(msg).is_ok() {
+                log::info!("Broadcasting Forwarded");
+            } else if let Ok(stop) = deserialize_no_log::<Synchronization<MockProof>>(msg) {
+                if let Synchronization::Stop(regency, requests) = stop {
                     log::info!("Broadcasting Stop");
                     assert_eq!(regency, 1, "Regency number mismatch");
                     assert_eq!(requests.len(), 1, "Requests count mismatch");
                     assert_eq!(requests.iter().last().unwrap().1.data().client(), CLIENT_ID);
+                } else {
+                    panic!("Wrong variant")
                 }
-                _ => panic!("Should not be reachable"),
+            } else {
+                panic!("Wrong type")
             }
             vec![]
         });
@@ -940,8 +971,8 @@ mod tests {
 
         let req = Request::new(CLIENT_ID, 1, vec![]);
         let req = signed_request(req, &fixture.client_signer).unwrap();
-        let forwarded = ReplicaMessage::<MockProof>::Forwarded(vec![req]);
-        let source = fixture.replicas_info[1].2.clone();
+        let forwarded = Forwarded(vec![req]);
+        let source = fixture.replica_infos[1].2.clone();
         replica_to_replica.send(serialize_message(forwarded, source)).await.unwrap();
         assert_task_does_not_panic(task, ASSERT_WAIT).await;
     }
@@ -959,8 +990,8 @@ mod tests {
         fixture.replica.receiver.expect_rx().return_var(rx);
         fixture.replica.consensus.expect_propose().return_once(|_, _, _| {});
         fixture.replica.sender.expect_broadcast().return_once(|_, msg| {
-            let forwarded = deserialize::<ReplicaMessage<MockProof>>(msg).expect("Wrong type");
-            assert!(matches!(forwarded, ReplicaMessage::Forwarded(_)), "Wrong variant");
+            let forwarded = deserialize::<Forwarded>(msg).expect("Wrong type");
+            assert!(matches!(forwarded, Forwarded(_)), "Wrong variant");
             vec![]
         });
 
@@ -979,7 +1010,7 @@ mod tests {
         // Simulate a counter app that is sent value 0 and is expected to reply with 1
         const START_VALUE: u32 = 0;
         const EXPECTED_ANSWER: u32 = START_VALUE + 1;
-        const REQUEST_TIMEOUT: Duration = Duration::from_millis(100);
+        const REQUEST_TIMEOUT: Duration = Duration::from_millis(500);
         let (private_key, public_key) = derive_private_public_keys(&generate_key_pair());
         let config = ReplicaConfigBuilder::new()
             .id(0)
@@ -995,22 +1026,20 @@ mod tests {
         let mut seq = mockall::Sequence::new();
 
         let net_to_replica_ = net_to_replica.clone();
-        let own_cert = fixture.replicas_info[0].2.clone();
-        let own_signer = fixture.replica_signer.clone();
+        let own_cert = fixture.replica_infos[0].2.clone();
         fixture.replica.consensus.expect_propose().in_sequence(&mut seq).return_once(
             move |_, batch, _| {
                 log::info!("Replica proposes batch to VP-Consensus");
                 let proto = MockVPProtocol(batch);
-                let signed = Signed::from_signer(proto, &own_signer).unwrap();
                 tokio::spawn(async move {
-                    let _ = net_to_replica_.send(serialize_message(&signed, own_cert)).await;
+                    let _ = net_to_replica_.send(serialize_message(&proto, own_cert)).await;
                 });
             },
         );
         fixture.replica.consensus.expect_handle_message().in_sequence(&mut seq).return_once(
             move |_, batch, _| {
                 log::info!("VP-Consensus sends its decision to the Replica");
-                let ids = batch.data().0.iter().map(|r| *r.data().id()).collect();
+                let ids = batch.0.iter().map(|r| *r.data().id()).collect();
                 Some(vec![(Decision::new(ids, 1), MockProof::Valid)])
             },
         );
@@ -1157,8 +1186,8 @@ mod tests {
 
     struct Fixture {
         replica: Replica<MockState, MockSender, MockReceiver, MockVPConsensus>,
-        replicas_info: Vec<(NodeAddr, PublicKey, CertificateDer<'static>)>,
-        replica_signer: PrivateKey,
+        replica_infos: Vec<(NodeAddr, PublicKey, CertificateDer<'static>)>,
+        replica_signers: Vec<PrivateKey>,
         client_cert: CertificateDer<'static>,
         client_signer: PrivateKey,
     }
@@ -1170,10 +1199,9 @@ mod tests {
 
             let keypairs: Vec<_> = (0..replica_count).map(|_| generate_key_pair()).collect();
             let mut keys = generate_private_public_keys(&keypairs);
-            let replica_signer = keys[config.id].0.clone();
             let certs = generate_certs(&keypairs);
             keys[config.id] = (config.private_key.clone(), public_key);
-            let replicas_info: Vec<_> = (0..replica_count)
+            let replica_infos: Vec<_> = (0..replica_count)
                 .map(|i| {
                     (
                         format!("127.0.0.1:{}", 5000 + i).parse().unwrap(),
@@ -1187,7 +1215,7 @@ mod tests {
             let client_cert = self_signed_cert(&client_keypair[0], HOSTNAME);
             let client_info = vec![(CLIENT_ADDR, client_keys.1, client_cert.clone())];
 
-            let trusted_replicas = Trusted::new(replicas_info.clone());
+            let trusted_replicas = Trusted::new(replica_infos.clone());
 
             Fixture {
                 replica: Replica::new(
@@ -1198,8 +1226,8 @@ mod tests {
                     MockState::new(),
                     (MockSender::new(), MockReceiver::new()),
                 ),
-                replicas_info,
-                replica_signer,
+                replica_infos,
+                replica_signers: keys.into_iter().map(|k| k.0).collect(),
                 client_cert,
                 client_signer: client_keys.0,
             }

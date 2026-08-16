@@ -12,7 +12,7 @@ use crate::{
     state::State,
 };
 
-pub trait ProtocolMessage: Serialize + DeserializeOwned + Signable {}
+pub trait ProtocolMessage: Serialize + DeserializeOwned {}
 pub trait DecisionProof: Serialize + DeserializeOwned + Clone + Default {}
 
 pub struct ReplicaContext<'a, P: DecisionProof> {
@@ -39,8 +39,7 @@ pub trait VPConsensus {
     fn timeout<'a>(&mut self, instance: ConsensusInstance, ctx: ReplicaContext<'a, Self::Proof>);
 
     fn handle_message<'a>(
-        &mut self, from: NodeId, message: Signed<Self::Protocol>,
-        ctx: ReplicaContext<'a, Self::Proof>,
+        &mut self, from: NodeId, message: Self::Protocol, ctx: ReplicaContext<'a, Self::Proof>,
     ) -> Option<Vec<(Decision, Self::Proof)>>;
 
     /// Validates the given decision proof.
@@ -83,6 +82,8 @@ impl Decision {
         &self.instance
     }
 }
+
+impl<T: Signable + Serialize + DeserializeOwned> ProtocolMessage for Signed<T> {}
 
 // automock forces me to define this stuff here
 #[cfg(test)]

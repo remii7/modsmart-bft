@@ -13,6 +13,19 @@ pub struct Trusted {
 
 impl Trusted {
     /// Creates a new [`Trusted`] set with the given addresses, public keys and certificates.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the three given vectors are not of the same length.
+    #[must_use]
+    pub fn from_split(
+        addrs: Vec<SocketAddr>, public_keys: Vec<PublicKey>, certs: Vec<CertificateDer<'static>>,
+    ) -> Self {
+        assert!(addrs.len() == public_keys.len() && addrs.len() == certs.len());
+        Self { addresses: addrs, keys: public_keys, certs }
+    }
+
+    /// Creates a new [`Trusted`] set with the given addresses, public keys and certificates.
     #[must_use]
     pub fn new(nodes: Vec<(SocketAddr, PublicKey, CertificateDer<'static>)>) -> Self {
         let mut addresses = Vec::with_capacity(nodes.len());
@@ -25,7 +38,17 @@ impl Trusted {
             certs.push(node.2);
         }
 
-        Self { addresses, keys, certs }
+        Self::from_split(addresses, keys, certs)
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.addresses.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.addresses().is_empty()
     }
 
     /// Returns the address of the given node by index if it exists, `None` otherwise.

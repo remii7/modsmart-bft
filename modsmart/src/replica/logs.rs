@@ -3,8 +3,9 @@ use std::{
     error::Error,
 };
 
-use network::crypto::signing::Signed;
+use network::crypto::signing::{Signable, Signed};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_wrapper::serialize;
 
 use crate::{
     common::{ConsensusInstance, NodeId, Sequence},
@@ -180,5 +181,11 @@ impl<TProof: DecisionProof> DecisionLog<TProof> {
         F: Fn(&TProof) -> bool,
     {
         self.log.iter().all(|(_, (_, proof))| verify(proof))
+    }
+}
+
+impl<TProof: DecisionProof> Signable for DecisionLog<TProof> {
+    fn to_bytes(&self) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
+        serialize(self)
     }
 }

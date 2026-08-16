@@ -17,7 +17,10 @@ async fn receive_expected_reply_using_only_correct_replicas() {
     let (mut fixture, tasks) = setup_correct_replicas_for_echo(DEFAULT_REPLICA_COUNT);
     let echo_string = b"hi";
     fixture.client.invoke(echo_string.to_vec()).expect("Invoke failed");
-    let (_, result) = fixture.client.recv_result().await.expect("Failed to receive reply");
+    let (_, result) = timeout(Duration::from_secs(5), fixture.client.recv_result())
+        .await
+        .expect("Elapsed")
+        .expect("Failed to receive reply");
     assert_eq!(&result, echo_string, "Wrong result");
     assert_tasks_do_not_panic(tasks, DEFAULT_ASSERT_WAIT).await;
 }
@@ -60,7 +63,10 @@ async fn faulty_leader_triggers_a_regency_change_with_3_correct_replicas() {
 
     let echo_string = b"hi";
     fixture.client.invoke(echo_string.to_vec()).expect("Invoke failed");
-    let (_, result) = fixture.client.recv_result().await.expect("Failed to receive reply");
+    let (_, result) = timeout(Duration::from_secs(5), fixture.client.recv_result())
+        .await
+        .expect("Elapsed")
+        .expect("Failed to receive reply");
     assert_eq!(&result, echo_string, "Wrong result");
     assert_tasks_do_not_panic(set, DEFAULT_ASSERT_WAIT).await;
 }
@@ -86,7 +92,7 @@ mod fixture {
     use network::{
         crypto::{
             keygen::{derive_private_public_keys, generate_key_pair, self_signed_cert},
-            signing::{CertificateDer, PrivateKey, PublicKey, Signable, Signature, Signed},
+            signing::{CertificateDer, PrivateKey, PublicKey, Signable, Signed},
         },
         p2p::{
             peer::PeerSender,
@@ -136,16 +142,13 @@ mod fixture {
         role: RoleType,
         sender: S,
         own_address: NodeAddr,
-        signer: PrivateKey,
         // Used in the regency change test by RegencyChangeCorrectReplica
         pending: Vec<Signed<Request>>,
     }
 
     impl<S: PeerSender> MockConsensus<S> {
-        pub(crate) fn new(
-            role: RoleType, sender: S, own_address: NodeAddr, signer: PrivateKey,
-        ) -> Self {
-            Self { role, sender, own_address, signer, pending: Vec::new() }
+        pub(crate) fn new(role: RoleType, sender: S, own_address: NodeAddr) -> Self {
+            Self { role, sender, own_address, pending: Vec::new() }
         }
     }
 
@@ -162,10 +165,9 @@ mod fixture {
         }
 
         fn handle_message(
-            &mut self, _: NodeId, proto: Signed<Self::Protocol>, _: ReplicaContext<'_, Self::Proof>,
+            &mut self, _: NodeId, proto: Self::Protocol, _: ReplicaContext<'_, Self::Proof>,
         ) -> Option<Vec<(Decision, Self::Proof)>> {
-            let (decision_with_proof, _): (FakeProtocol, Signature) = proto.into();
-            Some(vec![decision_with_proof.0])
+            Some(vec![proto.0])
         }
 
         fn propose(
@@ -177,8 +179,7 @@ mod fixture {
                     let ids = batch.iter().map(|r| *r.data().id()).collect();
                     let decision = Decision::new(ids, instance);
                     let proto = FakeProtocol((decision, MockProof::Valid));
-                    let signed = Signed::from_signer(proto, &self.signer).unwrap();
-                    self.sender.send(self.own_address, serialize(&signed).unwrap());
+                    self.sender.send(self.own_address, serialize(&proto).unwrap());
                 }
                 RoleType::RegencyChangeFaultyLeader => {
                     log::error!("Faulty leader: ignoring propose");
@@ -200,8 +201,7 @@ mod fixture {
                     let ids = values.iter().map(|r| *r.data().id()).collect();
                     let decision = Decision::new(ids, instance);
                     let proto = FakeProtocol((decision, MockProof::Valid));
-                    let signed = Signed::from_signer(proto, &self.signer).unwrap();
-                    self.sender.send(self.own_address, serialize(&signed).unwrap());
+                    self.sender.send(self.own_address, serialize(&proto).unwrap());
                 }
             }
         }
@@ -349,10 +349,9 @@ mod fixture {
                 fixture.client_cert.clone(),
             )]);
 
-            let key = fixture.replica_keys[id].0.clone();
             let (sender, receiver) = peer.into();
             let cloned = sender.clone();
-            let consensus = MockConsensus::new(role, cloned, fixture.replica_addresses[id], key);
+            let consensus = MockConsensus::new(role, cloned, fixture.replica_addresses[id]);
 
             FixtureReplica(Replica::new(
                 trusted_replicas,

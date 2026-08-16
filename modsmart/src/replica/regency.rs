@@ -1,36 +1,66 @@
-use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::collections::{HashMap, HashSet};
+
+use network::crypto::signing::Signed;
+use tokio::sync::mpsc;
 
 use crate::{
     common::{NodeId, RegencyNumber, derive_f},
     replica::{
+        buffer::{ByReplica, Lane, MessageBuffer},
         logs::{DecisionLog, RequestsById},
+        message::Synchronization,
         vpconsensus::DecisionProof,
     },
 };
 
-/// Handles part of the synchronization phase by tracking `Stop`, `StopData` and `Sync` messages and
-/// their respective quorums.
-pub struct Regency<TDecisionProof: DecisionProof> {
+/// Provides info about the current regency and handles part of the synchronization phase by
+/// keeping track of the number of `Stop`, `StopData` and `Sync` messages received. Out of order
+/// messages might be buffered for later use if they refer to a regency number higher than current.
+pub struct Regency<TProof: DecisionProof> {
     replica_id: NodeId,
-    replica_count: usize,
+    n: usize,
     f: usize,
     current: RegencyNumber, // creg
     next: RegencyNumber,    // nreg
-    state: RegencyState,
-    stop_tracker: HashMap<RegencyNumber, HashSet<NodeId>>,
+    state: State<TProof>,
     tmp: RequestsById,
-    stopdata_tracker: HashMap<RegencyNumber, HashMap<NodeId, DecisionLog<TDecisionProof>>>,
-    sync_tracker: HashSet<RegencyNumber>,
+    buffer: Buffer<TProof>,
+    tx_buffered: mpsc::UnboundedSender<ByReplica<Synchronization<TProof>>>,
+    rx_buffered: mpsc::UnboundedReceiver<ByReplica<Synchronization<TProof>>>,
 }
 
-enum RegencyState {
-    Stable,
-    Changing,
+/// State of the synchronization phase.
+enum State<TProof: DecisionProof> {
+    Stable(HashSet<NodeId>),
+    SendRecvStop(HashSet<NodeId>),
+    RecvStopdata(HashMap<NodeId, Signed<DecisionLog<TProof>>>),
+    RecvSync,
 }
 
-pub(crate) enum RegencyError {
-    NotStable,
-    NotChanging,
+#[derive(Clone, Copy)]
+pub(crate) enum Transition {
+    Nil,
+    StopQuorumGtF,
+    StopQuorumGt2F,
+    StopDataQuorum,
+    SyncQuorum,
+}
+
+/// Buffer for storing early synchronization messages.
+pub(crate) struct Buffer<P: DecisionProof> {
+    lanes: HashMap<LaneType, RegLane<P>>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+enum LaneType {
+    Stop,
+    StopData,
+    Sync,
+}
+
+#[derive(Default)]
+struct RegLane<P: DecisionProof> {
+    map: HashMap<RegencyNumber, ByReplica<Synchronization<P>>>,
 }
 
 pub(crate) enum StopQuorum {
@@ -46,33 +76,54 @@ pub(crate) enum StopQuorumThreshold {
 pub(crate) enum StopError {
     /// Contains the expected sequence number.
     OutOfSync(RegencyNumber),
+    NotAStopMessage,
+    AlreadyPastStop,
 }
 
 pub(crate) enum StopDataError {
-    OutOfSync,
-    WrongLeader,
+    OutOfSync(RegencyNumber),
+    NotAStopDataMessage,
     InvalidLog,
 }
 
 pub(crate) enum SyncError {
-    OutOfSync,
+    OutOfSync(RegencyNumber),
+    NotASyncMessage,
+    WrongLeader,
 }
 
-impl<TDecisionProof: DecisionProof> Regency<TDecisionProof> {
-    /// Creates a new [`Regency`] for a replica with the given `replica_id` and the total number
-    /// of replicas.
-    pub(crate) fn new(replica_id: NodeId, replica_count: usize) -> Self {
+// Only used for the return type of try_collect_stopdata because Clippy complains about the
+// complexity of the original type.
+pub(crate) type StopDataByReplica<P> = HashMap<NodeId, Signed<DecisionLog<P>>>;
+
+impl StopQuorumThreshold {
+    fn get(votes: usize, f: usize) -> Option<Self> {
+        if votes > 2 * f {
+            Some(StopQuorumThreshold::GreaterThan2F)
+        } else if votes > f {
+            Some(StopQuorumThreshold::GreaterThanF)
+        } else {
+            None
+        }
+    }
+}
+
+impl<TProof: DecisionProof> Regency<TProof> {
+    /// Creates a new [`Regency`] for a replica with the given replica ID and total number of
+    /// replicas.
+    pub(crate) fn new(replica_id: NodeId, n: usize) -> Self {
+        let (tx_buffered, rx_buffered) = mpsc::unbounded_channel();
         Self {
             replica_id,
-            replica_count,
-            f: derive_f(replica_count),
+            n,
+            f: derive_f(n),
             current: 0,
             next: 0,
-            state: RegencyState::Stable,
-            stop_tracker: HashMap::default(),
+            state: State::Stable(HashSet::default()),
             tmp: HashMap::default(),
-            stopdata_tracker: HashMap::default(),
-            sync_tracker: HashSet::default(),
+            buffer: Buffer::new(),
+            tx_buffered,
+            rx_buffered,
         }
     }
 
@@ -97,147 +148,267 @@ impl<TDecisionProof: DecisionProof> Regency<TDecisionProof> {
     /// Returns the id of the current leader (`creg mod |R|`).
     #[must_use]
     pub fn leader_id(&self) -> NodeId {
-        crate::common::select_leader(self.current, self.replica_count)
+        crate::common::select_leader(self.current, self.n)
     }
 
     /// Returns `true` if the synchronization phase is in progress, `false` otherwise.
     #[must_use]
     pub fn changing(&self) -> bool {
-        matches!(self.state, RegencyState::Changing)
+        !matches!(self.state, State::Stable(_))
     }
 
-    /// Begins the synchronization phase.
+    /// Waits for any buffered synchronization messages that were received too early and now need
+    /// to be reprocessed by the replica.
+    pub(crate) async fn recv_buffered(&mut self) -> Option<ByReplica<Synchronization<TProof>>> {
+        self.rx_buffered.recv().await
+    }
+
+    /// Forces the start of a new regency change. If synchronization is already ongoing, it skips
+    /// to the next regency number and restarts the process, which might happen if the new leader
+    /// is faulty.
+    ///
+    /// It differs from `advance_to_next_state` in that it doesn't clear the Tmp set and doesn't
+    /// trigger a transition if the current Stop quorum is `> f + 1` but `< 2f + 1`.
     ///
     /// # Errors
     ///
-    /// This function will return an error if a regency change is already in progress.
-    pub(crate) fn start_change(&mut self) -> Result<(), RegencyError> {
-        match self.state {
-            RegencyState::Stable => {
+    /// This function will return an error if the current Stop quorum is `> f + 1` but `< 2f + 1`.
+    pub(crate) fn try_trigger_change(&mut self) -> Result<(), ()> {
+        self.state = match self.state {
+            State::Stable(ref mut votes) => State::SendRecvStop(std::mem::take(votes)),
+            State::SendRecvStop(_) => return Err(()),
+            State::RecvStopdata(_) | State::RecvSync => State::SendRecvStop(HashSet::default()),
+        };
+        self.next = self.current + 1;
+        self.consume_buffered_messages();
+        Ok(())
+    }
+
+    /// Makes this Regency transition to a new state depending on the given event.
+    pub(crate) fn advance_to_next_state(&mut self, event: Transition) {
+        self.state = match self.state {
+            State::Stable(ref mut votes) if matches!(event, Transition::StopQuorumGtF) => {
                 self.next = self.current + 1;
-                self.state = RegencyState::Changing;
-                Ok(())
+                State::SendRecvStop(std::mem::take(votes))
             }
-            RegencyState::Changing => Err(RegencyError::NotStable),
-        }
-    }
-
-    /// Ends the ongoing synchronization phase.
-    ///
-    /// # Errors
-    ///
-    /// This function will return an error if the current regency is stable.
-    pub(crate) fn end_change(&mut self) -> Result<(), RegencyError> {
-        match self.state {
-            RegencyState::Changing => {
+            State::SendRecvStop(_) if matches!(event, Transition::StopQuorumGt2F) => {
+                self.current = self.next;
+                if self.my_id() == self.leader_id() {
+                    State::RecvStopdata(HashMap::default())
+                } else {
+                    State::RecvSync
+                }
+            }
+            State::RecvStopdata(_) if matches!(event, Transition::StopDataQuorum) => {
+                State::RecvSync
+            }
+            State::RecvSync if matches!(event, Transition::SyncQuorum) => {
                 self.tmp.clear();
-                self.state = RegencyState::Stable;
-                Ok(())
+                State::Stable(HashSet::default())
             }
-            RegencyState::Stable => Err(RegencyError::NotChanging),
+            _ => return,
+        };
+        self.consume_buffered_messages();
+    }
+
+    /// Removes any buffered messages with the proper regency number and forwards them to the
+    /// replica.
+    fn consume_buffered_messages(&mut self) {
+        let consumed = match self.state {
+            State::Stable(_) => self.buffer.consume(self.current() + 1, LaneType::Stop),
+            State::SendRecvStop(_) => None,
+            State::RecvStopdata(_) => self.buffer.consume(self.current(), LaneType::StopData),
+            State::RecvSync => self.buffer.consume(self.current(), LaneType::Sync),
+        };
+        if let Some(messages) = consumed {
+            let _ = self.tx_buffered.send(messages);
         }
     }
 
-    /// Stores the given requests sent as part of a Stop message if this is the first Stop sent by
-    /// the given replica.
+    /// Counts the given message towards the `Stop` quorum if this is the first `Stop` sent by the
+    /// given replica for the current regency number, or buffers the message if it refers to a
+    /// regency higher than current.
     /// Returns a `StopQuorum` containing `Tmp` if either the `f + 1` or the `2f + 1` quorum
     /// thresholds have been reached, otherwise returns `StopQuorum::NotReached`.
     ///
     /// # Errors
     ///
-    /// This function will return an error if the given regency number is different from the
-    /// expected next regency.
-    pub(crate) fn try_add_stop_vote(
-        &mut self, regency: RegencyNumber, sender: NodeId, requests: RequestsById,
-    ) -> Result<StopQuorum, StopError> {
+    /// This function will return an error if the given `ReplicaMessage` is not `Stop`, the regency
+    /// number is lower or higher than expected, or the final Stop quorum has already been reached.
+    pub(crate) fn try_gather_stop(
+        &mut self, stop: Synchronization<TProof>, sender: NodeId,
+    ) -> StateResult<StopQuorum, StopError> {
+        let Synchronization::Stop(reg_number, _) = &stop else {
+            return Err(StopError::NotAStopMessage);
+        };
         let expected = self.current + 1;
-        if expected != regency {
+        if *reg_number < expected {
             return Err(StopError::OutOfSync(expected));
         }
-        if let Entry::Vacant(e) = self.stop_tracker.entry(regency) {
-            e.insert(HashSet::default());
+        if *reg_number > expected {
+            self.buffer.store(*reg_number, stop, sender);
+            return Err(StopError::OutOfSync(expected));
         }
-        self.stop_tracker.get_mut(&regency).unwrap().insert(sender);
-        self.tmp.extend(requests);
-        let quorum = self.get_quorum_status(regency);
 
-        if matches!(quorum, StopQuorum::Reached(StopQuorumThreshold::GreaterThan2F, _)) {
-            self.current = self.next;
-        }
-        Ok(quorum)
+        let quorum = match self.state {
+            State::Stable(ref mut votes) | State::SendRecvStop(ref mut votes) => {
+                let Synchronization::Stop(_, requests) = stop else { panic!() };
+                votes.insert(sender);
+                self.tmp.extend(requests);
+                if let Some(threshold) = StopQuorumThreshold::get(votes.len(), self.f) {
+                    StopQuorum::Reached(threshold, self.tmp.clone())
+                } else {
+                    StopQuorum::NotReached
+                }
+            }
+            State::RecvStopdata(_) | State::RecvSync => {
+                // If reg == creg + 1, it's intended for a future regency
+                self.buffer.store(*reg_number, stop, sender);
+                return Err(StopError::AlreadyPastStop);
+            }
+        };
+
+        let event = match &quorum {
+            StopQuorum::Reached(threshold, _) => match threshold {
+                StopQuorumThreshold::GreaterThanF => Transition::StopQuorumGtF,
+                StopQuorumThreshold::GreaterThan2F => Transition::StopQuorumGt2F,
+            },
+            StopQuorum::NotReached => Transition::Nil,
+        };
+        Ok((quorum, event))
     }
 
-    fn get_quorum_status(&self, regency: RegencyNumber) -> StopQuorum {
-        let n_replies = self.stop_tracker[&regency].len();
-        if n_replies <= self.f {
-            return StopQuorum::NotReached;
-        }
-
-        let tmp = self.tmp.clone();
-        if n_replies > 2 * self.f && self.next > self.current {
-            StopQuorum::Reached(StopQuorumThreshold::GreaterThan2F, tmp)
-        } else {
-            StopQuorum::Reached(StopQuorumThreshold::GreaterThanF, tmp)
-        }
-    }
-
-    /// Stores the given log for the given regency number if this is the first `StopData` message
-    /// sent by the given replica and the log validity predicate returns true.
-    /// Finally, returns all logs that were collected for the given regency if a quorum of '|R| - f'
-    /// valid logs has been reached, `None` otherwise.
-    pub(crate) fn try_add_stopdata_log<F>(
-        &mut self, regency: RegencyNumber, log: DecisionLog<TDecisionProof>, sender: NodeId,
-        verify: F,
-    ) -> Result<Option<HashMap<NodeId, DecisionLog<TDecisionProof>>>, StopDataError>
-    where
-        F: Fn(&TDecisionProof) -> bool,
-    {
-        // I'm assuming that, at line 24 of algo 3, the value of 'creg' that comes with StopData
-        // needs to match with that of the local creg var.
-        if regency != self.current {
-            return Err(StopDataError::OutOfSync);
-        }
-        if self.replica_id != self.leader_id() {
-            return Err(StopDataError::WrongLeader);
-        }
-        if !(log.has_no_gaps() && log.all_valid(&verify)) {
-            return Err(StopDataError::InvalidLog);
-        }
-
-        self.stopdata_tracker.entry(regency).or_default().insert(sender, log);
-        if self.stopdata_tracker[&regency].len() < self.replica_count - self.f {
-            return Ok(None);
-        }
-        Ok(Some(self.stopdata_tracker.remove(&regency).unwrap()))
-    }
-
-    /// Checks whether the given Sync logs sent by the new leader are valid.
-    /// Returns the largest log for the given regency if a quorum of '|R| - f' valid logs has been
+    /// Counts the given message towards the `StopData` quorum if this is the first `StopData` sent
+    /// by the given replica for the current regency number, or buffers the message if it refers to
+    /// a regency higher than current.
+    /// Returns all valid `|R| - f` logs that were gathered by this replica if the quorum has been
     /// reached, `None` otherwise.
     ///
     /// # Errors
     ///
-    /// Returns `SyncError::OutOfSync` if there is no ongoing synchronization for the given regency.
-    pub(crate) fn check_sync_logs<F>(
-        &mut self, regency: RegencyNumber, logs: HashMap<NodeId, DecisionLog<TDecisionProof>>,
-        verify: F,
-    ) -> Result<Option<DecisionLog<TDecisionProof>>, SyncError>
+    /// This function will return an error if the given `ReplicaMessage` is not `StopData` or the
+    /// regency number is lower or higher than expected.
+    pub(crate) fn try_gather_stopdata<F>(
+        &mut self, stopdata: Synchronization<TProof>, sender: NodeId, verify: F,
+    ) -> StateResult<Option<StopDataByReplica<TProof>>, StopDataError>
     where
-        F: Fn(&TDecisionProof) -> bool,
+        F: Fn(&TProof) -> bool,
     {
-        if !self.needs_syncing(regency) {
-            return Err(SyncError::OutOfSync);
+        let Synchronization::StopData(reg_number, _) = &stopdata else {
+            return Err(StopDataError::NotAStopDataMessage);
+        };
+        // I'm assuming that, at line 24 of algo 3, the value of 'creg' that comes with StopData
+        // needs to match with that of the local creg var.
+        let expected = self.current;
+        if *reg_number < expected {
+            return Err(StopDataError::OutOfSync(expected));
         }
-        let valid: Vec<_> =
-            logs.into_values().filter(|l| l.has_no_gaps() && l.all_valid(&verify)).collect();
-        if valid.len() < self.replica_count - self.f {
-            return Ok(None);
+        if *reg_number > expected {
+            self.buffer.store(*reg_number, stopdata, sender);
+            return Err(StopDataError::OutOfSync(expected));
         }
-        self.sync_tracker.insert(regency);
-        Ok(valid.into_iter().max_by_key(DecisionLog::len))
+
+        let Synchronization::StopData(_, log) = stopdata else { panic!() };
+        let res = match self.state {
+            State::RecvStopdata(ref mut logs_by_replica) => {
+                if !(log.data().has_no_gaps() && log.data().all_valid(&verify)) {
+                    return Err(StopDataError::InvalidLog);
+                }
+                logs_by_replica.insert(sender, log);
+                if logs_by_replica.len() >= self.n - self.f {
+                    Some(std::mem::take(logs_by_replica))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+
+        let event = if res.is_some() { Transition::StopDataQuorum } else { Transition::Nil };
+        Ok((res, event))
     }
 
-    fn needs_syncing(&self, reg: RegencyNumber) -> bool {
-        reg == self.current && self.current == self.next && !self.sync_tracker.contains(&reg)
+    /// Checks whether the logs in the given Sync message sent by the new leader are valid, or
+    /// buffers the message if it refers to a regency higher than current.
+    /// Returns the largest log if a quorum of '|R| - f' valid logs has been reached, `None`
+    /// otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Will return an error if the given `ReplicaMessage` is not `Sync`, the regency number is
+    /// lower or higher than expected, or the replica that sent this message is not the expected
+    /// leader for the current regency.
+    pub(crate) fn try_gather_sync<F>(
+        &mut self, sync: Synchronization<TProof>, sender: NodeId, verify: F,
+    ) -> StateResult<Option<Signed<DecisionLog<TProof>>>, SyncError>
+    where
+        F: Fn(&TProof) -> bool,
+    {
+        let Synchronization::Sync(reg_number, _) = &sync else {
+            return Err(SyncError::NotASyncMessage);
+        };
+        let expected = self.current;
+        if *reg_number < expected {
+            return Err(SyncError::OutOfSync(expected));
+        }
+        if *reg_number > expected {
+            self.buffer.store(*reg_number, sync, sender);
+            return Err(SyncError::OutOfSync(expected));
+        }
+        if sender != self.leader_id() {
+            return Err(SyncError::WrongLeader);
+        }
+
+        let Synchronization::Sync(_, logs) = sync else { panic!() };
+        let res = match self.state {
+            State::RecvSync => {
+                let valid: Vec<_> = logs
+                    .into_values()
+                    .filter(|l| l.data().has_no_gaps() && l.data().all_valid(&verify))
+                    .collect();
+                if valid.len() >= self.n - self.f {
+                    valid.into_iter().max_by_key(|l| l.data().len())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+
+        let event = if res.is_some() { Transition::SyncQuorum } else { Transition::Nil };
+        Ok((res, event))
+    }
+}
+
+/// Wrapper for a Result type that also contains a state transition event.
+pub(crate) type StateResult<V, E> = Result<(V, Transition), E>;
+
+impl<P: DecisionProof> Lane for RegLane<P> {
+    type Message = Synchronization<P>;
+    type Seq = RegencyNumber;
+    type Kind = LaneType;
+
+    fn of(message: &Self::Message) -> Self::Kind {
+        match message {
+            Synchronization::Stop(_, _) => Self::Kind::Stop,
+            Synchronization::StopData(_, _) => Self::Kind::StopData,
+            Synchronization::Sync(_, _) => Self::Kind::Sync,
+        }
+    }
+
+    fn get(&mut self) -> &mut HashMap<Self::Seq, ByReplica<Self::Message>> {
+        &mut self.map
+    }
+}
+
+impl<P: DecisionProof> Buffer<P> {
+    pub(crate) fn new() -> Self {
+        Self { lanes: HashMap::default() }
+    }
+}
+
+impl<P: DecisionProof> MessageBuffer<RegLane<P>> for Buffer<P> {
+    fn lanes(&mut self) -> &mut HashMap<<RegLane<P> as Lane>::Kind, RegLane<P>> {
+        &mut self.lanes
     }
 }
