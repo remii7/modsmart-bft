@@ -38,7 +38,7 @@ enum State<TProof: DecisionProof> {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum Transition {
+pub(crate) enum Event {
     Nil,
     StopQuorumGtF,
     StopQuorumGt2F,
@@ -185,13 +185,13 @@ impl<TProof: DecisionProof> Regency<TProof> {
     }
 
     /// Makes this Regency transition to a new state depending on the given event.
-    pub(crate) fn advance_to_next_state(&mut self, event: Transition) {
+    pub(crate) fn advance_to_next_state(&mut self, event: Event) {
         self.state = match self.state {
-            State::Stable(ref mut votes) if matches!(event, Transition::StopQuorumGtF) => {
+            State::Stable(ref mut votes) if matches!(event, Event::StopQuorumGtF) => {
                 self.next = self.current + 1;
                 State::SendRecvStop(std::mem::take(votes))
             }
-            State::SendRecvStop(_) if matches!(event, Transition::StopQuorumGt2F) => {
+            State::SendRecvStop(_) if matches!(event, Event::StopQuorumGt2F) => {
                 self.current = self.next;
                 if self.my_id() == self.leader_id() {
                     State::RecvStopdata(HashMap::default())
@@ -199,10 +199,8 @@ impl<TProof: DecisionProof> Regency<TProof> {
                     State::RecvSync
                 }
             }
-            State::RecvStopdata(_) if matches!(event, Transition::StopDataQuorum) => {
-                State::RecvSync
-            }
-            State::RecvSync if matches!(event, Transition::SyncQuorum) => {
+            State::RecvStopdata(_) if matches!(event, Event::StopDataQuorum) => State::RecvSync,
+            State::RecvSync if matches!(event, Event::SyncQuorum) => {
                 self.tmp.clear();
                 State::Stable(HashSet::default())
             }
@@ -270,10 +268,10 @@ impl<TProof: DecisionProof> Regency<TProof> {
 
         let event = match &quorum {
             StopQuorum::Reached(threshold, _) => match threshold {
-                StopQuorumThreshold::GreaterThanF => Transition::StopQuorumGtF,
-                StopQuorumThreshold::GreaterThan2F => Transition::StopQuorumGt2F,
+                StopQuorumThreshold::GreaterThanF => Event::StopQuorumGtF,
+                StopQuorumThreshold::GreaterThan2F => Event::StopQuorumGt2F,
             },
-            StopQuorum::NotReached => Transition::Nil,
+            StopQuorum::NotReached => Event::Nil,
         };
         Ok((quorum, event))
     }
@@ -324,7 +322,7 @@ impl<TProof: DecisionProof> Regency<TProof> {
             _ => None,
         };
 
-        let event = if res.is_some() { Transition::StopDataQuorum } else { Transition::Nil };
+        let event = if res.is_some() { Event::StopDataQuorum } else { Event::Nil };
         Ok((res, event))
     }
 
@@ -375,13 +373,13 @@ impl<TProof: DecisionProof> Regency<TProof> {
             _ => None,
         };
 
-        let event = if res.is_some() { Transition::SyncQuorum } else { Transition::Nil };
+        let event = if res.is_some() { Event::SyncQuorum } else { Event::Nil };
         Ok((res, event))
     }
 }
 
 /// Wrapper for a Result type that also contains a state transition event.
-pub(crate) type StateResult<V, E> = Result<(V, Transition), E>;
+pub(crate) type StateResult<V, E> = Result<(V, Event), E>;
 
 impl<P: DecisionProof> Lane for RegLane<P> {
     type Message = Synchronization<P>;
@@ -410,5 +408,205 @@ impl<P: DecisionProof> Buffer<P> {
 impl<P: DecisionProof> MessageBuffer<RegLane<P>> for Buffer<P> {
     fn lanes(&mut self) -> &mut HashMap<<RegLane<P> as Lane>::Kind, RegLane<P>> {
         &mut self.lanes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use network::crypto::{keygen, signing::Signed};
+
+    use crate::{
+        common::NodeId,
+        replica::{
+            buffer::MessageBuffer,
+            logs::{DecisionLog, RequestsById},
+            message::Synchronization,
+            regency::{Event, LaneType, Regency, State, StopDataError, SyncError},
+            vpconsensus::test::MockProof,
+        },
+    };
+
+    const DEFAULT_ID: NodeId = 0;
+    const FUTURE_LEADER_ID: NodeId = 1;
+    const DEFAULT_N: usize = 4;
+
+    #[tokio::test]
+    async fn stable_to_send_recv_stop_with_events() {
+        let mut regency = Regency::<MockProof>::new(DEFAULT_ID, DEFAULT_N);
+        assert!(matches!(regency.state, State::Stable(_)));
+        // Unexpected events should not trigger transitions
+        for unexpected in
+            [Event::Nil, Event::StopQuorumGt2F, Event::StopDataQuorum, Event::SyncQuorum]
+        {
+            regency.advance_to_next_state(unexpected);
+            assert!(matches!(regency.state, State::Stable(_)));
+        }
+        regency.advance_to_next_state(Event::StopQuorumGtF);
+        assert!(matches!(regency.state, State::SendRecvStop(_)));
+    }
+
+    #[tokio::test]
+    async fn send_recv_stop_to_recv_stopdata_with_events() {
+        // ID 1 so that it becomes the new leader upon transitioning from SendRecvStop
+        let mut regency = Regency::<MockProof>::new(FUTURE_LEADER_ID, DEFAULT_N);
+        regency.advance_to_next_state(Event::StopQuorumGtF);
+        for unexpected in
+            [Event::Nil, Event::StopQuorumGtF, Event::StopDataQuorum, Event::SyncQuorum]
+        {
+            regency.advance_to_next_state(unexpected);
+            assert!(matches!(regency.state, State::SendRecvStop(_)));
+        }
+        regency.advance_to_next_state(Event::StopQuorumGt2F);
+        assert!(matches!(regency.state, State::RecvStopdata(_)));
+    }
+
+    #[tokio::test]
+    async fn send_recv_stop_to_recv_sync_with_events() {
+        let mut regency = Regency::<MockProof>::new(DEFAULT_ID, DEFAULT_N);
+        regency.advance_to_next_state(Event::StopQuorumGtF);
+        for unexpected in
+            [Event::Nil, Event::StopQuorumGtF, Event::StopDataQuorum, Event::SyncQuorum]
+        {
+            regency.advance_to_next_state(unexpected);
+            assert!(matches!(regency.state, State::SendRecvStop(_)));
+        }
+        regency.advance_to_next_state(Event::StopQuorumGt2F);
+        assert!(matches!(regency.state, State::RecvSync));
+    }
+
+    #[tokio::test]
+    async fn recv_stopdata_to_recv_sync_with_events() {
+        let mut regency = Regency::<MockProof>::new(FUTURE_LEADER_ID, DEFAULT_N);
+        regency.advance_to_next_state(Event::StopQuorumGtF);
+        regency.advance_to_next_state(Event::StopQuorumGt2F);
+        for unexpected in
+            [Event::Nil, Event::StopQuorumGtF, Event::StopQuorumGt2F, Event::SyncQuorum]
+        {
+            regency.advance_to_next_state(unexpected);
+            assert!(matches!(regency.state, State::RecvStopdata(_)));
+        }
+        regency.advance_to_next_state(Event::StopDataQuorum);
+        assert!(matches!(regency.state, State::RecvSync));
+    }
+
+    #[tokio::test]
+    async fn report_whether_synchronization_is_occurring() {
+        let mut regency = Regency::<MockProof>::new(FUTURE_LEADER_ID, DEFAULT_N);
+        assert!(!regency.changing());
+        for event in [Event::StopQuorumGtF, Event::StopQuorumGt2F, Event::StopDataQuorum] {
+            regency.advance_to_next_state(event);
+            assert!(regency.changing());
+        }
+        for event in [Event::SyncQuorum, Event::Nil] {
+            regency.advance_to_next_state(event);
+            assert!(!regency.changing());
+        }
+    }
+
+    #[tokio::test]
+    async fn forcibly_start_or_restart_the_synchronization_process() {
+        let mut regency = Regency::<MockProof>::new(DEFAULT_ID, DEFAULT_N);
+        assert!(regency.try_trigger_change().is_ok());
+        assert!(matches!(regency.state, State::SendRecvStop(_)));
+        // SendRecvStop to Stable is not allowed
+        assert!(regency.try_trigger_change().is_err());
+
+        regency.advance_to_next_state(Event::StopQuorumGt2F);
+        assert!(matches!(regency.state, State::RecvSync));
+        assert!(regency.try_trigger_change().is_ok());
+        assert!(matches!(regency.state, State::SendRecvStop(_)));
+    }
+
+    #[tokio::test]
+    async fn ignore_or_buffer_stop_messages() {
+        // Stable
+        ignore_or_buffer_stop(Regency::<MockProof>::new(DEFAULT_ID, DEFAULT_N));
+        // SendRecvStop
+        let mut regency = Regency::<MockProof>::new(DEFAULT_ID, DEFAULT_N);
+        regency.advance_to_next_state(Event::StopQuorumGtF);
+        ignore_or_buffer_stop(regency);
+        // RecvStopdata
+        let mut regency = Regency::<MockProof>::new(FUTURE_LEADER_ID, DEFAULT_N);
+        regency.advance_to_next_state(Event::StopQuorumGtF);
+        regency.advance_to_next_state(Event::StopQuorumGt2F);
+        ignore_or_buffer_stop(regency);
+        // RecvSync
+        let mut regency = Regency::<MockProof>::new(DEFAULT_ID, DEFAULT_N);
+        regency.advance_to_next_state(Event::StopQuorumGtF);
+        regency.advance_to_next_state(Event::StopQuorumGt2F);
+        ignore_or_buffer_stop(regency);
+    }
+
+    fn ignore_or_buffer_stop(mut regency: Regency<MockProof>) {
+        let seq = 0;
+        let late_stop = Synchronization::<MockProof>::Stop(0, RequestsById::default());
+        let res = regency.try_gather_stop(late_stop, FUTURE_LEADER_ID);
+        assert!(res.is_err());
+        assert!(regency.buffer.consume(seq, LaneType::Stop).is_none());
+
+        let seq = 2;
+        let early_stop = Synchronization::<MockProof>::Stop(seq, RequestsById::default());
+        let res = regency.try_gather_stop(early_stop, FUTURE_LEADER_ID);
+        assert!(res.is_err());
+        match regency.buffer.consume(seq, LaneType::Stop) {
+            Some(by_replica) => {
+                assert!(matches!(by_replica[&FUTURE_LEADER_ID], Synchronization::Stop(_, _)));
+            }
+            None => panic!("Message was not buffered"),
+        }
+    }
+
+    #[tokio::test]
+    async fn ignore_or_buffer_stopdata_messages() {
+        let mut regency = Regency::<MockProof>::new(FUTURE_LEADER_ID, DEFAULT_N);
+        regency.advance_to_next_state(Event::StopQuorumGtF);
+        regency.advance_to_next_state(Event::StopQuorumGt2F);
+
+        let seq = 0;
+        let signed_log = Signed::new(DecisionLog::default(), keygen::empty_signature());
+        let late_stopdata = Synchronization::<MockProof>::StopData(seq, signed_log.clone());
+        let res = regency.try_gather_stopdata(late_stopdata, DEFAULT_ID, |_| true);
+        assert!(matches!(res, Err(StopDataError::OutOfSync(_))));
+        assert!(regency.buffer.consume(seq, LaneType::StopData).is_none());
+
+        let seq = 2;
+        let early_stopdata = Synchronization::<MockProof>::StopData(seq, signed_log);
+        let res = regency.try_gather_stopdata(early_stopdata, DEFAULT_ID, |_| true);
+        assert!(matches!(res, Err(StopDataError::OutOfSync(_))));
+        match regency.buffer.consume(seq, LaneType::StopData) {
+            Some(by_replica) => {
+                assert!(matches!(by_replica[&DEFAULT_ID], Synchronization::StopData(_, _)));
+            }
+            None => panic!("Message was not buffered"),
+        }
+    }
+
+    #[tokio::test]
+    async fn ignore_or_buffer_sync_messages() {
+        let mut regency = Regency::<MockProof>::new(DEFAULT_ID, DEFAULT_N);
+        regency.advance_to_next_state(Event::StopQuorumGtF);
+        regency.advance_to_next_state(Event::StopQuorumGt2F);
+
+        let signed_log = Signed::new(DecisionLog::default(), keygen::empty_signature());
+        let logs = HashMap::from([(FUTURE_LEADER_ID, signed_log)]);
+
+        let seq = 0;
+        let late_sync = Synchronization::<MockProof>::Sync(seq, logs.clone());
+        let res = regency.try_gather_sync(late_sync, FUTURE_LEADER_ID, |_| true);
+        assert!(matches!(res, Err(SyncError::OutOfSync(_))));
+        assert!(regency.buffer.consume(seq, LaneType::Sync).is_none());
+
+        let seq = 2;
+        let early_sync = Synchronization::<MockProof>::Sync(seq, logs);
+        let res = regency.try_gather_sync(early_sync, FUTURE_LEADER_ID, |_| true);
+        assert!(matches!(res, Err(SyncError::OutOfSync(_))));
+        match regency.buffer.consume(seq, LaneType::Sync) {
+            Some(by_replica) => {
+                assert!(matches!(by_replica[&FUTURE_LEADER_ID], Synchronization::Sync(_, _)));
+            }
+            None => panic!("Message was not buffered"),
+        }
     }
 }

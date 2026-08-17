@@ -1,7 +1,7 @@
 use ed25519_dalek::pkcs8::DecodePrivateKey;
 use rcgen::{CertificateParams, KeyPair};
 
-use crate::crypto::signing::{CertificateDer, PrivateKey, PublicKey};
+use crate::crypto::signing::{CertificateDer, PrivateKey, PublicKey, Signature, SignatureInner};
 
 /// Generates a new [`KeyPair`].
 ///
@@ -34,4 +34,14 @@ pub fn derive_private_public_keys(pair: &KeyPair) -> (PrivateKey, PublicKey) {
 pub fn self_signed_cert(pair: &KeyPair, hostname: &str) -> CertificateDer<'static> {
     let params = CertificateParams::new(vec![hostname.into()]).unwrap();
     params.self_signed(pair).unwrap().der().clone()
+}
+
+/// Generates an empty signature (a 64-byte array of 0s).
+///
+/// # Panics
+///
+/// See [`SignatureInner::from_slice`].
+#[must_use]
+pub fn empty_signature() -> Signature {
+    Signature(SignatureInner::from_slice(&[0u8; 64]).unwrap())
 }
