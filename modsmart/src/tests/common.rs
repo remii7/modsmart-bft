@@ -1,5 +1,6 @@
 use std::{net::SocketAddr, time::Duration};
 
+use bytes::Bytes;
 use tokio::sync::mpsc;
 
 use mockall::mock;
@@ -15,8 +16,8 @@ pub(crate) const HOSTNAME: &str = "localhost";
 mock! {
     pub Sender {}
     impl PeerSender for Sender {
-        fn send(&self, to: SocketAddr, data: Vec<u8>) -> SendResultHandle;
-        fn broadcast(&self, peers: &[SocketAddr], data: &[u8]) -> BroadcastResultHandle;
+        fn send(&self, to: SocketAddr, data: Bytes) -> SendResultHandle;
+        fn broadcast(&self, peers: &[SocketAddr], data: Bytes) -> BroadcastResultHandle;
         fn address(&self) -> SocketAddr;
     }
 }

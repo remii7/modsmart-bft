@@ -4,6 +4,7 @@ mod aggregator;
 
 use std::{error::Error, sync::Arc};
 
+use bytes::Bytes;
 use network::{
     crypto::signing::{Signed, Verifier},
     p2p::peer::{PeerReceiver, PeerSender},
@@ -64,7 +65,7 @@ impl<S: PeerSender> Client<S> {
         let request = Request::new(self.config.id, self.next_sequence, cmd);
         let request = Signed::<Request>::from_signer(request, &self.config.private_key)?;
         log::info!("Broadcasting to {} replicas", self.replicas.addresses().len());
-        self.sender.broadcast(self.replicas.addresses(), &serialize(&request)?);
+        self.sender.broadcast(self.replicas.addresses(), Bytes::from(serialize(&request)?));
         self.aggregator.track(self.next_sequence);
         Ok(())
     }

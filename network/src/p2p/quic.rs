@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use std::{error::Error, net::SocketAddr, sync::Arc};
 
+use bytes::Bytes;
 use tokio::sync::mpsc::error::SendError;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
@@ -108,12 +109,12 @@ impl PeerReceiver for QuicPeer {
 
 impl PeerSender for QuicPeer {
     #[inline]
-    fn send(&self, to: SocketAddr, data: Vec<u8>) -> SendResultHandle {
+    fn send(&self, to: SocketAddr, data: Bytes) -> SendResultHandle {
         self.sender.send(to, data)
     }
 
     #[inline]
-    fn broadcast(&self, peers: &[SocketAddr], data: &[u8]) -> BroadcastResultHandle {
+    fn broadcast(&self, peers: &[SocketAddr], data: Bytes) -> BroadcastResultHandle {
         self.sender.broadcast(peers, data)
     }
 
@@ -130,7 +131,7 @@ impl PeerReceiver for SimpleReceiver {
 }
 
 impl PeerSender for QuicSender {
-    fn send(&self, address: SocketAddr, data: Vec<u8>) -> SendResultHandle {
+    fn send(&self, address: SocketAddr, data: Bytes) -> SendResultHandle {
         use SenderProtocol::{AddConnection, IsConnected, Send};
 
         let ep = self.endpoint.clone();
@@ -155,10 +156,10 @@ impl PeerSender for QuicSender {
         })
     }
 
-    fn broadcast(&self, peers: &[SocketAddr], data: &[u8]) -> BroadcastResultHandle {
+    fn broadcast(&self, peers: &[SocketAddr], data: Bytes) -> BroadcastResultHandle {
         let mut results = Vec::with_capacity(peers.len());
         for to in peers {
-            results.push(self.send(*to, data.to_owned()));
+            results.push(self.send(*to, data.clone()));
         }
         results
     }
@@ -178,7 +179,7 @@ async fn try_connect(
 enum SenderProtocol {
     IsConnected { address: SocketAddr, tx_result: oneshot::Sender<bool> },
     AddConnection { address: SocketAddr, connection: quinn::Connection },
-    Send { address: SocketAddr, data: Vec<u8>, tx_result: oneshot::Sender<Result<(), TaskError>> },
+    Send { address: SocketAddr, data: Bytes, tx_result: oneshot::Sender<Result<(), TaskError>> },
 }
 
 struct SenderActor {
@@ -333,6 +334,8 @@ mod util {
 
 #[cfg(test)]
 mod tests {
+    use tokio_util::bytes::Bytes;
+
     use crate::p2p::{
         peer::{PeerReceiver, PeerSender},
         quic::tests::helpers::*,
@@ -349,7 +352,7 @@ mod tests {
         let peer1 = local_peer(ips[0], &certs, 0, hostname_map).unwrap();
         let unknown = "127.0.0.1:6000".parse().unwrap();
 
-        let res = peer1.send(unknown, TEST_STRING.as_bytes().to_vec());
+        let res = peer1.send(unknown, Bytes::from(TEST_STRING));
         assert!(res.await.unwrap().is_err());
     }
 
@@ -362,7 +365,7 @@ mod tests {
         let peer1 = local_peer_with_port(ips[0], &cert_set1, 0, hostname_map.clone()).unwrap();
         let peer2 = local_peer_with_port(ips[1], &cert_set2, 0, hostname_map.clone()).unwrap();
 
-        let res = peer1.send(peer2.address(), TEST_STRING.as_bytes().to_vec());
+        let res = peer1.send(peer2.address(), Bytes::from(TEST_STRING));
         assert!(res.await.unwrap().is_err());
     }
 
@@ -375,7 +378,7 @@ mod tests {
         let mut peer2 = local_peer(ips[1], &certs, 1, hostname_map.clone()).unwrap();
 
         tokio::task::yield_now().await;
-        peer1.send(peer2.address(), TEST_STRING.as_bytes().to_vec());
+        peer1.send(peer2.address(), Bytes::from(TEST_STRING));
         assert_eq!(String::from_utf8(peer2.rx().recv().await.unwrap().data).unwrap(), TEST_STRING);
     }
 
@@ -387,7 +390,7 @@ mod tests {
         let peer1 = local_peer(ips[0], &certs, 0, hostname_map.clone()).unwrap();
         let unknown = "127.0.0.1:6000".parse().unwrap();
 
-        let results = peer1.broadcast(&[unknown], TEST_STRING.as_bytes());
+        let results = peer1.broadcast(&[unknown], Bytes::from(TEST_STRING));
         for r in results {
             assert!(r.await.unwrap().is_err());
         }
@@ -402,7 +405,7 @@ mod tests {
         let peer1 = local_peer_with_port(ips[0], &cert_set1, 0, hostname_map.clone()).unwrap();
         let peer2 = local_peer_with_port(ips[1], &cert_set2, 0, hostname_map.clone()).unwrap();
 
-        let results = peer1.broadcast(&[peer2.address()], TEST_STRING.as_bytes());
+        let results = peer1.broadcast(&[peer2.address()], Bytes::from(TEST_STRING));
         for r in results {
             assert!(r.await.unwrap().is_err());
         }
@@ -420,7 +423,7 @@ mod tests {
         let addresses: Vec<_> = peers.iter().map(PeerSender::address).collect();
         let [peer1, peer2, peer3] = peers.as_mut_slice() else { panic!() };
 
-        let results = peer1.broadcast(&addresses, TEST_STRING.as_bytes());
+        let results = peer1.broadcast(&addresses, Bytes::from(TEST_STRING));
         for r in results {
             assert!(r.await.unwrap().is_ok());
         }

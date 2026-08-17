@@ -12,6 +12,7 @@ mod timeout;
 
 use std::{error::Error, mem};
 
+use bytes::Bytes;
 use network::{
     crypto::signing::{Signed, Verifier},
     p2p::peer::{PeerReceiver, PeerSender},
@@ -224,7 +225,8 @@ where
                 continue;
             };
             if let Ok(reply) = serialize(&reply) {
-                self.sender.send(self.clients.addr(request.data().client()).unwrap(), reply);
+                self.sender
+                    .send(self.clients.addr(request.data().client()).unwrap(), Bytes::from(reply));
             }
         }
 
@@ -242,7 +244,7 @@ where
         let Ok(msg) = serialize(&Forwarded(to_forward)) else {
             return;
         };
-        self.sender.broadcast(self.replicas.addresses(), &msg);
+        self.sender.broadcast(self.replicas.addresses(), Bytes::from(msg));
         for id in timeouts.iter() {
             self.timer.start_second(*id);
         }
@@ -268,7 +270,7 @@ where
         self.timer.cancel_all(self.requests.ids());
         let stop_message = Synchronization::<C::Proof>::Stop(self.regency.next(), timed_out);
         if let Ok(stop_message) = serialize(&stop_message) {
-            self.sender.broadcast(self.replicas.addresses(), &stop_message);
+            self.sender.broadcast(self.replicas.addresses(), Bytes::from(stop_message));
         }
     }
 
@@ -339,7 +341,7 @@ where
                     return;
                 };
                 if let Ok(stopdata) = serialize(&Synchronization::StopData(reg, signed_log)) {
-                    self.sender.send(self.leader_addr(), stopdata);
+                    self.sender.send(self.leader_addr(), Bytes::from(stopdata));
                 }
             }
         }
@@ -366,7 +368,7 @@ where
         };
         let sync_msg = Synchronization::Sync(self.regency.current(), logs);
         if let Ok(sync_msg) = serialize(&sync_msg) {
-            self.sender.broadcast(self.replicas.addresses(), &sync_msg);
+            self.sender.broadcast(self.replicas.addresses(), Bytes::from(sync_msg));
         }
     }
 
@@ -911,9 +913,9 @@ mod tests {
         fixture.replica.receiver.expect_rx().return_var(rx);
         fixture.replica.consensus.expect_propose().return_once(|_, _, _| {});
         fixture.replica.sender.expect_broadcast().returning(|_, msg| {
-            if deserialize_no_log::<Forwarded>(msg).is_ok() {
+            if deserialize_no_log::<Forwarded>(&msg).is_ok() {
                 log::info!("Broadcasting Forwarded");
-            } else if let Ok(stop) = deserialize_no_log::<Synchronization<MockProof>>(msg) {
+            } else if let Ok(stop) = deserialize_no_log::<Synchronization<MockProof>>(&msg) {
                 if let Synchronization::Stop(regency, requests) = stop {
                     log::info!("Broadcasting Stop");
                     assert_eq!(regency, 1, "Regency number mismatch");
@@ -987,7 +989,7 @@ mod tests {
         fixture.replica.receiver.expect_rx().return_var(rx);
         fixture.replica.consensus.expect_propose().return_once(|_, _, _| {});
         fixture.replica.sender.expect_broadcast().return_once(|_, msg| {
-            let forwarded = deserialize::<Forwarded>(msg).expect("Wrong type");
+            let forwarded = deserialize::<Forwarded>(&msg).expect("Wrong type");
             assert!(matches!(forwarded, Forwarded(_)), "Wrong variant");
             vec![]
         });

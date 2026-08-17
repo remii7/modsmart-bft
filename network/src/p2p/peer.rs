@@ -1,6 +1,7 @@
 use core::fmt;
 use std::{error::Error, net::SocketAddr};
 
+use bytes::Bytes;
 use tokio::{sync::mpsc, task::JoinHandle};
 
 use crate::crypto::signing::CertificateDer;
@@ -15,12 +16,12 @@ pub trait PeerSender {
     /// This function will return an error if it's not possible to establish a connection to the
     /// given peer or if the message cannot be sent for reasons that depend on the underlying
     /// transport protocol.
-    fn send(&self, to: SocketAddr, data: Vec<u8>) -> SendResultHandle;
+    fn send(&self, to: SocketAddr, data: Bytes) -> SendResultHandle;
 
     /// Makes a non-blocking attempt at connecting to each of the given peers and sending them a
     /// message.
     /// Returns a list of [`JoinHandle`]s that can optionally be awaited to check for errors.
-    fn broadcast(&self, peers: &[SocketAddr], data: &[u8]) -> BroadcastResultHandle;
+    fn broadcast(&self, peers: &[SocketAddr], data: Bytes) -> BroadcastResultHandle;
 
     /// Returns the local address this peer's endpoint is bound to.
     fn address(&self) -> SocketAddr;

@@ -89,6 +89,7 @@ fn setup_correct_replicas_for_echo(correct: usize) -> (Fixture, JoinSet<()>) {
 mod fixture {
     use std::{collections::HashMap, error::Error, mem, net::SocketAddr, time::Duration};
 
+    use bytes::Bytes;
     use network::{
         crypto::{
             keygen::{derive_private_public_keys, generate_key_pair, self_signed_cert},
@@ -179,7 +180,7 @@ mod fixture {
                     let ids = batch.iter().map(|r| *r.data().id()).collect();
                     let decision = Decision::new(ids, instance);
                     let proto = FakeProtocol((decision, MockProof::Valid));
-                    self.sender.send(self.own_address, serialize(&proto).unwrap());
+                    self.sender.send(self.own_address, Bytes::from(serialize(&proto).unwrap()));
                 }
                 RoleType::RegencyChangeFaultyLeader => {
                     log::error!("Faulty leader: ignoring propose");
@@ -201,7 +202,7 @@ mod fixture {
                     let ids = values.iter().map(|r| *r.data().id()).collect();
                     let decision = Decision::new(ids, instance);
                     let proto = FakeProtocol((decision, MockProof::Valid));
-                    self.sender.send(self.own_address, serialize(&proto).unwrap());
+                    self.sender.send(self.own_address, Bytes::from(serialize(&proto).unwrap()));
                 }
             }
         }
