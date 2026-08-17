@@ -73,22 +73,11 @@ pub(crate) enum StopQuorumThreshold {
     GreaterThan2F,
 }
 
-pub(crate) enum StopError {
-    /// Contains the expected sequence number.
-    OutOfSync(RegencyNumber),
-    NotAStopMessage,
-    AlreadyPastStop,
-}
-
-pub(crate) enum StopDataError {
-    OutOfSync(RegencyNumber),
-    NotAStopDataMessage,
+pub(crate) enum RegencyError {
+    /// Expected value - Received value
+    OutOfSync(RegencyNumber, RegencyNumber),
+    UnexpectedVariant,
     InvalidLog,
-}
-
-pub(crate) enum SyncError {
-    OutOfSync(RegencyNumber),
-    NotASyncMessage,
     WrongLeader,
 }
 
@@ -235,17 +224,17 @@ impl<TProof: DecisionProof> Regency<TProof> {
     /// number is lower or higher than expected, or the final Stop quorum has already been reached.
     pub(crate) fn try_gather_stop(
         &mut self, stop: Synchronization<TProof>, sender: NodeId,
-    ) -> StateResult<StopQuorum, StopError> {
+    ) -> StateResult<StopQuorum> {
         let Synchronization::Stop(reg_number, _) = &stop else {
-            return Err(StopError::NotAStopMessage);
+            return Err(RegencyError::UnexpectedVariant);
         };
-        let expected = self.current + 1;
-        if *reg_number < expected {
-            return Err(StopError::OutOfSync(expected));
+        let (expected, reg) = (self.current + 1, *reg_number);
+        if reg < expected {
+            return Err(RegencyError::OutOfSync(expected, reg));
         }
-        if *reg_number > expected {
-            self.buffer.store(*reg_number, stop, sender);
-            return Err(StopError::OutOfSync(expected));
+        if reg > expected {
+            self.buffer.store(reg, stop, sender);
+            return Err(RegencyError::OutOfSync(expected, reg));
         }
 
         let quorum = match self.state {
@@ -261,8 +250,8 @@ impl<TProof: DecisionProof> Regency<TProof> {
             }
             State::RecvStopdata(_) | State::RecvSync => {
                 // If reg == creg + 1, it's intended for a future regency
-                self.buffer.store(*reg_number, stop, sender);
-                return Err(StopError::AlreadyPastStop);
+                self.buffer.store(reg, stop, sender);
+                return Err(RegencyError::OutOfSync(expected, reg));
             }
         };
 
@@ -288,29 +277,29 @@ impl<TProof: DecisionProof> Regency<TProof> {
     /// regency number is lower or higher than expected.
     pub(crate) fn try_gather_stopdata<F>(
         &mut self, stopdata: Synchronization<TProof>, sender: NodeId, verify: F,
-    ) -> StateResult<Option<StopDataByReplica<TProof>>, StopDataError>
+    ) -> StateResult<Option<StopDataByReplica<TProof>>>
     where
         F: Fn(&TProof) -> bool,
     {
         let Synchronization::StopData(reg_number, _) = &stopdata else {
-            return Err(StopDataError::NotAStopDataMessage);
+            return Err(RegencyError::UnexpectedVariant);
         };
         // I'm assuming that, at line 24 of algo 3, the value of 'creg' that comes with StopData
         // needs to match with that of the local creg var.
-        let expected = self.current;
-        if *reg_number < expected {
-            return Err(StopDataError::OutOfSync(expected));
+        let (expected, reg) = (self.current, *reg_number);
+        if reg < expected {
+            return Err(RegencyError::OutOfSync(expected, reg));
         }
-        if *reg_number > expected {
-            self.buffer.store(*reg_number, stopdata, sender);
-            return Err(StopDataError::OutOfSync(expected));
+        if reg > expected {
+            self.buffer.store(reg, stopdata, sender);
+            return Err(RegencyError::OutOfSync(expected, reg));
         }
 
         let Synchronization::StopData(_, log) = stopdata else { panic!() };
         let res = match self.state {
             State::RecvStopdata(ref mut logs_by_replica) => {
                 if !(log.data().has_no_gaps() && log.data().all_valid(&verify)) {
-                    return Err(StopDataError::InvalidLog);
+                    return Err(RegencyError::InvalidLog);
                 }
                 logs_by_replica.insert(sender, log);
                 if logs_by_replica.len() >= self.n - self.f {
@@ -338,23 +327,23 @@ impl<TProof: DecisionProof> Regency<TProof> {
     /// leader for the current regency.
     pub(crate) fn try_gather_sync<F>(
         &mut self, sync: Synchronization<TProof>, sender: NodeId, verify: F,
-    ) -> StateResult<Option<Signed<DecisionLog<TProof>>>, SyncError>
+    ) -> StateResult<Option<Signed<DecisionLog<TProof>>>>
     where
         F: Fn(&TProof) -> bool,
     {
         let Synchronization::Sync(reg_number, _) = &sync else {
-            return Err(SyncError::NotASyncMessage);
+            return Err(RegencyError::UnexpectedVariant);
         };
-        let expected = self.current;
-        if *reg_number < expected {
-            return Err(SyncError::OutOfSync(expected));
+        let (expected, reg) = (self.current, *reg_number);
+        if reg < expected {
+            return Err(RegencyError::OutOfSync(expected, reg));
         }
-        if *reg_number > expected {
-            self.buffer.store(*reg_number, sync, sender);
-            return Err(SyncError::OutOfSync(expected));
+        if reg > expected {
+            self.buffer.store(reg, sync, sender);
+            return Err(RegencyError::OutOfSync(expected, reg));
         }
         if sender != self.leader_id() {
-            return Err(SyncError::WrongLeader);
+            return Err(RegencyError::WrongLeader);
         }
 
         let Synchronization::Sync(_, logs) = sync else { panic!() };
@@ -379,7 +368,7 @@ impl<TProof: DecisionProof> Regency<TProof> {
 }
 
 /// Wrapper for a Result type that also contains a state transition event.
-pub(crate) type StateResult<V, E> = Result<(V, Event), E>;
+pub(crate) type StateResult<V> = Result<(V, Event), RegencyError>;
 
 impl<P: DecisionProof> Lane for RegLane<P> {
     type Message = Synchronization<P>;
@@ -423,7 +412,7 @@ mod tests {
             buffer::MessageBuffer,
             logs::{DecisionLog, RequestsById},
             message::Synchronization,
-            regency::{Event, LaneType, Regency, State, StopDataError, SyncError},
+            regency::{Event, LaneType, Regency, RegencyError, State},
             vpconsensus::test::MockProof,
         },
     };
@@ -543,13 +532,13 @@ mod tests {
         let seq = 0;
         let late_stop = Synchronization::<MockProof>::Stop(0, RequestsById::default());
         let res = regency.try_gather_stop(late_stop, FUTURE_LEADER_ID);
-        assert!(res.is_err());
+        assert!(matches!(res, Err(RegencyError::OutOfSync(_, _))));
         assert!(regency.buffer.consume(seq, LaneType::Stop).is_none());
 
         let seq = 2;
         let early_stop = Synchronization::<MockProof>::Stop(seq, RequestsById::default());
         let res = regency.try_gather_stop(early_stop, FUTURE_LEADER_ID);
-        assert!(res.is_err());
+        assert!(matches!(res, Err(RegencyError::OutOfSync(_, _))));
         match regency.buffer.consume(seq, LaneType::Stop) {
             Some(by_replica) => {
                 assert!(matches!(by_replica[&FUTURE_LEADER_ID], Synchronization::Stop(_, _)));
@@ -568,13 +557,13 @@ mod tests {
         let signed_log = Signed::new(DecisionLog::default(), keygen::empty_signature());
         let late_stopdata = Synchronization::<MockProof>::StopData(seq, signed_log.clone());
         let res = regency.try_gather_stopdata(late_stopdata, DEFAULT_ID, |_| true);
-        assert!(matches!(res, Err(StopDataError::OutOfSync(_))));
+        assert!(matches!(res, Err(RegencyError::OutOfSync(_, _))));
         assert!(regency.buffer.consume(seq, LaneType::StopData).is_none());
 
         let seq = 2;
         let early_stopdata = Synchronization::<MockProof>::StopData(seq, signed_log);
         let res = regency.try_gather_stopdata(early_stopdata, DEFAULT_ID, |_| true);
-        assert!(matches!(res, Err(StopDataError::OutOfSync(_))));
+        assert!(matches!(res, Err(RegencyError::OutOfSync(_, _))));
         match regency.buffer.consume(seq, LaneType::StopData) {
             Some(by_replica) => {
                 assert!(matches!(by_replica[&DEFAULT_ID], Synchronization::StopData(_, _)));
@@ -595,13 +584,13 @@ mod tests {
         let seq = 0;
         let late_sync = Synchronization::<MockProof>::Sync(seq, logs.clone());
         let res = regency.try_gather_sync(late_sync, FUTURE_LEADER_ID, |_| true);
-        assert!(matches!(res, Err(SyncError::OutOfSync(_))));
+        assert!(matches!(res, Err(RegencyError::OutOfSync(_, _))));
         assert!(regency.buffer.consume(seq, LaneType::Sync).is_none());
 
         let seq = 2;
         let early_sync = Synchronization::<MockProof>::Sync(seq, logs);
         let res = regency.try_gather_sync(early_sync, FUTURE_LEADER_ID, |_| true);
-        assert!(matches!(res, Err(SyncError::OutOfSync(_))));
+        assert!(matches!(res, Err(RegencyError::OutOfSync(_, _))));
         match regency.buffer.consume(seq, LaneType::Sync) {
             Some(by_replica) => {
                 assert!(matches!(by_replica[&FUTURE_LEADER_ID], Synchronization::Sync(_, _)));

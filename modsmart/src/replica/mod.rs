@@ -25,7 +25,7 @@ use crate::{
         config::ReplicaConfig,
         logs::{DecisionLog, RequestLog, RequestsById},
         message::{Forwarded, Synchronization},
-        regency::{Regency, StopDataError, StopError, StopQuorum, StopQuorumThreshold, SyncError},
+        regency::{Regency, RegencyError, StopQuorum, StopQuorumThreshold},
         timeout::TimeoutManager,
         vpconsensus::{Decision, DecisionProof, ReplicaContext, VPConsensus},
     },
@@ -296,13 +296,10 @@ where
 
     fn handle_stop(&mut self, stop: Synchronization<C::Proof>, sender: NodeId) {
         match self.regency.try_gather_stop(stop, sender) {
-            Err(StopError::OutOfSync(expected)) => {
-                log::debug!(
-                    "Invalid Stop from r{sender}: belongs to regency older than {expected}"
-                );
+            Err(RegencyError::OutOfSync(expected, got)) => {
+                log::debug!("Invalid Stop from r{sender}: expected regency {expected}, got {got}");
             }
-            Err(StopError::NotAStopMessage | StopError::AlreadyPastStop)
-            | Ok((StopQuorum::NotReached, _)) => (),
+            Err(RegencyError::UnexpectedVariant | _) | Ok((StopQuorum::NotReached, _)) => (),
             Ok((StopQuorum::Reached(threshold, tmp), event)) => {
                 // TODO Extract into a function without borrowing self
                 let m_prime: RequestsById = tmp
@@ -351,17 +348,17 @@ where
     fn handle_stopdata(&mut self, stopdata: Synchronization<C::Proof>, sender: NodeId) {
         let predicate = |p: &C::Proof| self.consensus.verify_proof(p).is_ok();
         let logs = match self.regency.try_gather_stopdata(stopdata, sender, predicate) {
-            Err(StopDataError::OutOfSync(expected)) => {
+            Err(RegencyError::OutOfSync(expected, got)) => {
                 log::warn!(
-                    "Invalid StopData from r{sender}: belongs to regency older than {expected}"
+                    "Invalid StopData from r{sender}: expected regency {expected}, got {got}"
                 );
                 return;
             }
-            Err(StopDataError::InvalidLog) => {
+            Err(RegencyError::InvalidLog) => {
                 log::warn!("Invalid StopData from r{sender}: log is not valid");
                 return;
             }
-            Err(StopDataError::NotAStopDataMessage) | Ok((None, _)) => return,
+            Err(RegencyError::UnexpectedVariant | _) | Ok((None, _)) => return,
             Ok((Some(res), event)) => {
                 self.regency.advance_to_next_state(event);
                 res
@@ -376,16 +373,16 @@ where
     fn handle_sync(&mut self, sync: Synchronization<C::Proof>, sender: NodeId) {
         let predicate = |p: &C::Proof| self.consensus.verify_proof(p).is_ok();
         let (mut largest_sync, _) = match self.regency.try_gather_sync(sync, sender, predicate) {
-            Err(SyncError::WrongLeader) => {
+            Err(RegencyError::WrongLeader) => {
                 let leader = self.regency.leader_id();
                 log::warn!("Invalid Sync from r{sender}: r{leader} is the current leader");
                 return;
             }
-            Err(SyncError::OutOfSync(expected)) => {
-                log::warn!("Invalid Sync from r{sender}: belongs to regency older than {expected}");
+            Err(RegencyError::OutOfSync(expected, got)) => {
+                log::warn!("Invalid Sync from r{sender}: expected regency {expected}, got {got}");
                 return;
             }
-            Err(SyncError::NotASyncMessage) | Ok((None, _)) => return,
+            Err(RegencyError::UnexpectedVariant | _) | Ok((None, _)) => return,
             Ok((Some(res), event)) => {
                 self.regency.advance_to_next_state(event);
                 res
