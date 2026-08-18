@@ -47,6 +47,12 @@ impl RequestLog {
         self.last_sequence(client) + 1
     }
 
+    /// Clones and returns a list of signed requests given their ids. Unknown ids are ignored.
+    #[must_use]
+    pub fn get_by_id(&self, ids: &[RequestId]) -> Vec<Signed<Request>> {
+        self.to_order.iter().filter(|e| ids.contains(e.0)).map(|e| e.1.clone()).collect()
+    }
+
     /// Adds the given request to this log and updates the last sequence number used by the client
     /// that sent the request.
     ///

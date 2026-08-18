@@ -264,7 +264,7 @@ where
 
     /// Implementation of `StartRegencyChange` from algorithm 3, line 5.
     fn try_start_regency_change(&mut self, timed_out: RequestsById) {
-        if self.regency.try_trigger_change().is_err() {
+        if self.regency.try_force_change().is_err() {
             return;
         }
         self.timer.cancel_all(self.requests.ids());
@@ -561,7 +561,7 @@ mod tests {
         fixture.replica.sender.expect_send().returning(|_, _| tokio::spawn(async { Ok(()) }));
         // Executed once upon reaching the StopData quorum
         fixture.replica.sender.expect_broadcast().return_once(|_, _| vec![]);
-        let _ = fixture.replica.regency.try_trigger_change();
+        let _ = fixture.replica.regency.try_force_change();
         let next_regency = fixture.replica.regency.next();
 
         let task = tokio::spawn(async move {
@@ -613,7 +613,7 @@ mod tests {
         });
         // Executed once upon reaching the StopData quorum
         fixture.replica.sender.expect_broadcast().return_once(|_, _| vec![]);
-        let _ = fixture.replica.regency.try_trigger_change();
+        let _ = fixture.replica.regency.try_force_change();
         let next_regency = fixture.replica.regency.next();
         let send_sync = async |regency: RegencyNumber,
                                leader: CertificateDer<'static>,
@@ -679,7 +679,7 @@ mod tests {
         fixture.replica.sender.expect_send().return_once(|_, _| tokio::spawn(async { Ok(()) }));
         // Should never be executed when rejecting StopData
         fixture.replica.sender.expect_broadcast().never();
-        let _ = fixture.replica.regency.try_trigger_change();
+        let _ = fixture.replica.regency.try_force_change();
         let next_regency = fixture.replica.regency.next();
         let send_stopdata = async |log: DecisionLog<MockProof>| {
             // Send 3 StopData messages to ensure that the malformed logs are not counted
@@ -732,7 +732,7 @@ mod tests {
         fixture.replica.sender.expect_send().return_once(|_, _| tokio::spawn(async { Ok(()) }));
         // Should never be executed when rejecting StopData
         fixture.replica.sender.expect_broadcast().never();
-        let _ = fixture.replica.regency.try_trigger_change();
+        let _ = fixture.replica.regency.try_force_change();
         let next_regency = fixture.replica.regency.next();
 
         let task = tokio::spawn(async move {
@@ -775,7 +775,7 @@ mod tests {
         fixture.replica.sender.expect_send().return_once(|_, _| tokio::spawn(async { Ok(()) }));
         // Should never be executed when rejecting StopData
         fixture.replica.sender.expect_broadcast().never();
-        let _ = fixture.replica.regency.try_trigger_change();
+        let _ = fixture.replica.regency.try_force_change();
         // Replica 1 is expected to be the new leader
         let next_regency = fixture.replica.regency.next();
         assert_eq!(next_regency, EXPECTED_NEXT);
@@ -823,7 +823,7 @@ mod tests {
         });
 
         // Go straight to the synchronization phase
-        let _ = fixture.replica.regency.try_trigger_change();
+        let _ = fixture.replica.regency.try_force_change();
         let next_regency = fixture.replica.regency.next();
 
         let task = tokio::spawn(async move {
@@ -852,7 +852,7 @@ mod tests {
         fixture.replica.sender.expect_send().never();
 
         // Go straight to the synchronization phase
-        let _ = fixture.replica.regency.try_trigger_change();
+        let _ = fixture.replica.regency.try_force_change();
         let next_reg = fixture.replica.regency.next();
 
         let task = tokio::spawn(async move {
@@ -882,7 +882,7 @@ mod tests {
         fixture.replica.consensus.expect_propose().never();
 
         // Go straight to the synchronization phase
-        let _ = fixture.replica.regency.try_trigger_change();
+        let _ = fixture.replica.regency.try_force_change();
 
         let task = tokio::spawn(async move {
             fixture.replica.listen().await;
@@ -959,7 +959,7 @@ mod tests {
         let (replica_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
         fixture.replica.receiver.expect_rx().return_var(rx);
         fixture.replica.consensus.expect_propose().return_once(move |_, batch, _| {
-            let request_id = *batch[0].data().id();
+            let request_id = batch[0];
             log::info!("VP-Propose on request with seq {}", request_id.1);
             assert_eq!(request_id, (CLIENT_ID, 1));
         });
@@ -1038,8 +1038,7 @@ mod tests {
         fixture.replica.consensus.expect_handle_message().in_sequence(&mut seq).return_once(
             move |_, batch, _| {
                 log::info!("VP-Consensus sends its decision to the Replica");
-                let ids = batch.0.iter().map(|r| *r.data().id()).collect();
-                Some(vec![(Decision::new(ids, 1), MockProof::Valid)])
+                Some(vec![(Decision::new(batch.0, 1), MockProof::Valid)])
             },
         );
         fixture.replica.consensus.expect_verify_proof().in_sequence(&mut seq).returning(|p| {
@@ -1125,7 +1124,7 @@ mod tests {
         fixture.replica.receiver.expect_rx().return_var(rx);
         fixture.replica.consensus.expect_propose().return_once(|instance, batch, _| {
             assert!(!batch.is_empty());
-            assert_eq!(*batch[0].data().id(), (CLIENT_ID, 1));
+            assert_eq!(batch[0], (CLIENT_ID, 1));
             assert_eq!(instance, 1);
         });
 

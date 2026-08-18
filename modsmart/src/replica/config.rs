@@ -1,18 +1,19 @@
 use std::{error::Error, fmt::Display, time::Duration};
 
-use network::crypto::signing::{PrivateKey, Signed};
+use network::crypto::signing::PrivateKey;
 
-use crate::{common::NodeId, replica::logs::RequestsById, request::Request};
+use crate::{common::NodeId, replica::logs::RequestsById, request::RequestId};
 
 /// Predicate used by replicas to select the next batch of requests when calling VP-Propose.
-pub type FairnessPredicate = dyn FnMut(&RequestsById) -> Vec<Signed<Request>> + Send;
+pub trait FairnessPredicate: FnMut(&RequestsById) -> Vec<RequestId> + Send {}
+impl<F> FairnessPredicate for F where F: FnMut(&RequestsById) -> Vec<RequestId> + Send {}
 
 pub struct ReplicaConfig {
     pub id: NodeId,
     pub private_key: PrivateKey,
     pub request_timeout: Duration,
     pub timeout_buffer_size: usize,
-    pub fairness_predicate: Box<FairnessPredicate>,
+    pub fairness_predicate: Box<dyn FairnessPredicate>,
 }
 
 #[derive(Default)]
@@ -21,7 +22,7 @@ pub struct ReplicaConfigBuilder {
     private_key: Option<PrivateKey>,
     request_timeout: Duration,
     timeout_buffer_size: usize,
-    fairness_predicate: Option<Box<FairnessPredicate>>,
+    fairness_predicate: Option<Box<dyn FairnessPredicate>>,
 }
 
 #[derive(Debug)]
@@ -77,7 +78,9 @@ impl ReplicaConfigBuilder {
     }
 
     #[must_use]
-    pub fn fairness_predicate(mut self, predicate: Box<FairnessPredicate>) -> ReplicaConfigBuilder {
+    pub fn fairness_predicate(
+        mut self, predicate: Box<dyn FairnessPredicate>,
+    ) -> ReplicaConfigBuilder {
         self.fairness_predicate = Some(predicate);
         self
     }

@@ -4,7 +4,10 @@ use network::crypto::signing::Signable;
 use serde::{Deserialize, Serialize};
 use serde_wrapper::serialize_into_writer;
 
-use crate::common::{Command, CommandResult, NodeId, Sequence};
+use crate::{
+    common::{NodeId, Sequence},
+    state::{Command, CommandResult},
+};
 
 pub type RequestId = (NodeId, Sequence);
 pub type ReplyId = (NodeId, Sequence);

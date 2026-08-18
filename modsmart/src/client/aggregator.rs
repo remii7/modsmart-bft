@@ -3,8 +3,9 @@ use std::collections::{HashMap, HashSet};
 use tokio::sync::mpsc;
 
 use crate::{
-    common::{CommandResult, NodeId, Sequence},
+    common::{NodeId, Sequence},
     request::Reply,
+    state::CommandResult,
 };
 
 type VotesByResult = HashMap<CommandResult, usize>;

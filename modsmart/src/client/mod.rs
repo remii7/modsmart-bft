@@ -15,8 +15,9 @@ use tokio::sync::mpsc;
 
 use crate::{
     client::{aggregator::Aggregator, config::ClientConfig},
-    common::{Command, CommandResult, Sequence, derive_f},
+    common::{Sequence, derive_f},
     request::{Reply, Request},
+    state::{Command, CommandResult},
 };
 
 /// Models a client as described in the Mod-SMaRt paper. Can be used to send a command to all known

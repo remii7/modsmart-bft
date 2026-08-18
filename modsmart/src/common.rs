@@ -5,9 +5,6 @@ pub type ConsensusInstance = u64;
 pub type RegencyNumber = usize;
 pub type Sequence = u64;
 
-pub type Command = Vec<u8>;
-pub type CommandResult = Vec<u8>;
-
 /// Computes the maximum number of tolerated faulty replicas `f` according to the paper.
 #[must_use]
 pub(crate) fn derive_f(replica_count: usize) -> usize {

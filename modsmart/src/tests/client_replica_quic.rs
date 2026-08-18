@@ -43,7 +43,7 @@ async fn faulty_leader_triggers_a_regency_change_with_3_correct_replicas() {
 
     // Spawning a faulty leader that prevents all replicas from reaching a consensus
     let mut state = MockState::new();
-    state.expect_execute().return_once(<[u8]>::to_vec);
+    state.expect_execute().return_once(Clone::clone);
     let mut replica = fixture.create_replica(state, RoleType::RegencyChangeFaultyLeader);
     set.spawn(async move {
         replica.0.listen().await;
@@ -54,7 +54,7 @@ async fn faulty_leader_triggers_a_regency_change_with_3_correct_replicas() {
     // VP-Timeout (or at least this is what I expect will happen using a proper consensus protocol).
     for _ in 1..DEFAULT_REPLICA_COUNT {
         let mut state = MockState::new();
-        state.expect_execute().return_once(<[u8]>::to_vec);
+        state.expect_execute().return_once(Clone::clone);
         let mut replica = fixture.create_replica(state, RoleType::RegencyChangeCorrectReplica);
         set.spawn(async move {
             replica.0.listen().await;
@@ -77,7 +77,7 @@ fn setup_correct_replicas_for_echo(correct: usize) -> (Fixture, JoinSet<()>) {
 
     for _ in 0..correct {
         let mut state = MockState::new();
-        state.expect_execute().return_once(<[u8]>::to_vec);
+        state.expect_execute().return_once(Clone::clone);
         let mut replica = fixture.create_replica(state, RoleType::Echo);
         set.spawn(async move {
             replica.0.listen().await;
@@ -93,7 +93,7 @@ mod fixture {
     use network::{
         crypto::{
             keygen::{derive_private_public_keys, generate_key_pair, self_signed_cert},
-            signing::{CertificateDer, PrivateKey, PublicKey, Signable, Signed},
+            signing::{CertificateDer, PrivateKey, PublicKey, Signable},
         },
         p2p::{
             peer::PeerSender,
@@ -115,7 +115,7 @@ mod fixture {
                 Decision, ProtocolMessage, ReplicaContext, VPConsensus, test::MockProof,
             },
         },
-        request::Request,
+        request::RequestId,
         state::MockState,
         tests::common::mock_fair,
     };
@@ -144,7 +144,7 @@ mod fixture {
         sender: S,
         own_address: NodeAddr,
         // Used in the regency change test by RegencyChangeCorrectReplica
-        pending: Vec<Signed<Request>>,
+        pending: Vec<RequestId>,
     }
 
     impl<S: PeerSender> MockConsensus<S> {
@@ -172,13 +172,12 @@ mod fixture {
         }
 
         fn propose(
-            &mut self, instance: ConsensusInstance, mut batch: Vec<Signed<Request>>,
+            &mut self, instance: ConsensusInstance, mut batch: Vec<RequestId>,
             _: ReplicaContext<'_, Self::Proof>,
         ) {
             match self.role {
                 RoleType::Echo => {
-                    let ids = batch.iter().map(|r| *r.data().id()).collect();
-                    let decision = Decision::new(ids, instance);
+                    let decision = Decision::new(batch, instance);
                     let proto = FakeProtocol((decision, MockProof::Valid));
                     self.sender.send(self.own_address, Bytes::from(serialize(&proto).unwrap()));
                 }
@@ -198,8 +197,7 @@ mod fixture {
                     log::error!("Faulty leader: ignoring timeout");
                 }
                 RoleType::RegencyChangeCorrectReplica => {
-                    let values = mem::take(&mut self.pending);
-                    let ids = values.iter().map(|r| *r.data().id()).collect();
+                    let ids = mem::take(&mut self.pending);
                     let decision = Decision::new(ids, instance);
                     let proto = FakeProtocol((decision, MockProof::Valid));
                     self.sender.send(self.own_address, Bytes::from(serialize(&proto).unwrap()));

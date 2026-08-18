@@ -162,7 +162,7 @@ impl<TProof: DecisionProof> Regency<TProof> {
     /// # Errors
     ///
     /// This function will return an error if the current Stop quorum is `> f + 1` but `< 2f + 1`.
-    pub(crate) fn try_trigger_change(&mut self) -> Result<(), ()> {
+    pub(crate) fn try_force_change(&mut self) -> Result<(), ()> {
         self.state = match self.state {
             State::Stable(ref mut votes) => State::SendRecvStop(std::mem::take(votes)),
             State::SendRecvStop(_) => return Err(()),
@@ -173,7 +173,8 @@ impl<TProof: DecisionProof> Regency<TProof> {
         Ok(())
     }
 
-    /// Makes this Regency transition to a new state depending on the given event.
+    /// Makes this Regency transition to a new state depending on the given event. Any early
+    /// messages that might have been received are consumed and made accessible via `recv_buffered`.
     pub(crate) fn advance_to_next_state(&mut self, event: Event) {
         self.state = match self.state {
             State::Stable(ref mut votes) if matches!(event, Event::StopQuorumGtF) => {
@@ -497,14 +498,14 @@ mod tests {
     #[tokio::test]
     async fn forcibly_start_or_restart_the_synchronization_process() {
         let mut regency = Regency::<MockProof>::new(DEFAULT_ID, DEFAULT_N);
-        assert!(regency.try_trigger_change().is_ok());
+        assert!(regency.try_force_change().is_ok());
         assert!(matches!(regency.state, State::SendRecvStop(_)));
         // SendRecvStop to Stable is not allowed
-        assert!(regency.try_trigger_change().is_err());
+        assert!(regency.try_force_change().is_err());
 
         regency.advance_to_next_state(Event::StopQuorumGt2F);
         assert!(matches!(regency.state, State::RecvSync));
-        assert!(regency.try_trigger_change().is_ok());
+        assert!(regency.try_force_change().is_ok());
         assert!(matches!(regency.state, State::SendRecvStop(_)));
     }
 

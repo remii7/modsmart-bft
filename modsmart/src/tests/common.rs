@@ -28,8 +28,8 @@ mock! {
     }
 }
 
-pub(crate) fn mock_fair(max_batch: usize) -> Box<FairnessPredicate> {
-    Box::new(move |to_order| to_order.values().take(max_batch).cloned().collect())
+pub(crate) fn mock_fair(max_batch: usize) -> Box<dyn FairnessPredicate> {
+    Box::new(move |to_order| to_order.keys().take(max_batch).copied().collect())
 }
 
 pub(crate) async fn assert_task_does_not_panic(task: tokio::task::JoinHandle<()>, wait: Duration) {

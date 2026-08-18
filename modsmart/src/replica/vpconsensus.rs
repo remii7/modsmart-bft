@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use crate::{
     common::{ConsensusInstance, NodeId},
     replica::{logs::RequestLog, regency::Regency},
-    request::{Request, RequestId},
+    request::RequestId,
     state::State,
 };
 
@@ -31,7 +31,7 @@ pub trait VPConsensus {
 
     /// VP-Propose
     fn propose<'a>(
-        &mut self, instance: ConsensusInstance, batch: Vec<Signed<Request>>,
+        &mut self, instance: ConsensusInstance, batch: Vec<RequestId>,
         ctx: ReplicaContext<'a, Self::Proof>,
     );
 
@@ -90,14 +90,14 @@ impl<T: Signable + Serialize + DeserializeOwned> ProtocolMessage for Signed<T> {
 pub(crate) mod test {
     use crate::{
         replica::vpconsensus::{DecisionProof, ProtocolMessage},
-        request::Request,
+        request::RequestId,
     };
-    use network::crypto::signing::{Signable, Signed};
+    use network::crypto::signing::Signable;
     use serde::{Deserialize, Serialize};
     use serde_wrapper::serialize;
 
     #[derive(Serialize, Deserialize)]
-    pub struct MockVPProtocol(pub Vec<Signed<Request>>);
+    pub struct MockVPProtocol(pub Vec<RequestId>);
 
     #[derive(Clone, Serialize, Deserialize, Default)]
     pub enum MockProof {
