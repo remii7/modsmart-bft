@@ -184,9 +184,9 @@ impl<TProof: DecisionProof> DecisionLog<TProof> {
     /// Returns `true` if all proofs are valid, `false` otherwise.
     pub(crate) fn all_valid<F>(&self, verify: F) -> bool
     where
-        F: Fn(&TProof) -> bool,
+        F: Fn(&Decision, &TProof) -> bool,
     {
-        self.log.iter().all(|(_, (_, proof))| verify(proof))
+        self.log.iter().all(|(_, (decision, proof))| verify(decision, proof))
     }
 }
 

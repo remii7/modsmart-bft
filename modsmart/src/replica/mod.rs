@@ -140,7 +140,7 @@ where
         let ctx = ReplicaContext::new(&self.regency, &mut self.requests, &self.state);
         if let Some(decisions) = self.consensus.handle_message(from, message, ctx) {
             for (decision, proof) in decisions {
-                if let Err(e) = self.consensus.verify_proof(&proof) {
+                if let Err(e) = self.consensus.verify_proof(&decision, &proof) {
                     log::warn!("{e}");
                 } else {
                     self.handle_decision((decision, proof));
@@ -281,18 +281,12 @@ where
         }
     }
 
-    /// Handles messages exchanged among replicas in algorithms 2 and 3.
+    /// Handles messages exchanged among replicas during the synchronization phase in algorithm 3.
     fn handle_synchronization_message(&mut self, msg: Synchronization<C::Proof>, sender: NodeId) {
         match msg {
-            Synchronization::Stop(_, _) => {
-                self.handle_stop(msg, sender);
-            }
-            Synchronization::StopData(_, _) => {
-                self.handle_stopdata(msg, sender);
-            }
-            Synchronization::Sync(_, _) => {
-                self.handle_sync(msg, sender);
-            }
+            Synchronization::Stop(_, _) => self.handle_stop(msg, sender),
+            Synchronization::StopData(_, _) => self.handle_stopdata(msg, sender),
+            Synchronization::Sync(_, _) => self.handle_sync(msg, sender),
         }
     }
 
@@ -348,7 +342,7 @@ where
     }
 
     fn handle_stopdata(&mut self, stopdata: Synchronization<C::Proof>, sender: NodeId) {
-        let predicate = |p: &C::Proof| self.consensus.verify_proof(p).is_ok();
+        let predicate = |d: &Decision, p: &C::Proof| self.consensus.verify_proof(d, p).is_ok();
         let logs = match self.regency.try_gather_stopdata(stopdata, sender, predicate) {
             Err(RegencyError::OutOfSync(expected, got)) => {
                 log::warn!(
@@ -373,7 +367,7 @@ where
     }
 
     fn handle_sync(&mut self, sync: Synchronization<C::Proof>, sender: NodeId) {
-        let predicate = |p: &C::Proof| self.consensus.verify_proof(p).is_ok();
+        let predicate = |d: &Decision, p: &C::Proof| self.consensus.verify_proof(d, p).is_ok();
         let (mut largest_sync, _) = match self.regency.try_gather_sync(sync, sender, predicate) {
             Err(RegencyError::WrongLeader) => {
                 let leader = self.regency.leader_id();
@@ -1041,7 +1035,7 @@ mod tests {
                 Some(vec![(Decision::new(batch.0, 1), MockProof::Valid)])
             },
         );
-        fixture.replica.consensus.expect_verify_proof().in_sequence(&mut seq).returning(|p| {
+        fixture.replica.consensus.expect_verify_proof().in_sequence(&mut seq).returning(|_, p| {
             if matches!(p, MockProof::Valid) { Ok(()) } else { Err("Not valid".into()) }
         });
         fixture.replica.state.expect_execute().in_sequence(&mut seq).return_once(|n| {
@@ -1233,7 +1227,7 @@ mod tests {
 
         fn with_default_consensus(mut self) -> Self {
             self.replica.consensus.expect_handle_message().return_const(None);
-            self.replica.consensus.expect_verify_proof().returning(|p| {
+            self.replica.consensus.expect_verify_proof().returning(|_, p| {
                 if matches!(p, MockProof::Valid) { Ok(()) } else { Err("Not valid".into()) }
             });
             self

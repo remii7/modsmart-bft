@@ -158,7 +158,9 @@ mod fixture {
         type Protocol = FakeProtocol;
         type Proof = MockProof;
 
-        fn verify_proof(&self, proof: &Self::Proof) -> Result<(), Box<dyn Error>> {
+        fn verify_proof(
+            &self, _: &Decision, proof: &Self::Proof,
+        ) -> Result<(), Box<dyn Error + Send + Sync>> {
             match proof {
                 MockProof::Valid => Ok(()),
                 MockProof::Invalid => Err("Invalid".into()),

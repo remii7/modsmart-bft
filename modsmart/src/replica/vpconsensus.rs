@@ -47,7 +47,9 @@ pub trait VPConsensus {
     /// # Errors
     ///
     /// Returns an error if the proof is invalid.
-    fn verify_proof(&self, proof: &Self::Proof) -> Result<(), Box<dyn Error>>;
+    fn verify_proof(
+        &self, decision: &Decision, proof: &Self::Proof,
+    ) -> Result<(), Box<dyn Error + Send + Sync>>;
 }
 
 /// Models a decision made by the VP-Consensus module following a proposal from the leader.
