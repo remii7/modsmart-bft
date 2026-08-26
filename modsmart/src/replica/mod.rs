@@ -21,7 +21,7 @@ use network::{
 use serde_wrapper::{deserialize_no_log, serialize};
 
 use crate::{
-    common::{ConsensusInstance, NodeAddr, NodeId},
+    common::{NodeAddr, NodeId},
     replica::{
         config::ReplicaConfig,
         logs::{DecisionLog, RequestLog, RequestsById},
@@ -33,6 +33,13 @@ use crate::{
     request::{Reply, Request, RequestId},
     state::State,
 };
+
+/// Derives a [`ReplicaContext`] from the given `Replica`.
+macro_rules! ctx {
+    ($self:ident) => {
+        ReplicaContext::new(&$self.regency, &mut $self.requests, &$self.state)
+    };
+}
 
 /// Models a Mod-SMaRt replica holding a [`State`] (the service), a VP-Consensus implementation and
 /// a [`PeerSender`] - [`PeerReceiver`] pair for communicating with trusted clients and replicas.
@@ -55,8 +62,7 @@ where
     timer: TimeoutManager,
     decision_log: DecisionLog<C::Proof>,
     // TODO Move to Regency
-    decided: DecisionLog<C::Proof>,
-    current_instance: Option<ConsensusInstance>, // currentCons
+    pending_decisions: DecisionLog<C::Proof>,
 }
 
 impl<S, PS, PR, C> Replica<S, PS, PR, C>
@@ -86,8 +92,7 @@ where
             requests: RequestLog::default(),
             timer,
             decision_log: DecisionLog::new(),
-            decided: DecisionLog::new(),
-            current_instance: None,
+            pending_decisions: DecisionLog::new(),
         }
     }
 
@@ -137,14 +142,11 @@ where
     /// Forwards a consensus protocol message to the VP-Consensus module and optionally handles
     /// any consensus decisions that might have been reached.
     fn handle_consensus_message(&mut self, message: C::Protocol, from: NodeId) {
-        let ctx = ReplicaContext::new(&self.regency, &mut self.requests, &self.state);
-        if let Some(decisions) = self.consensus.handle_message(from, message, ctx) {
-            for (decision, proof) in decisions {
-                if let Err(e) = self.consensus.verify_proof(&decision, &proof) {
-                    log::warn!("{e}");
-                } else {
-                    self.handle_decision((decision, proof));
-                }
+        for (decision, proof) in self.consensus.handle_message(from, message, ctx!(self)) {
+            if let Err(e) = self.consensus.verify_proof(&decision, &proof) {
+                log::warn!("{e}");
+            } else {
+                self.handle_decision((decision, proof));
             }
         }
     }
@@ -157,7 +159,7 @@ where
             return;
         }
         log::info!("Processing new request: {request_id:?}");
-        if self.regency.changing() {
+        if self.regency.is_changing() {
             log::debug!("VP-Propose delayed due to ongoing regency change");
         } else {
             self.timer.start_first(request_id);
@@ -180,8 +182,8 @@ where
 
     /// Implementation of the event handler that may trigger VP-Propose from algorithm 2, line 3.
     fn try_propose(&mut self) {
-        let is_to_order_empty = self.requests.to_order().is_empty();
-        if is_to_order_empty || self.regency.changing() || self.current_instance.is_some() {
+        let no_requests = self.requests.to_order().is_empty();
+        if no_requests || self.regency.is_changing() || self.consensus.is_deciding() {
             return;
         }
 
@@ -192,30 +194,25 @@ where
         }
         log::info!("Proposing batch of {} request(s)", batch.len());
         let instance = self.decision_log.highest_instance() + 1;
-        self.current_instance = Some(instance);
-        self.consensus.propose(
-            instance,
-            batch,
-            ReplicaContext::new(&self.regency, &mut self.requests, &self.state),
-        );
+        self.consensus.propose(instance, batch, ctx!(self));
     }
 
     /// Implementation of the VP-Decide handler from algorithm 2, line 7.
     fn handle_decision(&mut self, entry: (Decision, C::Proof)) {
-        if self.regency.changing() {
-            self.decided.insert(entry);
+        if self.regency.is_changing() {
+            self.pending_decisions.insert(entry);
             return;
         }
         let (decision, proof) = entry;
-        match self.current_instance {
-            Some(i) if i == *decision.instance() => self.current_instance = None,
-            _ => (),
-        }
         self.timer.cancel_all(decision.value().iter().copied());
 
         for request_id in decision.value() {
             let Some(request) = self.requests.remove(request_id) else {
                 log::error!("Decided request {request_id:?} not found in request log!");
+                continue;
+            };
+            let Some(client_addr) = self.clients.addr(request.data().client()) else {
+                log::error!("Unknown client ID in decision!");
                 continue;
             };
             let result = self.state.execute(request.data().command());
@@ -225,8 +222,7 @@ where
                 continue;
             };
             if let Ok(reply) = serialize(&reply) {
-                self.sender
-                    .send(self.clients.addr(request.data().client()).unwrap(), Bytes::from(reply));
+                self.sender.send(client_addr, Bytes::from(reply));
             }
         }
 
@@ -320,12 +316,13 @@ where
                     StopQuorumThreshold::GreaterThan2F => {
                         self.regency.advance_to_next_state(event);
                         self.requests.extend(m_prime);
+                        log::info!("New leader: r{}", self.regency.leader_id());
                     }
                 }
 
-                log::info!("New leader: r{}", self.regency.leader_id());
-                for request_id in self.requests.to_order().keys() {
-                    self.timer.start_first(*request_id);
+                self.timer.cancel_all(self.requests.ids());
+                for request_id in self.requests.ids() {
+                    self.timer.start_first(request_id);
                 }
 
                 let key = &self.config.private_key;
@@ -387,7 +384,8 @@ where
         .into();
 
         let declog_highest_instance = self.decision_log.highest_instance();
-        let largest = LargestLog::from(&mut largest_sync, &self.decision_log, &mut self.decided);
+        let largest =
+            LargestLog::from(&mut largest_sync, &self.decision_log, &mut self.pending_decisions);
         let largest_next_instance = 1 + match &largest {
             LargestLog::Own => declog_highest_instance,
             LargestLog::Other(log) => log.highest_instance(),
@@ -402,17 +400,10 @@ where
                 }
             }
         }
-        self.decided = DecisionLog::new();
-
-        match self.current_instance {
-            Some(i) if i == largest_next_instance => {
-                let ctx = ReplicaContext::new(&self.regency, &mut self.requests, &self.state);
-                self.consensus.timeout(i, ctx);
-            }
-            _ => self.current_instance = None,
-        }
+        self.pending_decisions = DecisionLog::new();
 
         log::info!("Ending synchronization phase");
+        self.consensus.timeout(largest_next_instance, ctx!(self));
         self.try_propose();
     }
 
@@ -1020,6 +1011,7 @@ mod tests {
 
         let net_to_replica_ = net_to_replica.clone();
         let own_cert = fixture.replica_infos[0].2.clone();
+        fixture.replica.consensus.expect_is_deciding().in_sequence(&mut seq).return_const(false);
         fixture.replica.consensus.expect_propose().in_sequence(&mut seq).return_once(
             move |_, batch, _| {
                 log::info!("Replica proposes batch to VP-Consensus");
@@ -1032,7 +1024,7 @@ mod tests {
         fixture.replica.consensus.expect_handle_message().in_sequence(&mut seq).return_once(
             move |_, batch, _| {
                 log::info!("VP-Consensus sends its decision to the Replica");
-                Some(vec![(Decision::new(batch.0, 1), MockProof::Valid)])
+                vec![(Decision::new(batch.0, 1), MockProof::Valid)]
             },
         );
         fixture.replica.consensus.expect_verify_proof().in_sequence(&mut seq).returning(|_, p| {
@@ -1226,10 +1218,11 @@ mod tests {
         }
 
         fn with_default_consensus(mut self) -> Self {
-            self.replica.consensus.expect_handle_message().return_const(None);
+            self.replica.consensus.expect_handle_message().return_const(vec![]);
             self.replica.consensus.expect_verify_proof().returning(|_, p| {
                 if matches!(p, MockProof::Valid) { Ok(()) } else { Err("Not valid".into()) }
             });
+            self.replica.consensus.expect_is_deciding().return_const(false);
             self
         }
     }

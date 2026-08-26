@@ -145,11 +145,13 @@ mod fixture {
         own_address: NodeAddr,
         // Used in the regency change test by RegencyChangeCorrectReplica
         pending: Vec<RequestId>,
+        deciding: bool,
+        instance: ConsensusInstance,
     }
 
     impl<S: PeerSender> MockConsensus<S> {
         pub(crate) fn new(role: RoleType, sender: S, own_address: NodeAddr) -> Self {
-            Self { role, sender, own_address, pending: Vec::new() }
+            Self { role, sender, own_address, pending: Vec::new(), deciding: false, instance: 1 }
         }
     }
 
@@ -169,17 +171,20 @@ mod fixture {
 
         fn handle_message(
             &mut self, _: NodeId, proto: Self::Protocol, _: ReplicaContext<'_, Self::Proof>,
-        ) -> Option<Vec<(Decision, Self::Proof)>> {
-            Some(vec![proto.0])
+        ) -> Vec<(Decision, Self::Proof)> {
+            self.deciding = false;
+            self.instance += 1;
+            vec![proto.0]
         }
 
         fn propose(
-            &mut self, instance: ConsensusInstance, mut batch: Vec<RequestId>,
+            &mut self, _: ConsensusInstance, mut batch: Vec<RequestId>,
             _: ReplicaContext<'_, Self::Proof>,
         ) {
+            self.deciding = true;
             match self.role {
                 RoleType::Echo => {
-                    let decision = Decision::new(batch, instance);
+                    let decision = Decision::new(batch, self.instance);
                     let proto = FakeProtocol((decision, MockProof::Valid));
                     self.sender.send(self.own_address, Bytes::from(serialize(&proto).unwrap()));
                 }
@@ -205,6 +210,10 @@ mod fixture {
                     self.sender.send(self.own_address, Bytes::from(serialize(&proto).unwrap()));
                 }
             }
+        }
+
+        fn is_deciding(&self) -> bool {
+            self.deciding
         }
     }
 

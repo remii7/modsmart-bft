@@ -93,7 +93,7 @@ impl RequestLog {
         let mut batch = batch.to_owned();
         // Make sure seq numbers appear monotonically, otherwise the last sequence check might fail
         // too early
-        batch.sort_by_key(|a| a.data().sequence());
+        batch.sort_by_key(|r| r.data().sequence());
         for request in &batch {
             let id = *request.data().id();
             if self.is_already_validated(&id) {
@@ -105,11 +105,11 @@ impl RequestLog {
             let client = request.data().client();
             let expected = temp_last_sequence.get(&client).copied().unwrap_or(0) + 1;
             if request.data().sequence() != expected {
-                return Err(format!(
-                    "Invalid request from {:?}: got seq {}, expected {expected}",
+                let msg = format!(
+                    "Invalid request from {}: got seq {}, expected {expected}",
                     id.0, id.1,
-                )
-                .into());
+                );
+                return Err(msg.into());
             }
             temp_last_sequence.insert(client, expected);
         }

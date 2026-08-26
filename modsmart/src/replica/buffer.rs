@@ -12,7 +12,7 @@ pub trait Lane: Default {
     type Seq: Eq + Hash;
     type Kind: Eq + Hash;
 
-    /// Defines the relationship between messages and kinds given a message.
+    /// Returns the specific kind the given message belongs to.
     fn of(message: &Self::Message) -> Self::Kind;
 
     /// Returns the underlying collection of buffered messages.
@@ -23,7 +23,7 @@ pub trait MessageBuffer<L: Lane> {
     /// Stores the given message under the given sequence and the appropriate lane, depending on the
     /// kind the message is associated to as defined in the [`Lane`] implementation this buffer is
     /// using.
-    fn store(&mut self, seq: L::Seq, message: L::Message, sender: NodeId) {
+    fn insert(&mut self, seq: L::Seq, message: L::Message, sender: NodeId) {
         let lane = self.lanes().entry(L::of(&message)).or_default();
         let by_replica = lane.get().entry(seq).or_default();
         by_replica.insert(sender, message);
@@ -31,7 +31,7 @@ pub trait MessageBuffer<L: Lane> {
 
     /// Returns all messages buffered under the given sequence and kind if there are any, `None`
     /// otherwise. Returned messages are removed from this buffer.
-    fn consume(&mut self, seq: L::Seq, kind: L::Kind) -> Option<HashMap<NodeId, L::Message>> {
+    fn remove(&mut self, seq: L::Seq, kind: L::Kind) -> Option<HashMap<NodeId, L::Message>> {
         if let Some(lane) = self.lanes().get_mut(&kind) { lane.get().remove(&seq) } else { None }
     }
 

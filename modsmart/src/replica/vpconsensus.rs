@@ -1,7 +1,5 @@
 use std::error::Error;
 
-#[cfg(test)]
-use mockall::automock;
 use network::crypto::signing::{Signable, Signed};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -11,6 +9,9 @@ use crate::{
     request::RequestId,
     state::State,
 };
+
+#[cfg(test)]
+use mockall::automock;
 
 pub trait ProtocolMessage: Serialize + DeserializeOwned {}
 pub trait DecisionProof: Serialize + DeserializeOwned + Clone + Default {}
@@ -40,7 +41,7 @@ pub trait VPConsensus {
 
     fn handle_message<'a>(
         &mut self, from: NodeId, message: Self::Protocol, ctx: ReplicaContext<'a, Self::Proof>,
-    ) -> Option<Vec<(Decision, Self::Proof)>>;
+    ) -> Vec<(Decision, Self::Proof)>;
 
     /// Validates the given decision proof.
     ///
@@ -50,6 +51,8 @@ pub trait VPConsensus {
     fn verify_proof(
         &self, decision: &Decision, proof: &Self::Proof,
     ) -> Result<(), Box<dyn Error + Send + Sync>>;
+
+    fn is_deciding(&self) -> bool;
 }
 
 /// Models a decision made by the VP-Consensus module following a proposal from the leader.
