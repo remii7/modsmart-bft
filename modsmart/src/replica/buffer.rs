@@ -9,7 +9,7 @@ pub type ByReplica<M> = HashMap<NodeId, M>;
 /// by a given sequence type [`Self::Seq`].
 pub trait Lane: Default {
     type Message;
-    type Seq: Eq + Hash;
+    type Seq: Eq + Hash + PartialOrd;
     type Kind: Eq + Hash;
 
     /// Returns the specific kind the given message belongs to.
@@ -33,6 +33,13 @@ pub trait MessageBuffer<L: Lane> {
     /// otherwise. Returned messages are removed from this buffer.
     fn remove(&mut self, seq: L::Seq, kind: L::Kind) -> Option<HashMap<NodeId, L::Message>> {
         if let Some(lane) = self.lanes().get_mut(&kind) { lane.get().remove(&seq) } else { None }
+    }
+
+    /// Deletes all messages whose seq number is lower than the given one.
+    fn erase_until(&mut self, until_exclusive: L::Seq) {
+        for lane in self.lanes().values_mut() {
+            lane.get().retain(|seq, _| seq >= &until_exclusive);
+        }
     }
 
     /// Returns a mutable reference to all lanes handled by this buffer.

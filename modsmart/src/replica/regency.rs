@@ -193,6 +193,7 @@ impl<TProof: DecisionProof> Regency<TProof> {
             State::RecvStopdata(_) if matches!(event, Event::StopDataQuorum) => State::RecvSync,
             State::RecvSync if matches!(event, Event::SyncQuorum) => {
                 self.tmp.clear();
+                self.buffer.erase_until(self.current());
                 State::Stable(HashSet::default())
             }
             _ => return,
@@ -409,9 +410,9 @@ mod tests {
     use network::crypto::{keygen, signing::Signed};
 
     use crate::{
-        common::NodeId,
+        common::{NodeId, RegencyNumber},
         replica::{
-            buffer::MessageBuffer,
+            buffer::{Lane, MessageBuffer},
             logs::{DecisionLog, RequestsById},
             message::Synchronization,
             regency::{Event, LaneType, Regency, RegencyError, State},
@@ -610,5 +611,27 @@ mod tests {
             }
             None => panic!("Message was not buffered"),
         }
+    }
+
+    #[tokio::test]
+    async fn erase_old_buffered_messages_upon_completing_sync() {
+        const CURRENT: RegencyNumber = 5;
+        const OLD: RegencyNumber = 3;
+        let mut regency = Regency::<MockProof>::new(DEFAULT_ID, DEFAULT_N);
+        regency.current = CURRENT;
+        regency.next = regency.current;
+        regency.buffer.insert(
+            OLD,
+            Synchronization::<MockProof>::Stop(OLD + 1, HashMap::default()),
+            0,
+        );
+
+        regency.advance_to_next_state(Event::StopQuorumGtF);
+        regency.advance_to_next_state(Event::StopQuorumGt2F);
+        assert!(!regency.buffer.lanes().is_empty());
+        assert_eq!(regency.buffer.lanes().get_mut(&LaneType::Stop).unwrap().get().len(), 1);
+
+        regency.advance_to_next_state(Event::SyncQuorum);
+        assert!(regency.buffer.lanes().get_mut(&LaneType::Stop).unwrap().get().is_empty());
     }
 }
