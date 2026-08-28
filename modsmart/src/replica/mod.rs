@@ -1,7 +1,6 @@
 //! Provides data structures and logic related to replica behavior across all phases of the
 //! Mod-SMaRT algorithm.
 
-pub mod buffer;
 pub mod config;
 pub mod logs;
 pub mod regency;

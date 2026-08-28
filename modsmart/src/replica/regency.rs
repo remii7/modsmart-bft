@@ -4,9 +4,9 @@ use network::crypto::signing::Signed;
 use tokio::sync::mpsc;
 
 use crate::{
+    buffer::{ByNode, Lane, MessageBuffer},
     common::{NodeId, RegencyNumber, derive_f},
     replica::{
-        buffer::{ByReplica, Lane, MessageBuffer},
         logs::{DecisionLog, RequestsById},
         message::Synchronization,
         vpconsensus::{Decision, DecisionProof},
@@ -25,8 +25,8 @@ pub struct Regency<TProof: DecisionProof> {
     state: State<TProof>,
     tmp: RequestsById,
     buffer: Buffer<TProof>,
-    tx_buffered: mpsc::UnboundedSender<ByReplica<Synchronization<TProof>>>,
-    rx_buffered: mpsc::UnboundedReceiver<ByReplica<Synchronization<TProof>>>,
+    tx_buffered: mpsc::UnboundedSender<ByNode<Synchronization<TProof>>>,
+    rx_buffered: mpsc::UnboundedReceiver<ByNode<Synchronization<TProof>>>,
 }
 
 /// State of the synchronization phase.
@@ -60,7 +60,7 @@ enum LaneType {
 
 #[derive(Default)]
 struct RegLane<P: DecisionProof> {
-    map: HashMap<RegencyNumber, ByReplica<Synchronization<P>>>,
+    map: HashMap<RegencyNumber, ByNode<Synchronization<P>>>,
 }
 
 pub(crate) enum StopQuorum {
@@ -149,7 +149,7 @@ impl<TProof: DecisionProof> Regency<TProof> {
 
     /// Waits for any buffered synchronization messages that were received too early and now need
     /// to be reprocessed by the replica.
-    pub(crate) async fn recv_buffered(&mut self) -> Option<ByReplica<Synchronization<TProof>>> {
+    pub(crate) async fn recv_buffered(&mut self) -> Option<ByNode<Synchronization<TProof>>> {
         self.rx_buffered.recv().await
     }
 
@@ -386,7 +386,7 @@ impl<P: DecisionProof> Lane for RegLane<P> {
         }
     }
 
-    fn get(&mut self) -> &mut HashMap<Self::Seq, ByReplica<Self::Message>> {
+    fn get(&mut self) -> &mut HashMap<Self::Seq, ByNode<Self::Message>> {
         &mut self.map
     }
 }
@@ -410,9 +410,9 @@ mod tests {
     use network::crypto::{keygen, signing::Signed};
 
     use crate::{
+        buffer::{Lane, MessageBuffer},
         common::{NodeId, RegencyNumber},
         replica::{
-            buffer::{Lane, MessageBuffer},
             logs::{DecisionLog, RequestsById},
             message::Synchronization,
             regency::{Event, LaneType, Regency, RegencyError, State},

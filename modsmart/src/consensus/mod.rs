@@ -20,16 +20,14 @@ use std::collections::{HashMap, HashSet};
 use std::error::Error;
 
 use crate::{
+    buffer::{ByNode, Lane, MessageBuffer},
     common::{ConsensusInstance, NodeId},
     consensus::{
         digest::BatchDigest,
         message::{ConsensusMessage, ConsensusMessageKind},
     },
     peer::PeerSender,
-    replica::{
-        buffer::{ByReplica, Lane, MessageBuffer},
-        vpconsensus::{Decision, DecisionProof, ReplicaContext, VPConsensus},
-    },
+    replica::vpconsensus::{Decision, DecisionProof, ReplicaContext, VPConsensus},
     request::{Request, RequestId},
     signing::{PrivateKey, Signed, Verifier},
     trust::Trusted,
@@ -87,7 +85,7 @@ pub struct BafometConsensus<S: PeerSender> {
 /// Stores early consensus messages belonging to one specific kind and grouped by instance number.
 #[derive(Default)]
 struct ConsensusLane {
-    map: HashMap<ConsensusInstance, ByReplica<ConsensusMessage>>,
+    map: HashMap<ConsensusInstance, ByNode<ConsensusMessage>>,
 }
 
 /// Buffer for early consensus messages grouped by phase.
@@ -245,9 +243,7 @@ impl<S: PeerSender> BafometConsensus<S> {
     }
 
     /// Get all buffered messages for the current instance and phase.
-    fn get_buffered_by_current_instance_and_phase(
-        &mut self,
-    ) -> Option<ByReplica<ConsensusMessage>> {
+    fn get_buffered_by_current_instance_and_phase(&mut self) -> Option<ByNode<ConsensusMessage>> {
         match self.phase {
             ProtoPhase::Init => None,
             p => self.buffer.remove(self.current_instance, p),
@@ -453,7 +449,7 @@ impl Lane for ConsensusLane {
         }
     }
 
-    fn get(&mut self) -> &mut HashMap<Self::Seq, ByReplica<Self::Message>> {
+    fn get(&mut self) -> &mut HashMap<Self::Seq, ByNode<Self::Message>> {
         &mut self.map
     }
 }
@@ -461,6 +457,7 @@ impl Lane for ConsensusLane {
 #[cfg(test)]
 mod tests {
     use crate::{
+        buffer::MessageBuffer,
         common::{ConsensusInstance, NodeId},
         consensus::{
             BafometConsensus, CommitProof, ConsensusStatus, ProtoPhase,
@@ -469,7 +466,6 @@ mod tests {
         },
         peer::{BroadcastResultHandle, PeerSender, SendResultHandle},
         replica::{
-            buffer::MessageBuffer,
             logs::RequestLog,
             regency::Regency,
             vpconsensus::{Decision, ReplicaContext, VPConsensus},

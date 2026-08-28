@@ -3,7 +3,7 @@ use std::{collections::HashMap, hash::Hash};
 use crate::common::NodeId;
 
 /// Shorthand for messages grouped by replica ID.
-pub type ByReplica<M> = HashMap<NodeId, M>;
+pub type ByNode<M> = HashMap<NodeId, M>;
 
 /// Collection of buffered messages that all refer to a given kind [`Self::Kind`] and are grouped
 /// by a given sequence type [`Self::Seq`].
@@ -16,7 +16,7 @@ pub trait Lane: Default {
     fn of(message: &Self::Message) -> Self::Kind;
 
     /// Returns the underlying collection of buffered messages.
-    fn get(&mut self) -> &mut HashMap<Self::Seq, ByReplica<Self::Message>>;
+    fn get(&mut self) -> &mut HashMap<Self::Seq, ByNode<Self::Message>>;
 }
 
 pub trait MessageBuffer<L: Lane> {

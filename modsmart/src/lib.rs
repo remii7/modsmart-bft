@@ -6,6 +6,9 @@ pub mod state;
 
 #[cfg(feature = "consensus")]
 pub mod consensus;
+
+mod buffer;
+
 #[cfg(feature = "keygen")]
 pub use network::crypto::keygen;
 #[cfg(feature = "quic")]
