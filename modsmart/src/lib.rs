@@ -4,6 +4,8 @@ pub mod replica;
 pub mod request;
 pub mod state;
 
+#[cfg(feature = "consensus")]
+pub mod consensus;
 #[cfg(feature = "keygen")]
 pub use network::crypto::keygen;
 #[cfg(feature = "quic")]
