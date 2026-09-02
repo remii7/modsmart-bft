@@ -24,5 +24,15 @@ env_logger = "0.11.10"
 mockall = "0.15.0"
 rcgen = "0.14.8"
 
+# Needed for the kv example
+tokio = { version = "1.52.3", features = ["rt-multi-thread"] }
+toml = "1.1.2"
+rustls = { version = "0.23.41", default-features = false }
+itertools = "0.15.0"
+
 [lints]
 workspace = true
+
+[[example]]
+name = "kv"
+required-features = ["consensus"]

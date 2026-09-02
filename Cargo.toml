@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["modsmart", "kv", "serde-wrapper", "network"]
+members = ["modsmart", "serde-wrapper", "network"]
 
 [workspace.lints.clippy]
 #pedantic = "deny"
