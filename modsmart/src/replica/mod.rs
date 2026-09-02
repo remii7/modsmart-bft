@@ -255,6 +255,7 @@ where
         if let Ok(stop_message) = serialize(&stop_message) {
             self.sender.broadcast(self.replicas.addresses(), Bytes::from(stop_message));
         }
+        log::info!("Beginning synchronization");
     }
 
     fn handle_forwarded(&mut self, forwarded: Forwarded, sender: NodeId) {
@@ -388,7 +389,7 @@ where
         }
         self.pending_decisions = DecisionLog::new();
 
-        log::info!("Ending synchronization phase");
+        log::info!("Ending synchronization");
         self.consensus.timeout(largest_next_instance, ctx!(self));
         self.try_propose();
     }

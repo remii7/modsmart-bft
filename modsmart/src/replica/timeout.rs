@@ -42,12 +42,12 @@ impl TimeoutManager {
                     TimeoutProtocol::FirstTimeout(id) => {
                         let _ = tx_first_timeout.send(id).await;
                         timers_.lock().unwrap().remove(&id);
-                        log::info!("Triggered first timeout for {id:?}");
+                        log::info!("First timeout for {id:?}");
                     }
                     TimeoutProtocol::SecondTimeout(id) => {
                         let _ = tx_second_timeout.send(id).await;
                         timers_.lock().unwrap().remove(&id);
-                        log::info!("Triggered second timeout for {id:?}");
+                        log::info!("Second timeout for {id:?}");
                     }
                 }
             }

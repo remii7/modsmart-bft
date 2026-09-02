@@ -190,6 +190,7 @@ impl<S: PeerSender> VPConsensus for ConsensusManager<S> {
         let buffered_preprepares = self.buffer.remove(instance, ProtoPhase::PrePreparing);
         new_cons.propose(buffered_preprepares, ctx, &shared!(self));
         self.instances.insert(instance, new_cons);
+        log::info!("Resuming instance {instance}");
     }
 
     fn handle_message(
