@@ -3,7 +3,10 @@ use std::{
     error::Error,
 };
 
-use network::crypto::signing::{Signable, Signed};
+use network::{
+    crypto::signing::{Signable, Signed, Verifier},
+    trust::Trusted,
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_wrapper::serialize;
 
@@ -11,6 +14,7 @@ use crate::{
     common::{ConsensusInstance, NodeId, Sequence},
     replica::vpconsensus::{Decision, DecisionProof},
     request::{Request, RequestId},
+    state::State,
 };
 
 pub type RequestsById = HashMap<RequestId, Signed<Request>>;
@@ -23,6 +27,18 @@ pub struct RequestLog {
     last_sequence: HashMap<NodeId, Sequence>,
 }
 
+/// Contains signed requests and an updated `lastSeq` to be applied via
+/// [`RequestLog::apply_update`].
+pub struct BatchUpdate {
+    batch: Vec<Signed<Request>>,
+    last_seq: HashMap<NodeId, Sequence>,
+}
+
+enum ValidationResult {
+    Valid,
+    AlreadyPresent,
+}
+
 impl RequestLog {
     /// Returns an immutable reference to the `ToOrder` set.
     #[must_use]
@@ -30,6 +46,7 @@ impl RequestLog {
         &self.to_order
     }
 
+    /// Returns the ids of all requests in the `ToOrder` set as an iterator.
     pub fn ids(&self) -> impl Iterator<Item = RequestId> {
         self.to_order.keys().copied()
     }
@@ -41,84 +58,62 @@ impl RequestLog {
         *self.last_sequence.get(client).unwrap_or(&0)
     }
 
-    /// Returns the sequence number that the given client is expected to use for its next request.
-    #[must_use]
-    pub fn next_sequence(&self, client: &NodeId) -> Sequence {
-        self.last_sequence(client) + 1
-    }
-
     /// Clones and returns a list of signed requests given their ids. Unknown ids are ignored.
     #[must_use]
     pub fn get_by_id(&self, ids: &[RequestId]) -> Vec<Signed<Request>> {
         self.to_order.iter().filter(|e| ids.contains(e.0)).map(|e| e.1.clone()).collect()
     }
 
-    /// Adds the given request to this log and updates the last sequence number used by the client
-    /// that sent the request.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the request comes with an unexpected sequence number.
-    pub fn try_add(
-        &mut self, request: Signed<Request>,
-    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    /// Equivalent to the gamma predicate checks described in the normal phase section of the paper.
+    fn validate_request(
+        &self, request: &Signed<Request>, trusted_clients: &Trusted, state: &dyn State,
+        seqs: &HashMap<NodeId, Sequence>,
+    ) -> Result<ValidationResult, Box<dyn Error + Send + Sync>> {
         let id = *request.data().id();
-        let seq = self.next_sequence(&request.data().client());
-        if request.data().sequence() != seq {
+        let client = request.data().client();
+        let Some(client_pub_key) = trusted_clients.public_key(client) else {
+            return Err(format!("Unknown client (c{client})").into());
+        };
+        if let Err(e) = client_pub_key.verify(request.data(), request.signature()) {
+            return Err(format!("Invalid proof for request {:?}: {e}", request.data().id()).into());
+        }
+
+        if self.is_already_validated(&id) {
+            return Ok(ValidationResult::AlreadyPresent);
+        }
+
+        if !state.is_command_valid(request.data().command()) {
+            let e = format!("Invalid batch: request {id:?} carries an invalid command");
+            return Err(e.into());
+        }
+        let expected = seqs.get(&client).copied().unwrap_or(0) + 1;
+        if request.data().sequence() != expected {
             return Err(format!(
-                "Invalid request from r{}: sequence is {}, expected {seq}",
+                "Invalid request from c{}: sequence is {}, expected {expected}",
                 id.0, id.1,
             )
             .into());
         }
-        self.to_order.insert(id, request);
-        self.last_sequence.insert(id.0, seq);
-        Ok(())
+        Ok(ValidationResult::Valid)
     }
 
-    /// Atomically adds the given batch to the `ToOrder` set. No changes will be made if any of
-    /// the requests are not valid with respect to the given predicate.
+    /// Checks whether the signature, sequence number, and command of the given request are valid.
+    /// If so, it adds the request to this log and updates the last sequence number used by the
+    /// client that sent it.
     ///
     /// # Errors
     ///
-    /// Returns an error if a request from the given batch is invalid.
-    pub fn try_add_batch<F>(
-        &mut self, batch: &[Signed<Request>], validate: F,
-    ) -> Result<(), Box<dyn Error + Send + Sync>>
-    where
-        F: Fn(&Signed<Request>) -> Result<(), Box<dyn Error + Send + Sync>>,
-    {
-        // TODO Reduce the number of allocations
-        let mut temp_last_sequence = self.last_sequence.clone();
-        let mut batch = batch.to_owned();
-        // Make sure seq numbers appear monotonically, otherwise the last sequence check might fail
-        // too early
-        batch.sort_by_key(|r| r.data().sequence());
-        for request in &batch {
-            let id = *request.data().id();
-            if self.is_already_validated(&id) {
-                continue;
-            }
-
-            validate(request)?;
-
-            let client = request.data().client();
-            let expected = temp_last_sequence.get(&client).copied().unwrap_or(0) + 1;
-            if request.data().sequence() != expected {
-                let msg = format!(
-                    "Invalid request from {}: got seq {}, expected {expected}",
-                    id.0, id.1,
-                );
-                return Err(msg.into());
-            }
-            temp_last_sequence.insert(client, expected);
+    /// Will return an error if the request is not valid.
+    pub fn try_add(
+        &mut self, request: Signed<Request>, trusted_clients: &Trusted, state: &dyn State,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let res = self.validate_request(&request, trusted_clients, state, &self.last_sequence)?;
+        let id = *request.data().id();
+        if matches!(res, ValidationResult::AlreadyPresent) {
+            return Err(format!("Request {id:?} already present").into());
         }
-
-        for request in batch {
-            self.to_order.insert(*request.data().id(), request);
-        }
-        std::mem::swap(&mut self.last_sequence, &mut temp_last_sequence);
-
+        self.last_sequence.insert(request.data().client(), request.data().sequence());
+        self.to_order.insert(id, request);
         Ok(())
     }
 
@@ -127,6 +122,36 @@ impl RequestLog {
     #[must_use]
     pub fn is_already_validated(&self, id: &RequestId) -> bool {
         self.to_order.contains_key(id)
+    }
+
+    /// Checks whether the signatures, sequence numbers, and commands of all given requests are
+    /// valid. If so, it returns a [`RequestLogUpdate`] containing the batch and seq number updates
+    /// that can then optionally be applied to this log via [`RequestLog::apply_update`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any request from the given batch is invalid.
+    pub fn validate_batch(
+        &self, batch: &[Signed<Request>], state: &dyn State, trusted_clients: &Trusted,
+    ) -> Result<BatchUpdate, Box<dyn Error + Send + Sync>> {
+        let mut temp_last_sequence = self.last_sequence.clone();
+        let mut batch = batch.to_owned();
+        // Make sure seq numbers appear monotonically, otherwise the last sequence check might
+        // erroneously fail.
+        batch.sort_by_key(|r| r.data().sequence());
+        for request in &batch {
+            self.validate_request(request, trusted_clients, state, &temp_last_sequence)?;
+            temp_last_sequence.insert(request.data().client(), request.data().sequence());
+        }
+        Ok(BatchUpdate { batch, last_seq: temp_last_sequence })
+    }
+
+    /// Applies the given update returned by [`RequestLog::validate_batch`].
+    pub fn apply_update(&mut self, update: BatchUpdate) {
+        for request in update.batch {
+            self.to_order.insert(*request.data().id(), request);
+        }
+        self.last_sequence = update.last_seq;
     }
 
     /// Removes the request with the given ID from the `ToOrder` set and returns it if it exists,

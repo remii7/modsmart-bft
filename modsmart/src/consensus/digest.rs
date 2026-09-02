@@ -17,10 +17,10 @@ impl BatchDigest {
     ///
     /// Will return an error if hashing fails.
     pub fn from(
-        batch: &Vec<RequestId>, instance: ConsensusInstance,
+        ids: &Vec<RequestId>, instance: ConsensusInstance,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
         let mut hasher = Sha256::new();
-        hasher.update(serialize(batch)?);
+        hasher.update(serialize(ids)?);
         hasher.update(serialize(&instance)?);
         Ok(Self(hasher.finalize().into(), instance))
     }

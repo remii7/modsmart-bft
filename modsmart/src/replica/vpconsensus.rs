@@ -13,9 +13,12 @@ use crate::{
 #[cfg(test)]
 use mockall::automock;
 
+/// Consensus protocol message.
 pub trait ProtocolMessage: Serialize + DeserializeOwned {}
+/// Cryptographic proof associated with a [`Decision`] made by the consensus protocol.
 pub trait DecisionProof: Serialize + DeserializeOwned + Clone + Default {}
 
+/// Wrapper for data that represents part of the current state of this replica.
 pub struct ReplicaContext<'a, P: DecisionProof> {
     pub regency: &'a Regency<P>,
     pub requests: &'a mut RequestLog,
@@ -30,18 +33,22 @@ pub trait VPConsensus {
     type Protocol: ProtocolMessage;
     type Proof: DecisionProof;
 
-    /// VP-Propose
+    /// Proposes a batch of requests for the given instance. Only the current leader should
+    /// broadcast the proposal to the replica set.
     fn propose<'a>(
         &mut self, instance: ConsensusInstance, batch: Vec<RequestId>,
         ctx: ReplicaContext<'a, Self::Proof>,
     );
 
-    /// VP-Timeout
+    /// Signals that synchronization has concluded and that the given consensus instance can resume.
     fn timeout<'a>(&mut self, instance: ConsensusInstance, ctx: ReplicaContext<'a, Self::Proof>);
 
+    /// Handles a message that's part of the specific consensus protocol implementing `VPConsensus`.
+    /// Returns a decision alongside its cryptographic proof if the current consensus instance has
+    /// concluded, `None` otherwise.
     fn handle_message<'a>(
         &mut self, from: NodeId, message: Self::Protocol, ctx: ReplicaContext<'a, Self::Proof>,
-    ) -> Vec<(Decision, Self::Proof)>;
+    ) -> Option<(Decision, Self::Proof)>;
 
     /// Validates the given decision proof.
     ///
@@ -52,6 +59,8 @@ pub trait VPConsensus {
         &self, decision: &Decision, proof: &Self::Proof,
     ) -> Result<(), Box<dyn Error + Send + Sync>>;
 
+    /// Returns `true` if a consensus instance is running and has not yet produced a decision,
+    /// `false` otherwise.
     fn is_deciding(&self) -> bool;
 }
 
@@ -63,6 +72,7 @@ pub struct Decision {
 }
 
 impl<'a, P: DecisionProof> ReplicaContext<'a, P> {
+    /// Creates a new `ReplicaContext` with the given references.
     pub fn new(
         regency: &'a Regency<P>, requests: &'a mut RequestLog, state: &'a dyn State,
     ) -> Self {
@@ -71,9 +81,11 @@ impl<'a, P: DecisionProof> ReplicaContext<'a, P> {
 }
 
 impl Decision {
-    /// Creates a new `Decision` with the given instance number and decided values.
+    /// Creates a new `Decision` with the given instance number and decided values. Values are
+    /// automatically sorted by sequence number.
     #[must_use]
-    pub fn new(value: Vec<RequestId>, instance: ConsensusInstance) -> Self {
+    pub fn new(mut value: Vec<RequestId>, instance: ConsensusInstance) -> Self {
+        value.sort_by_key(|r| r.1);
         Self { value, instance }
     }
 

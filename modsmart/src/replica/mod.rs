@@ -9,7 +9,7 @@ pub mod vpconsensus;
 mod message;
 mod timeout;
 
-use std::{error::Error, mem};
+use std::mem;
 
 use bytes::Bytes;
 use network::{
@@ -138,10 +138,10 @@ where
         }
     }
 
-    /// Forwards a consensus protocol message to the VP-Consensus module and optionally handles
-    /// any consensus decisions that might have been reached.
+    /// Forwards a consensus protocol message to the VP-Consensus module and, if the instance has
+    /// completed, it processes its decision.
     fn handle_consensus_message(&mut self, message: C::Protocol, from: NodeId) {
-        for (decision, proof) in self.consensus.handle_message(from, message, ctx!(self)) {
+        if let Some((decision, proof)) = self.consensus.handle_message(from, message, ctx!(self)) {
             if let Err(e) = self.consensus.verify_proof(&decision, &proof) {
                 log::warn!("{e}");
             } else {
@@ -153,7 +153,7 @@ where
     /// Implementation of `RequestReceived` from algorithm 2, line 20.
     fn handle_request(&mut self, request: Signed<Request>) {
         let request_id = *request.data().id();
-        if let Err(e) = self.try_add_request(request) {
+        if let Err(e) = self.requests.try_add(request, &self.clients, &self.state) {
             log::debug!("{e}");
             return;
         }
@@ -164,19 +164,6 @@ where
             self.timer.start_first(request_id);
             self.try_propose();
         }
-    }
-
-    fn try_add_request(
-        &mut self, request: Signed<Request>,
-    ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let client = request.data().client();
-        let Some(client_pub_key) = self.clients.public_key(client) else {
-            return Err(format!("Unknown client (c{client})").into());
-        };
-        if let Err(e) = client_pub_key.verify(request.data(), request.signature()) {
-            return Err(format!("Invalid proof for request {:?}: {e}", request.data().id()).into());
-        }
-        self.requests.try_add(request)
     }
 
     /// Implementation of the event handler that may trigger VP-Propose from algorithm 2, line 3.
@@ -202,6 +189,7 @@ where
             self.pending_decisions.insert(entry);
             return;
         }
+
         let (decision, proof) = entry;
         self.timer.cancel_all(decision.value().iter().copied());
 
@@ -319,7 +307,6 @@ where
                     }
                 }
 
-                self.timer.cancel_all(self.requests.ids());
                 for request_id in self.requests.ids() {
                     self.timer.start_first(request_id);
                 }
@@ -862,6 +849,7 @@ mod tests {
 
         let (client_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
         fixture.replica.receiver.expect_rx().return_var(rx);
+        fixture.replica.state.expect_is_command_valid().return_const(true);
         fixture.replica.sender.expect_broadcast().never();
         fixture.replica.consensus.expect_propose().never();
 
@@ -895,6 +883,7 @@ mod tests {
 
         let (client_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
         fixture.replica.receiver.expect_rx().return_var(rx);
+        fixture.replica.state.expect_is_command_valid().return_const(true);
         fixture.replica.consensus.expect_propose().return_once(|_, _, _| {});
         fixture.replica.sender.expect_broadcast().returning(|_, msg| {
             if deserialize_no_log::<Forwarded>(&msg).is_ok() {
@@ -942,6 +931,7 @@ mod tests {
 
         let (replica_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
         fixture.replica.receiver.expect_rx().return_var(rx);
+        fixture.replica.state.expect_is_command_valid().return_const(true);
         fixture.replica.consensus.expect_propose().return_once(move |_, batch, _| {
             let request_id = batch[0];
             log::info!("VP-Propose on request with seq {}", request_id.1);
@@ -971,6 +961,7 @@ mod tests {
 
         let (client_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
         fixture.replica.receiver.expect_rx().return_var(rx);
+        fixture.replica.state.expect_is_command_valid().return_const(true);
         fixture.replica.consensus.expect_propose().return_once(|_, _, _| {});
         fixture.replica.sender.expect_broadcast().return_once(|_, msg| {
             let forwarded = deserialize::<Forwarded>(&msg).expect("Wrong type");
@@ -1005,6 +996,7 @@ mod tests {
         let mut fixture = Fixture::new(REPLICA_ID_COUNT, config, public_key);
         let (net_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
         fixture.replica.receiver.expect_rx().return_var(rx);
+        fixture.replica.state.expect_is_command_valid().return_const(true);
 
         let mut seq = mockall::Sequence::new();
 
@@ -1023,7 +1015,7 @@ mod tests {
         fixture.replica.consensus.expect_handle_message().in_sequence(&mut seq).return_once(
             move |_, batch, _| {
                 log::info!("VP-Consensus sends its decision to the Replica");
-                vec![(Decision::new(batch.0, 1), MockProof::Valid)]
+                Some((Decision::new(batch.0, 1), MockProof::Valid))
             },
         );
         fixture.replica.consensus.expect_verify_proof().in_sequence(&mut seq).returning(|_, p| {
@@ -1077,6 +1069,7 @@ mod tests {
 
         let (client_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
         fixture.replica.receiver.expect_rx().return_var(rx);
+        fixture.replica.state.expect_is_command_valid().return_const(true);
         fixture.replica.consensus.expect_propose().never();
 
         let task = tokio::spawn(async move {
@@ -1107,6 +1100,7 @@ mod tests {
 
         let (client_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
         fixture.replica.receiver.expect_rx().return_var(rx);
+        fixture.replica.state.expect_is_command_valid().return_const(true);
         fixture.replica.consensus.expect_propose().return_once(|instance, batch, _| {
             assert!(!batch.is_empty());
             assert_eq!(batch[0], (CLIENT_ID, 1));
@@ -1134,6 +1128,7 @@ mod tests {
         fixture.replica.receiver.expect_rx().return_var(rx);
         // Expecting VP-Propose not to be called
         fixture.replica.consensus.expect_propose().never();
+        fixture.replica.state.expect_is_command_valid().return_const(true);
 
         let task = tokio::spawn(async move {
             fixture.replica.listen().await;
@@ -1217,7 +1212,7 @@ mod tests {
         }
 
         fn with_default_consensus(mut self) -> Self {
-            self.replica.consensus.expect_handle_message().return_const(vec![]);
+            self.replica.consensus.expect_handle_message().return_const(None);
             self.replica.consensus.expect_verify_proof().returning(|_, p| {
                 if matches!(p, MockProof::Valid) { Ok(()) } else { Err("Not valid".into()) }
             });

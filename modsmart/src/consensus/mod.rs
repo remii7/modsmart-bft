@@ -1,4 +1,4 @@
-//! Consensus algorithm based on the one from the `bafomet` library by Tiago Carvalho (sug0).
+//! BFT consensus algorithm based on the one from the `bafomet` library by Tiago Carvalho (sug0).
 //! Original source code: <https://github.com/sug0/bafomet/blob/master/src/bft/consensus/mod.rs>
 //!
 //! Copyright 2022 Tiago Carvalho <t1ago_@outlook.com>
@@ -16,7 +16,7 @@
 mod digest;
 mod message;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map};
 use std::error::Error;
 
 use crate::{
@@ -28,7 +28,7 @@ use crate::{
     },
     peer::PeerSender,
     replica::vpconsensus::{Decision, DecisionProof, ReplicaContext, VPConsensus},
-    request::{Request, RequestId},
+    request::RequestId,
     signing::{PrivateKey, Signed, Verifier},
     trust::Trusted,
 };
@@ -36,6 +36,20 @@ use bytes::Bytes;
 use serde_wrapper::serialize;
 
 use serde::{Deserialize, Serialize};
+
+/// Creates a [`ConsensusContext`] from the given `ConsensusManager`.
+macro_rules! shared {
+    ($self:ident) => {
+        ConsensusContext {
+            sender: &$self.sender,
+            trusted_replicas: &$self.trusted_replicas,
+            trusted_clients: &$self.trusted_clients,
+            key: &$self.key,
+        }
+    };
+}
+
+const PAST_INSTANCES_TO_RETAIN: u64 = 1;
 
 /// Repreents the current phase of the consensus protocol.
 #[derive(Clone, Copy, Eq, PartialEq, Hash)]
@@ -48,6 +62,8 @@ enum ProtoPhase {
     Preparing,
     /// Running the `COMMIT` phase.
     Committing,
+    /// Remaining available to respond to "delayed" replicas.
+    PostCommitting,
 }
 
 /// Status returned from processing a consensus message.
@@ -60,26 +76,43 @@ enum ConsensusStatus {
     Decided(Decision, CommitProof),
 }
 
-/// Cryptographic proof made of `2f + 1` batch digests that's associated to a consensus decision.
+/// Cryptographic proof made of `2f + 1` identical batch digests and associated to a consensus
+/// decision.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct CommitProof(HashMap<NodeId, Signed<BatchDigest>>);
 
-/// Contains the state of an active consensus instance, as well
-/// as future instances.
-pub struct BafometConsensus<S: PeerSender> {
-    phase: ProtoPhase,
-    buffer: Buffer,
-    current_batch: Vec<RequestId>,
-    current_digest: Option<BatchDigest>,
-    current_instance: ConsensusInstance,
+/// VP-Consensus implementation that spawns a new [`BafometConsensus`] instance when a valid
+/// proposal is made and keeps it in memory as long as its instance number `i == current` or `i ==
+/// current - 1`, where `current` is the number of the last spawned instance.
+pub struct ConsensusManager<S: PeerSender> {
+    instances: HashMap<ConsensusInstance, BafometConsensus>,
+    current: ConsensusInstance,
     sender: S,
     trusted_replicas: Trusted,
     trusted_clients: Trusted,
     key: PrivateKey,
+    buffer: Buffer,
+}
+
+pub(crate) struct ConsensusContext<'a, S: PeerSender> {
+    sender: &'a S,
+    trusted_replicas: &'a Trusted,
+    trusted_clients: &'a Trusted,
+    key: &'a PrivateKey,
+}
+
+/// Contains the state of an active consensus instance.
+struct BafometConsensus {
+    phase: ProtoPhase,
+    batch: Vec<RequestId>,
+    batch_digest: Option<BatchDigest>,
+    instance: ConsensusInstance,
     /// PREPARE votes received from replicas.
     prepares: HashSet<NodeId>,
     /// COMMIT digests received from replicas.
     commits: HashMap<NodeId, Signed<BatchDigest>>,
+    cached_prepare: Option<ConsensusMessage>,
+    cached_commit: Option<ConsensusMessage>,
 }
 
 /// Stores early consensus messages belonging to one specific kind and grouped by instance number.
@@ -93,78 +126,114 @@ struct Buffer {
     lanes: HashMap<ProtoPhase, ConsensusLane>,
 }
 
-impl<S: PeerSender> VPConsensus for BafometConsensus<S> {
+impl<S: PeerSender> ConsensusManager<S> {
+    /// Creates a new [`ConsensusManager`] with the given [`PeerSender`], sets of trusted replicas
+    /// and clients, and private key for signing batch digests.
+    pub fn new(
+        sender: S, trusted_replicas: Trusted, trusted_clients: Trusted, key: PrivateKey,
+    ) -> Self {
+        Self {
+            instances: HashMap::default(),
+            current: 0,
+            sender,
+            trusted_replicas,
+            trusted_clients,
+            key,
+            buffer: Buffer::new(),
+        }
+    }
+
+    /// Erases all instances older than `current - 1`.
+    fn erase_old_instances(&mut self) {
+        self.instances.retain(|i, _| *i >= self.current - PAST_INSTANCES_TO_RETAIN);
+    }
+}
+
+impl<S: PeerSender> VPConsensus for ConsensusManager<S> {
     type Protocol = ConsensusMessage;
     type Proof = CommitProof;
 
     fn propose(
         &mut self, instance: ConsensusInstance, batch: Vec<RequestId>,
-        mut ctx: ReplicaContext<'_, Self::Proof>,
+        ctx: ReplicaContext<'_, Self::Proof>,
     ) {
-        match self.phase {
-            ProtoPhase::Init if !batch.is_empty() => {
-                self.phase = ProtoPhase::PrePreparing;
-            }
-            _ => return,
-        }
+        assert!(
+            !self.is_deciding(),
+            "Cannot propose a new batch while another instance is running"
+        );
+        assert!(
+            instance > self.current,
+            "Consensus instance {instance} is not newer than current ({})",
+            self.current
+        );
+        assert!(!batch.is_empty(), "Batch for consensus instance {instance} is empty");
 
-        // Save the batch here so that, if synchronization occurs and this replica becomes the new
-        // leader, it will be able to propose the same batch when timeout() is called
-        self.current_batch = batch;
-        self.current_instance = instance;
-        if ctx.regency.my_id() == ctx.regency.leader_id() {
-            let message = ConsensusMessage::new(
-                self.current_instance,
-                ctx.regency.current(),
-                ConsensusMessageKind::PrePrepare(ctx.requests.get_by_id(&self.current_batch)),
-            );
-            if let Ok(message) = serialize(&message) {
-                self.sender.broadcast(self.trusted_replicas.addresses(), Bytes::from(message));
-            }
-        // Case where propose() is called after the leader has already sent its PrePrepare
-        // message
-        } else if let Some(messages) = self.get_buffered_by_current_instance_and_phase() {
-            for (from, message) in messages {
-                let _ = self.handle_prepreparing(from, message, &mut ctx);
-            }
-        }
+        self.current = instance;
+        self.erase_old_instances();
+        let mut cons = BafometConsensus::new(batch, instance);
+        let buffered_preprepares = self.buffer.remove(instance, ProtoPhase::PrePreparing);
+        cons.propose(buffered_preprepares, ctx, &shared!(self));
+        self.instances.insert(instance, cons);
     }
 
     fn timeout(&mut self, instance: ConsensusInstance, ctx: ReplicaContext<'_, Self::Proof>) {
         // bafomet did this correctly by replicating BFT-SMaRt's approach, but I've already wasted
         // too much time on this project to readapt the entire thing and write tests for it
-        self.phase = ProtoPhase::Init;
-        self.prepares.clear();
-        self.commits.clear();
-        self.current_digest = None;
-        if self.is_current(instance) {
-            let batch = std::mem::take(&mut self.current_batch);
-            self.propose(instance, batch, ctx);
+        if instance != self.current {
+            return;
         }
+        let hash_map::Entry::Occupied(entry) = self.instances.entry(instance) else {
+            panic!("Timeout called on an instance that's yet to be spawned");
+        };
+        let batch = entry.remove().batch;
+        let mut new_cons = BafometConsensus::new(batch, instance);
+        let buffered_preprepares = self.buffer.remove(instance, ProtoPhase::PrePreparing);
+        new_cons.propose(buffered_preprepares, ctx, &shared!(self));
+        self.instances.insert(instance, new_cons);
     }
 
-    /// Either a consensus is reached and phase goes back to Init (meaning no further messages
-    /// will be removed from the buffer) or all buffered messages for this instance are removed
-    /// and no consensus is reached
     fn handle_message(
         &mut self, from: NodeId, message: Self::Protocol, mut ctx: ReplicaContext<'_, Self::Proof>,
-    ) -> Vec<(Decision, Self::Proof)> {
-        self.buffer.insert(message.instance(), message, from);
-        let mut decisions = Vec::default();
-        while let Some(messages) = self.get_buffered_by_current_instance_and_phase() {
-            for (from, msg) in messages {
-                if let ConsensusStatus::Decided(d, proof) = self.process(from, msg, &mut ctx) {
-                    decisions.push((d, proof));
+    ) -> Option<(Decision, Self::Proof)> {
+        let instance = message.instance();
+        if instance + PAST_INSTANCES_TO_RETAIN < self.current {
+            return None;
+        }
+
+        self.buffer.insert(instance, message, from);
+
+        let mut decision = None;
+        let mut previous_phase = ProtoPhase::Init;
+        let shared = shared!(self);
+        for (instance, consensus) in &mut self.instances {
+            if previous_phase == consensus.phase {
+                continue;
+            }
+            previous_phase = consensus.phase;
+            for messages in match consensus.phase {
+                ProtoPhase::Init => vec![],
+                ProtoPhase::PostCommitting => {
+                    [ProtoPhase::PrePreparing, ProtoPhase::Preparing, ProtoPhase::Committing]
+                        .into_iter()
+                        .filter_map(|p| self.buffer.remove(*instance, p))
+                        .collect()
+                }
+                p => self.buffer.remove(*instance, p).map_or(vec![], |buffered| vec![buffered]),
+            } {
+                // Keep processing messages even if a decision is made early
+                if let d @ Some(_) = consensus.process(messages, &mut ctx, &shared) {
+                    decision = d;
                 }
             }
         }
-        decisions
+
+        decision
     }
 
     fn verify_proof(
         &self, decision: &Decision, proof: &Self::Proof,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let quorum = self.commit_quorum();
+        let quorum = shared!(self).commit_quorum();
         if proof.0.len() < quorum {
             return Err(format!("Not enough commits: {}/{}", proof.0.len(), quorum).into());
         }
@@ -187,28 +256,213 @@ impl<S: PeerSender> VPConsensus for BafometConsensus<S> {
     }
 
     fn is_deciding(&self) -> bool {
-        !matches!(self.phase, ProtoPhase::Init)
+        self.instances
+            .get(&self.current)
+            .is_some_and(|i| !matches!(i.phase, ProtoPhase::Init | ProtoPhase::PostCommitting))
     }
 }
 
-impl<S: PeerSender> BafometConsensus<S> {
+impl BafometConsensus {
     /// Starts a new consensus protocol tracker.
-    pub fn new(
-        sender: S, trusted_replicas: Trusted, trusted_clients: Trusted, key: PrivateKey,
-    ) -> Self {
+    #[must_use]
+    pub fn new(batch: Vec<RequestId>, instance: ConsensusInstance) -> Self {
         Self {
             phase: ProtoPhase::Init,
-            buffer: Buffer::new(),
-            current_digest: None,
-            current_batch: Vec::default(),
-            current_instance: 1,
-            sender,
-            trusted_replicas,
-            trusted_clients,
-            key,
+            batch_digest: None,
+            batch,
+            instance,
             prepares: HashSet::default(),
             commits: HashMap::default(),
+            cached_prepare: None,
+            cached_commit: None,
         }
+    }
+
+    fn propose<S: PeerSender>(
+        &mut self, buffered_preprepares: Option<HashMap<NodeId, ConsensusMessage>>,
+        mut ctx: ReplicaContext<'_, CommitProof>, shared: &ConsensusContext<'_, S>,
+    ) {
+        match self.phase {
+            ProtoPhase::Init => {
+                self.phase = ProtoPhase::PrePreparing;
+            }
+            _ => return,
+        }
+
+        // Save the batch here so that, if synchronization occurs and this replica becomes the new
+        // leader, it will be able to propose the same batch when timeout() is called
+        if ctx.regency.my_id() == ctx.regency.leader_id() {
+            let message = ConsensusMessage::new(
+                self.instance,
+                ctx.regency.current(),
+                ConsensusMessageKind::PrePrepare(ctx.requests.get_by_id(&self.batch)),
+            );
+            if let Ok(message) = serialize(&message) {
+                shared.sender.broadcast(shared.trusted_replicas.addresses(), Bytes::from(message));
+            }
+        // Case where propose() is called after the leader has already sent its PrePrepare
+        // message
+        } else if let Some(messages) = buffered_preprepares {
+            for (from, message) in messages {
+                let _ = self.handle_prepreparing(from, &message, &mut ctx, shared);
+            }
+        }
+    }
+
+    /// Processes a collection of consensus messages and may produce a decision.
+    fn process<S: PeerSender>(
+        &mut self, messages: HashMap<NodeId, ConsensusMessage>,
+        ctx: &mut ReplicaContext<'_, CommitProof>, shared: &ConsensusContext<'_, S>,
+    ) -> Option<(Decision, CommitProof)> {
+        let mut decision = None;
+        for (from, message) in messages {
+            if let ConsensusStatus::Decided(d, proof) = match self.phase {
+                ProtoPhase::Init => ConsensusStatus::Deciding,
+                ProtoPhase::PrePreparing => self.handle_prepreparing(from, &message, ctx, shared),
+                ProtoPhase::Preparing => self.handle_preparing(from, &message, ctx, shared),
+                ProtoPhase::Committing => self.handle_committing(from, &message, ctx, shared),
+                ProtoPhase::PostCommitting => {
+                    self.handle_postcommitting(from, &message, ctx, shared)
+                }
+            } {
+                decision = Some((d, proof));
+            }
+        }
+        decision
+    }
+
+    fn handle_prepreparing<S: PeerSender>(
+        &mut self, from: NodeId, message: &ConsensusMessage,
+        ctx: &mut ReplicaContext<'_, CommitProof>, shared: &ConsensusContext<'_, S>,
+    ) -> ConsensusStatus {
+        match message.is_valid_preprepare(from, ctx, shared) {
+            Ok(request_log_update) => ctx.requests.apply_update(request_log_update),
+            Err(e) => {
+                log::warn!("{e}");
+                return ConsensusStatus::Deciding;
+            }
+        }
+
+        let ConsensusMessageKind::PrePrepare(batch) = message.kind() else { panic!() };
+        let ids: Vec<_> = batch.iter().map(|r| *r.data().id()).collect();
+        let Ok(digest) = BatchDigest::from(&ids, self.instance) else {
+            log::error!("Failed to generate digest for the current batch!");
+            return ConsensusStatus::Deciding;
+        };
+
+        self.batch = ids;
+        self.batch_digest = Some(digest);
+        // leader can't vote for a PREPARE
+        if ctx.regency.my_id() != ctx.regency.leader_id() {
+            let signed_digest = Signed::from_signer(digest, shared.key).unwrap();
+            let prepare = ConsensusMessage::new(
+                self.instance,
+                ctx.regency.current(),
+                ConsensusMessageKind::Prepare(signed_digest),
+            );
+            if let Ok(prepare) = serialize(&prepare) {
+                shared.sender.broadcast(shared.trusted_replicas.addresses(), Bytes::from(prepare));
+            }
+            self.cached_prepare = Some(prepare);
+        }
+        self.phase = ProtoPhase::Preparing;
+        ConsensusStatus::Deciding
+    }
+
+    fn handle_preparing<S: PeerSender>(
+        &mut self, from: NodeId, message: &ConsensusMessage,
+        ctx: &mut ReplicaContext<'_, CommitProof>, shared: &ConsensusContext<'_, S>,
+    ) -> ConsensusStatus {
+        if !message.is_valid_prepare(from, self.batch_digest, ctx, shared) {
+            return ConsensusStatus::Deciding;
+        }
+
+        self.prepares.insert(from);
+        if self.prepares.len() >= shared.prepare_quorum() {
+            let digest = self.batch_digest.expect("To Committing without a batch digest");
+            let signed_digest = Signed::from_signer(digest, shared.key).unwrap();
+
+            let commit = ConsensusMessage::new(
+                self.instance,
+                ctx.regency.current(),
+                ConsensusMessageKind::Commit(signed_digest),
+            );
+            if let Ok(msg) = serialize(&commit) {
+                shared.sender.broadcast(shared.trusted_replicas.addresses(), Bytes::from(msg));
+            }
+            self.cached_commit = Some(commit);
+            self.phase = ProtoPhase::Committing;
+        }
+        ConsensusStatus::Deciding
+    }
+
+    fn handle_committing<S: PeerSender>(
+        &mut self, from: NodeId, message: &ConsensusMessage,
+        ctx: &mut ReplicaContext<'_, CommitProof>, shared: &ConsensusContext<'_, S>,
+    ) -> ConsensusStatus {
+        if !message.is_valid_commit(from, self.batch_digest, ctx, shared) {
+            return ConsensusStatus::Deciding;
+        }
+
+        let ConsensusMessageKind::Commit(signed_digest) = message.kind() else { panic!() };
+        if self.commits.contains_key(&from) {
+            let i = self.instance;
+            log::debug!("Ignoring duplicate Commit from {from} (seq {i})");
+            return ConsensusStatus::Deciding;
+        }
+        self.commits.insert(from, signed_digest.clone());
+        if self.commits.len() >= shared.commit_quorum() {
+            let decision = Decision::new(self.batch.clone(), self.instance);
+            let proof = CommitProof(self.commits.clone());
+            self.phase = ProtoPhase::PostCommitting;
+            ConsensusStatus::Decided(decision, proof)
+        } else {
+            ConsensusStatus::Deciding
+        }
+    }
+
+    fn handle_postcommitting<S: PeerSender>(
+        &mut self, from: NodeId, message: &ConsensusMessage,
+        ctx: &mut ReplicaContext<'_, CommitProof>, shared: &ConsensusContext<'_, S>,
+    ) -> ConsensusStatus {
+        let to_send = match message.kind() {
+            // Not sure how useful replying to an old PrePrepare is since it would have been sent by
+            // a former leader before synchronization
+            ConsensusMessageKind::PrePrepare(batch) => {
+                let ids = batch.iter().map(|r| *r.data().id()).collect();
+                if let Ok(digest) = BatchDigest::from(&ids, message.instance())
+                    && self.batch_digest.unwrap() == digest
+                    && message.is_valid_preprepare(from, ctx, shared).is_ok()
+                {
+                    self.cached_prepare.as_ref()
+                } else {
+                    None
+                }
+            }
+            ConsensusMessageKind::Prepare(_) => {
+                if message.is_valid_prepare(from, self.batch_digest, ctx, shared) {
+                    self.cached_commit.as_ref()
+                } else {
+                    None
+                }
+            }
+            ConsensusMessageKind::Commit(_) => None,
+        };
+
+        if let Some(to_send) = to_send
+            && let Some(addr) = shared.trusted_replicas.addr(from)
+            && let Ok(msg) = serialize(to_send)
+        {
+            shared.sender.send(addr, Bytes::from(msg));
+        }
+        ConsensusStatus::Deciding
+    }
+}
+
+impl<S: PeerSender> ConsensusContext<'_, S> {
+    /// Maximum number of faulty replicas tolerated by the algorithm.
+    fn f(&self) -> usize {
+        (self.trusted_replicas.len() - 1) / 3
     }
 
     /// Number of PREPARE votes required to advance from Preparing to Committing.
@@ -221,204 +475,6 @@ impl<S: PeerSender> BafometConsensus<S> {
     #[inline]
     fn commit_quorum(&self) -> usize {
         2 * self.f() + 1
-    }
-
-    /// Number of tolerated faulty replicas.
-    #[inline]
-    fn f(&self) -> usize {
-        (self.trusted_replicas.addresses().len() - 1) / 3
-    }
-
-    /// Resets this consensus module.
-    fn reset(&mut self) {
-        self.phase = ProtoPhase::Init;
-        self.current_batch.clear();
-        self.current_digest = None;
-        self.prepares.clear();
-        self.commits.clear();
-    }
-
-    fn is_current(&self, instance: ConsensusInstance) -> bool {
-        instance == self.current_instance
-    }
-
-    /// Get all buffered messages for the current instance and phase.
-    fn get_buffered_by_current_instance_and_phase(&mut self) -> Option<ByNode<ConsensusMessage>> {
-        match self.phase {
-            ProtoPhase::Init => None,
-            p => self.buffer.remove(self.current_instance, p),
-        }
-    }
-
-    /// Performs the VP-Propose gamma predicate checks as described in the normal phase section of
-    /// the paper. Seq number validation is delegated to [`RequestLog::try_add_batch`].
-    fn apply_gamma(
-        &self, batch: &[Signed<Request>], ctx: &mut ReplicaContext<'_, CommitProof>,
-    ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        if batch.is_empty() {
-            return Err("Invalid batch: empty".into());
-        }
-        ctx.requests.try_add_batch(batch, |request| {
-            let id = *request.data().id();
-            let client = request.data().client();
-            let Some(key) = self.trusted_clients.public_key(client) else {
-                let e = format!("Invalid batch: request {id:?} from unknown client {client}");
-                return Err(e.into());
-            };
-            if let Err(e) = key.verify(request.data(), request.signature()) {
-                let e = format!("Invalid batch: request {id:?} has an invalid signature ({e})");
-                return Err(e.into());
-            }
-            if !ctx.state.is_command_valid(request.data().command()) {
-                let e = format!("Invalid batch: request {id:?} carries an invalid command");
-                return Err(e.into());
-            }
-            Ok(())
-        })
-    }
-
-    /// Processes a consensus message from the given replica.
-    fn process(
-        &mut self, from: NodeId, message: ConsensusMessage,
-        ctx: &mut ReplicaContext<'_, CommitProof>,
-    ) -> ConsensusStatus {
-        if message.instance() < self.current_instance {
-            return ConsensusStatus::Deciding;
-        }
-        if message.instance() > self.current_instance {
-            self.buffer.insert(message.instance(), message, from);
-            return ConsensusStatus::Deciding;
-        }
-
-        match self.phase {
-            ProtoPhase::Init => {
-                self.buffer.insert(self.current_instance, message, from);
-                ConsensusStatus::Deciding
-            }
-            ProtoPhase::PrePreparing => self.handle_prepreparing(from, message, ctx),
-            ProtoPhase::Preparing => self.handle_preparing(from, message, ctx),
-            ProtoPhase::Committing => self.handle_committing(from, &message, ctx),
-        }
-    }
-
-    fn handle_prepreparing(
-        &mut self, from: NodeId, message: ConsensusMessage,
-        ctx: &mut ReplicaContext<'_, CommitProof>,
-    ) -> ConsensusStatus {
-        match message.kind() {
-            ConsensusMessageKind::PrePrepare(_) if message.regency() != ctx.regency.current() => {
-                return ConsensusStatus::Deciding;
-            }
-            ConsensusMessageKind::PrePrepare(_) if from != ctx.regency.leader_id() => {
-                return ConsensusStatus::Deciding;
-            }
-            ConsensusMessageKind::PrePrepare(batch) => {
-                if let Err(e) = self.apply_gamma(batch, ctx) {
-                    log::warn!("{e}");
-                    self.phase = ProtoPhase::Init;
-                    return ConsensusStatus::Deciding;
-                }
-                let ids: Vec<_> = batch.iter().map(|r| *r.data().id()).collect();
-                let Ok(digest) = BatchDigest::from(&ids, self.current_instance) else {
-                    log::error!("Failed to generate digest for the current batch!");
-                    return ConsensusStatus::Deciding;
-                };
-                self.current_digest = Some(digest);
-                self.current_batch = batch.iter().map(|r| r.data().id()).copied().collect();
-            }
-            ConsensusMessageKind::Prepare(_) | ConsensusMessageKind::Commit(_) => {
-                self.buffer.insert(self.current_instance, message, from);
-                return ConsensusStatus::Deciding;
-            }
-        }
-        // leader can't vote for a PREPARE
-        if ctx.regency.my_id() != ctx.regency.leader_id() {
-            let digest = self.current_digest.expect("To Preparing without a batch digest");
-            let signed_digest = Signed::from_signer(digest, &self.key).unwrap();
-            let prepare = ConsensusMessage::new(
-                self.current_instance,
-                ctx.regency.current(),
-                ConsensusMessageKind::Prepare(signed_digest),
-            );
-            if let Ok(prepare) = serialize(&prepare) {
-                self.sender.broadcast(self.trusted_replicas.addresses(), Bytes::from(prepare));
-            }
-        }
-        self.phase = ProtoPhase::Preparing;
-        ConsensusStatus::Deciding
-    }
-
-    fn handle_preparing(
-        &mut self, from: NodeId, message: ConsensusMessage,
-        ctx: &mut ReplicaContext<'_, CommitProof>,
-    ) -> ConsensusStatus {
-        match message.kind() {
-            ConsensusMessageKind::PrePrepare(_) => ConsensusStatus::Deciding,
-            ConsensusMessageKind::Prepare(_) if message.regency() != ctx.regency.current() => {
-                ConsensusStatus::Deciding
-            }
-            ConsensusMessageKind::Prepare(d) if Some(*d.data()) != self.current_digest => {
-                ConsensusStatus::Deciding
-            }
-            ConsensusMessageKind::Prepare(_) => {
-                self.prepares.insert(from);
-                if self.prepares.len() >= self.prepare_quorum() {
-                    let digest = self.current_digest.expect("To Committing without a batch digest");
-                    let signed_digest = Signed::from_signer(digest, &self.key).unwrap();
-
-                    let commit = ConsensusMessage::new(
-                        self.current_instance,
-                        ctx.regency.current(),
-                        ConsensusMessageKind::Commit(signed_digest),
-                    );
-                    if let Ok(msg) = serialize(&commit) {
-                        self.sender.broadcast(self.trusted_replicas.addresses(), Bytes::from(msg));
-                    }
-                    self.prepares.clear();
-                    self.phase = ProtoPhase::Committing;
-                }
-                ConsensusStatus::Deciding
-            }
-            ConsensusMessageKind::Commit(_) => {
-                self.buffer.insert(self.current_instance, message, from);
-                ConsensusStatus::Deciding
-            }
-        }
-    }
-
-    fn handle_committing(
-        &mut self, from: NodeId, message: &ConsensusMessage,
-        ctx: &mut ReplicaContext<'_, CommitProof>,
-    ) -> ConsensusStatus {
-        match message.kind() {
-            ConsensusMessageKind::PrePrepare(_) | ConsensusMessageKind::Prepare(_) => {
-                ConsensusStatus::Deciding
-            }
-            ConsensusMessageKind::Commit(_) if message.regency() != ctx.regency.current() => {
-                ConsensusStatus::Deciding
-            }
-            ConsensusMessageKind::Commit(d) if Some(*d.data()) != self.current_digest => {
-                ConsensusStatus::Deciding
-            }
-            ConsensusMessageKind::Commit(d) => {
-                if self.commits.contains_key(&from) {
-                    let i = self.current_instance;
-                    log::debug!("Ignoring duplicate Commit from {from} (seq {i})");
-                    return ConsensusStatus::Deciding;
-                }
-                self.commits.insert(from, d.clone());
-                if self.commits.len() == self.commit_quorum() {
-                    let decision = Decision::new(self.current_batch.clone(), self.current_instance);
-                    let proof = CommitProof(std::mem::take(&mut self.commits));
-                    self.reset();
-                    // TODO Edit this once the consensus window is implemented
-                    self.buffer.erase_until(self.current_instance);
-                    ConsensusStatus::Decided(decision, proof)
-                } else {
-                    ConsensusStatus::Deciding
-                }
-            }
-        }
     }
 }
 
@@ -460,7 +516,8 @@ mod tests {
         buffer::MessageBuffer,
         common::{ConsensusInstance, NodeId},
         consensus::{
-            BafometConsensus, CommitProof, ConsensusStatus, ProtoPhase,
+            BafometConsensus, CommitProof, ConsensusContext, ConsensusManager, ConsensusStatus,
+            ProtoPhase,
             digest::BatchDigest,
             message::{ConsensusMessage, ConsensusMessageKind},
         },
@@ -483,25 +540,15 @@ mod tests {
         trust::Trusted,
     };
     use rcgen::KeyPair;
-    use std::{
-        collections::{HashMap, HashSet},
-        net::SocketAddr,
-    };
+    use std::{collections::HashMap, net::SocketAddr};
 
     const DEFAULT_ID: NodeId = 0;
     const REPLICA_COUNT: usize = 4;
 
     #[tokio::test]
-    async fn initial_phase_should_be_init() {
-        let fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
-        let consensus = fixture.create_consensus();
-        assert!(matches!(consensus.phase, ProtoPhase::Init));
-    }
-
-    #[tokio::test]
     async fn buffer_should_be_empty_on_instantiation() {
         let fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
-        let consensus = fixture.create_consensus();
+        let consensus = fixture.consensus_manager();
         assert!(consensus.buffer.lanes.is_empty());
     }
 
@@ -509,7 +556,7 @@ mod tests {
     async fn buffer_all_early_messages_if_propose_has_not_been_called_yet() {
         const INSTANCE: ConsensusInstance = 1;
         let mut fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
-        let mut consensus = fixture.create_consensus();
+        let mut consensus = fixture.consensus_manager();
 
         let mock_digest = Signed::new(empty_digest(INSTANCE), empty_signature());
         for message_kind in [
@@ -528,91 +575,79 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn report_deciding_only_in_init_phase() {
-        let fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
-        let mut consensus = fixture.create_consensus();
+    async fn report_deciding_only_while_in_init_and_postcommitting_phases() {
+        let mut fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
+        let mut consensus = fixture.consensus_manager();
         assert!(!consensus.is_deciding());
+
+        let ctx = fixture.ctx();
+        consensus.propose(1, vec![(0, 1)], ctx);
         for phase in [ProtoPhase::PrePreparing, ProtoPhase::Preparing, ProtoPhase::Committing] {
-            consensus.phase = phase;
+            consensus.instances.get_mut(&1).unwrap().phase = phase;
             assert!(consensus.is_deciding());
+        }
+        for phase in [ProtoPhase::Init, ProtoPhase::PostCommitting] {
+            consensus.instances.get_mut(&1).unwrap().phase = phase;
+            assert!(!consensus.is_deciding());
         }
     }
 
     #[tokio::test]
+    #[should_panic(expected = "Batch for consensus instance 1 is empty")]
     async fn proposal_fails_if_batch_is_empty() {
         let mut fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
-        let mut consensus = fixture.create_consensus();
+        let mut consensus = fixture.consensus_manager();
         let ctx = fixture.ctx();
         consensus.propose(1, Vec::default(), ctx);
-        assert!(matches!(consensus.phase, ProtoPhase::Init));
-    }
-
-    #[tokio::test]
-    async fn correctly_prepare_for_a_new_instance() {
-        let fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
-        let mut consensus = fixture.create_consensus();
-        consensus.phase = ProtoPhase::Committing;
-        consensus.current_batch = vec![(0, 0)];
-        consensus.current_digest = Some(empty_digest(1));
-        consensus.prepares = HashSet::from([1]);
-        consensus.commits = HashMap::from([(1, Signed::new(empty_digest(1), empty_signature()))]);
-
-        consensus.reset();
-        assert!(matches!(consensus.phase, ProtoPhase::Init));
-        assert!(consensus.current_batch.is_empty());
-        assert!(consensus.current_digest.is_none());
-        assert!(consensus.prepares.is_empty());
-        assert!(consensus.commits.is_empty());
     }
 
     #[tokio::test]
     async fn ignore_timeout_command_if_instance_is_not_current() {
         let mut fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
-        let mut consensus = fixture.create_consensus();
-        consensus.phase = ProtoPhase::Preparing;
-        consensus.current_batch = vec![(0, 0)];
+        let mut consensus = fixture.consensus_manager();
+        consensus.propose(2, vec![(0, 1)], fixture.ctx());
+        consensus.instances.get_mut(&2).unwrap().phase = ProtoPhase::Committing;
 
-        consensus.timeout(consensus.current_instance - 1, fixture.ctx());
-        assert!(matches!(consensus.phase, ProtoPhase::Init));
-        consensus.timeout(consensus.current_instance, fixture.ctx());
-        assert!(matches!(consensus.phase, ProtoPhase::PrePreparing));
+        consensus.timeout(1, fixture.ctx());
+        assert!(matches!(consensus.instances[&2].phase, ProtoPhase::Committing));
+        consensus.timeout(2, fixture.ctx());
+        assert!(matches!(consensus.instances[&2].phase, ProtoPhase::PrePreparing));
     }
 
     #[tokio::test]
-    async fn transition_from_prepreparing_to_preparing_upon_receiving_a_valid_prepare_message() {
+    async fn transition_from_prepreparing_to_preparing_upon_receiving_a_valid_preprepare_message() {
         const INSTANCE: ConsensusInstance = 1;
         const NON_LEADER_ID: NodeId = (DEFAULT_ID + 1) % REPLICA_COUNT;
         const CLIENT_ID: NodeId = 0;
         let mut fixture = Fixture::new(NON_LEADER_ID, REPLICA_COUNT);
-        let mut consensus = fixture.create_consensus();
-        consensus.phase = ProtoPhase::PrePreparing;
-        consensus.current_instance = INSTANCE;
+        let mut manager = fixture.consensus_manager();
+
+        // Batch is going to be replaced anyway since this replica is not the leader
+        manager.propose(INSTANCE, vec![(0, 1)], fixture.ctx());
         fixture.state.expect_is_command_valid().return_const(true);
 
         let client_signer = fixture.client_signers[CLIENT_ID].clone();
         let leader_id = fixture.regency.leader_id();
         let current_regency = fixture.regency.current();
-        let mut send_preprepare = |batch, sender, reg, cons: &mut BafometConsensus<_>| {
+        let shared = shared!(manager);
+        let mut send_preprepare = |batch, sender, reg, cons: &mut BafometConsensus| {
             let mut ctx = fixture.ctx();
             let message =
                 ConsensusMessage::new(INSTANCE, reg, ConsensusMessageKind::PrePrepare(batch));
-            let _ = cons.handle_prepreparing(sender, message, &mut ctx);
+            let _ = cons.handle_prepreparing(sender, &message, &mut ctx, &shared);
         };
 
-        send_preprepare(vec![], leader_id, current_regency, &mut consensus);
-        assert!(matches!(consensus.phase, ProtoPhase::Init));
-
-        consensus.phase = ProtoPhase::PrePreparing;
         let correct_request = Request::new(CLIENT_ID, 1, vec![]);
         let signed = Signed::from_signer(correct_request, &client_signer).unwrap();
+        let consensus = manager.instances.get_mut(&INSTANCE).unwrap();
 
-        send_preprepare(vec![signed.clone()], NON_LEADER_ID, current_regency, &mut consensus);
+        send_preprepare(vec![signed.clone()], NON_LEADER_ID, current_regency, consensus);
         assert!(matches!(consensus.phase, ProtoPhase::PrePreparing));
 
-        send_preprepare(vec![signed.clone()], leader_id, current_regency + 1, &mut consensus);
+        send_preprepare(vec![signed.clone()], leader_id, current_regency + 1, consensus);
         assert!(matches!(consensus.phase, ProtoPhase::PrePreparing));
 
-        send_preprepare(vec![signed.clone()], leader_id, current_regency, &mut consensus);
+        send_preprepare(vec![signed.clone()], leader_id, current_regency, consensus);
         assert!(matches!(consensus.phase, ProtoPhase::Preparing));
     }
 
@@ -620,14 +655,18 @@ mod tests {
     async fn transition_from_preparing_to_committing_only_upon_reaching_the_prepare_quorum() {
         const INSTANCE: ConsensusInstance = 1;
         let mut fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
-        let mut consensus = fixture.create_consensus();
+        let mut manager = fixture.consensus_manager();
+        fixture.state.expect_is_command_valid().return_const(true);
+
+        manager.propose(INSTANCE, vec![(0, 1)], fixture.ctx());
+        let consensus = manager.instances.get_mut(&INSTANCE).unwrap();
         let digest = empty_digest(INSTANCE);
         consensus.phase = ProtoPhase::Preparing;
-        consensus.current_digest = Some(digest);
-        consensus.current_instance = INSTANCE;
+        consensus.batch_digest = Some(digest);
 
         let replica_signers = fixture.replica_signers.clone();
-        let mut send_prepare = |id, cons: &mut BafometConsensus<_>| {
+        let shared = shared!(manager);
+        let mut send_prepare = |id, cons: &mut BafometConsensus| {
             let mut ctx = fixture.ctx();
             let signed = Signed::from_signer(digest, &replica_signers[id]).unwrap();
             let message = ConsensusMessage::new(
@@ -635,14 +674,14 @@ mod tests {
                 ctx.regency.current(),
                 ConsensusMessageKind::Prepare(signed),
             );
-            let _ = cons.handle_preparing(id, message, &mut ctx);
+            let _ = cons.handle_preparing(id, &message, &mut ctx, &shared);
         };
 
-        (0..consensus.prepare_quorum() - 1).for_each(|id| send_prepare(id, &mut consensus));
+        (0..shared.prepare_quorum() - 1).for_each(|id| send_prepare(id, consensus));
         assert!(matches!(consensus.phase, ProtoPhase::Preparing));
 
         let id = REPLICA_COUNT - 1;
-        send_prepare(id, &mut consensus);
+        send_prepare(id, consensus);
         assert!(matches!(consensus.phase, ProtoPhase::Committing));
     }
 
@@ -650,11 +689,13 @@ mod tests {
     async fn ignore_duplicate_commit_votes() {
         const INSTANCE: ConsensusInstance = 1;
         let mut fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
-        let mut consensus = fixture.create_consensus();
+        let mut manager = fixture.consensus_manager();
+
+        manager.propose(INSTANCE, vec![(0, 1)], fixture.ctx());
+        let consensus = manager.instances.get_mut(&INSTANCE).unwrap();
         let digest = empty_digest(INSTANCE);
         consensus.phase = ProtoPhase::Committing;
-        consensus.current_digest = Some(digest);
-        consensus.current_instance = INSTANCE;
+        consensus.batch_digest = Some(digest);
 
         let replica_signers = fixture.replica_signers.clone();
 
@@ -666,11 +707,14 @@ mod tests {
             ctx.regency.current(),
             ConsensusMessageKind::Commit(signed),
         );
+        let shared = shared!(manager);
 
-        consensus.handle_committing(other, &message, &mut ctx);
+        assert!(consensus.commits.is_empty());
+
+        let _ = consensus.handle_committing(other, &message, &mut ctx, &shared);
         assert_eq!(consensus.commits.len(), 1);
 
-        let _ = consensus.handle_committing(other, &message, &mut ctx);
+        let _ = consensus.handle_committing(other, &message, &mut ctx, &shared);
         assert_eq!(consensus.commits.len(), 1);
     }
 
@@ -678,10 +722,12 @@ mod tests {
     async fn ignore_commit_votes_carrying_unexpected_digests() {
         const INSTANCE: ConsensusInstance = 1;
         let mut fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
-        let mut consensus = fixture.create_consensus();
+        let mut manager = fixture.consensus_manager();
+
+        manager.propose(INSTANCE, vec![(0, 1)], fixture.ctx());
+        let consensus = manager.instances.get_mut(&INSTANCE).unwrap();
         consensus.phase = ProtoPhase::Committing;
-        consensus.current_digest = Some(empty_digest(INSTANCE));
-        consensus.current_instance = INSTANCE;
+        consensus.batch_digest = Some(empty_digest(INSTANCE));
 
         let replica_signers = fixture.replica_signers.clone();
 
@@ -695,7 +741,7 @@ mod tests {
             ConsensusMessageKind::Commit(wrong_digest),
         );
 
-        let status = consensus.handle_committing(other, &message, &mut ctx);
+        let status = consensus.handle_committing(other, &message, &mut ctx, &shared!(manager));
         assert!(matches!(status, ConsensusStatus::Deciding));
         assert!(consensus.commits.is_empty());
     }
@@ -704,37 +750,49 @@ mod tests {
     async fn ignore_preprepare_and_prepare_messages_during_commit() {
         const INSTANCE: ConsensusInstance = 1;
         let mut fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
-        let mut consensus = fixture.create_consensus();
+        let mut manager = fixture.consensus_manager();
+
+        manager.propose(INSTANCE, vec![(0, 1)], fixture.ctx());
+        let consensus = manager.instances.get_mut(&INSTANCE).unwrap();
         consensus.phase = ProtoPhase::Committing;
-        consensus.current_digest = Some(empty_digest(INSTANCE));
-        consensus.current_instance = INSTANCE;
+        consensus.batch_digest = Some(empty_digest(INSTANCE));
 
         let replica_signers = fixture.replica_signers.clone();
         let mut ctx = fixture.ctx();
         let other: NodeId = 1;
         let signed = Signed::from_signer(empty_digest(INSTANCE), &replica_signers[other]).unwrap();
+
         let message = ConsensusMessage::new(
             INSTANCE,
             ctx.regency.current(),
-            ConsensusMessageKind::Prepare(signed),
+            ConsensusMessageKind::PrePrepare(vec![]),
         );
-        let _ = consensus.handle_committing(1, &message, &mut ctx);
+        let _ = consensus.handle_committing(1, &message, &mut ctx, &shared!(manager));
+        let message = ConsensusMessage::new(
+            INSTANCE,
+            ctx.regency.current(),
+            ConsensusMessageKind::Prepare(signed.clone()),
+        );
+        let _ = consensus.handle_committing(1, &message, &mut ctx, &shared!(manager));
         assert!(consensus.commits.is_empty());
-        assert!(consensus.buffer.lanes.is_empty());
+        assert!(manager.buffer.lanes.is_empty());
     }
 
     #[tokio::test]
-    async fn finalize_decision_and_reset_state_upon_reaching_the_commit_quorum() {
+    async fn transition_from_committing_to_postcommitting_upon_reaching_the_commit_quorum() {
         const INSTANCE: ConsensusInstance = 1;
         let mut fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
-        let mut consensus = fixture.create_consensus();
+        let mut manager = fixture.consensus_manager();
         let digest = empty_digest(INSTANCE);
+
+        manager.propose(INSTANCE, vec![(0, 1)], fixture.ctx());
+        let consensus = manager.instances.get_mut(&INSTANCE).unwrap();
         consensus.phase = ProtoPhase::Committing;
-        consensus.current_digest = Some(digest);
-        consensus.current_instance = INSTANCE;
+        consensus.batch_digest = Some(digest);
 
         let replica_signers = fixture.replica_signers.clone();
-        let mut send_commit = |id, cons: &mut BafometConsensus<_>| {
+        let shared = shared!(manager);
+        let mut send_commit = |id, cons: &mut BafometConsensus| {
             let mut ctx = fixture.ctx();
             let signed = Signed::from_signer(digest, &replica_signers[id]).unwrap();
             let message = ConsensusMessage::new(
@@ -742,11 +800,11 @@ mod tests {
                 ctx.regency.current(),
                 ConsensusMessageKind::Commit(signed),
             );
-            cons.handle_committing(id, &message, &mut ctx)
+            cons.handle_committing(id, &message, &mut ctx, &shared)
         };
 
         let status_before_quorum =
-            (0..consensus.commit_quorum() - 1).map(|id| send_commit(id, &mut consensus)).last();
+            (0..shared.commit_quorum() - 1).map(|id| send_commit(id, consensus)).last();
         match status_before_quorum {
             Some(ConsensusStatus::Deciding) => {
                 assert!(matches!(consensus.phase, ProtoPhase::Committing));
@@ -755,20 +813,71 @@ mod tests {
         }
 
         let id = REPLICA_COUNT - 1;
-        match send_commit(id, &mut consensus) {
+        match send_commit(id, consensus) {
             ConsensusStatus::Decided(decision, commit_proof) => {
                 assert_eq!(*decision.instance(), INSTANCE);
-                assert_eq!(commit_proof.0.len(), consensus.commit_quorum());
-                assert!(matches!(consensus.phase, ProtoPhase::Init));
+                assert_eq!(commit_proof.0.len(), shared.commit_quorum());
+                assert!(matches!(consensus.phase, ProtoPhase::PostCommitting));
             }
             ConsensusStatus::Deciding => panic!("Should have reached a consensus"),
         }
     }
 
     #[tokio::test]
+    async fn do_not_transition_to_any_other_state_while_in_postcommitting() {
+        const INSTANCE: ConsensusInstance = 1;
+        const CLIENT_ID: NodeId = 0;
+        const OTHER: NodeId = 1;
+        let mut fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
+        let mut manager = fixture.consensus_manager();
+        let client_signer = fixture.client_signers[CLIENT_ID].clone();
+        manager.sender.expect_send().returning(|_, _| tokio::spawn(async { Ok(()) }));
+
+        manager.propose(INSTANCE, vec![(0, 1)], fixture.ctx());
+        let consensus = manager.instances.get_mut(&INSTANCE).unwrap();
+        consensus.phase = ProtoPhase::PostCommitting;
+        consensus.batch_digest = Some(empty_digest(INSTANCE));
+
+        let replica_signers = fixture.replica_signers.clone();
+        let mut ctx = fixture.ctx();
+        let signed_digest =
+            Signed::from_signer(empty_digest(INSTANCE), &replica_signers[OTHER]).unwrap();
+        let reg = ctx.regency.current();
+
+        let correct_request = Request::new(CLIENT_ID, 1, vec![]);
+        let signed_request = Signed::from_signer(correct_request, &client_signer).unwrap();
+
+        let preprepare = ConsensusMessage::new(
+            INSTANCE,
+            reg,
+            ConsensusMessageKind::PrePrepare(vec![signed_request]),
+        );
+        let prepare = ConsensusMessage::new(
+            INSTANCE,
+            reg,
+            ConsensusMessageKind::Prepare(signed_digest.clone()),
+        );
+        let commit = ConsensusMessage::new(
+            INSTANCE,
+            reg,
+            ConsensusMessageKind::Commit(signed_digest.clone()),
+        );
+
+        consensus.cached_prepare = Some(prepare.clone());
+        consensus.cached_commit = Some(commit.clone());
+
+        let _ = consensus.handle_postcommitting(OTHER, &preprepare, &mut ctx, &shared!(manager));
+        assert!(matches!(consensus.phase, ProtoPhase::PostCommitting));
+        let _ = consensus.handle_postcommitting(OTHER, &prepare, &mut ctx, &shared!(manager));
+        assert!(matches!(consensus.phase, ProtoPhase::PostCommitting));
+        let _ = consensus.handle_postcommitting(OTHER, &commit, &mut ctx, &shared!(manager));
+        assert!(matches!(consensus.phase, ProtoPhase::PostCommitting));
+    }
+
+    #[tokio::test]
     async fn proof_with_insufficient_commits_is_invalid() {
         let fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
-        let consensus = fixture.create_consensus();
+        let consensus = fixture.consensus_manager();
         let batch: Vec<RequestId> = Vec::default();
         let decision = Decision::new(batch, 1);
 
@@ -778,14 +887,14 @@ mod tests {
     #[tokio::test]
     async fn proof_with_unknown_replica_is_invalid() {
         let fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
-        let consensus = fixture.create_consensus();
+        let manager = fixture.consensus_manager();
         let instance: ConsensusInstance = 1;
         let batch: Vec<RequestId> = Vec::default();
         let digest = BatchDigest::from(&batch, instance).unwrap();
         let decision = Decision::new(batch, instance);
 
         let mut map = HashMap::default();
-        let quorum = consensus.commit_quorum();
+        let quorum = shared!(manager).commit_quorum();
         for id in 0..quorum {
             map.insert(
                 id as NodeId,
@@ -798,46 +907,46 @@ mod tests {
             Signed::from_signer(digest, &fixture.replica_signers[0]).unwrap(),
         );
 
-        assert!(consensus.verify_proof(&decision, &CommitProof(map)).is_err());
+        assert!(manager.verify_proof(&decision, &CommitProof(map)).is_err());
     }
 
     #[tokio::test]
     async fn proof_with_wrong_digest_is_invalid() {
         let fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
-        let consensus = fixture.create_consensus();
+        let manager = fixture.consensus_manager();
         let instance: ConsensusInstance = 1;
         let decision = Decision::new(Vec::<RequestId>::default(), instance);
         let wrong_digest = empty_digest(instance + 1);
 
         let mut map = HashMap::default();
-        for id in 0..consensus.commit_quorum() {
+        for id in 0..shared!(manager).commit_quorum() {
             map.insert(
                 id as NodeId,
                 Signed::from_signer(wrong_digest, &fixture.replica_signers[id]).unwrap(),
             );
         }
 
-        assert!(consensus.verify_proof(&decision, &CommitProof(map)).is_err());
+        assert!(manager.verify_proof(&decision, &CommitProof(map)).is_err());
     }
 
     #[tokio::test]
     async fn correct_proof_is_identified_as_valid() {
         let fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
-        let consensus = fixture.create_consensus();
+        let manager = fixture.consensus_manager();
         let instance: ConsensusInstance = 1;
         let batch: Vec<RequestId> = Vec::default();
         let digest = BatchDigest::from(&batch, instance).unwrap();
         let decision = Decision::new(batch, instance);
 
         let mut map = HashMap::default();
-        for id in 0..consensus.commit_quorum() {
+        for id in 0..shared!(manager).commit_quorum() {
             map.insert(
                 id as NodeId,
                 Signed::from_signer(digest, &fixture.replica_signers[id]).unwrap(),
             );
         }
 
-        assert!(consensus.verify_proof(&decision, &CommitProof(map)).is_ok());
+        assert!(manager.verify_proof(&decision, &CommitProof(map)).is_ok());
     }
 
     struct Fixture {
@@ -890,10 +999,10 @@ mod tests {
             ReplicaContext::new(&self.regency, &mut self.request_log, &self.state)
         }
 
-        fn create_consensus(&self) -> BafometConsensus<MockSender> {
+        fn consensus_manager(&self) -> ConsensusManager<MockSender> {
             let mut sender = MockSender::new();
             sender.expect_broadcast().returning(|_, _| vec![]);
-            BafometConsensus::new(
+            ConsensusManager::new(
                 sender,
                 self.replicas.clone(),
                 self.clients.clone(),

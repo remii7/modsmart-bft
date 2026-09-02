@@ -44,6 +44,7 @@ async fn faulty_leader_triggers_a_regency_change_with_3_correct_replicas() {
     // Spawning a faulty leader that prevents all replicas from reaching a consensus
     let mut state = MockState::new();
     state.expect_execute().return_once(Clone::clone);
+    state.expect_is_command_valid().return_const(true);
     let mut replica = fixture.create_replica(state, RoleType::RegencyChangeFaultyLeader);
     set.spawn(async move {
         replica.0.listen().await;
@@ -55,6 +56,7 @@ async fn faulty_leader_triggers_a_regency_change_with_3_correct_replicas() {
     for _ in 1..DEFAULT_REPLICA_COUNT {
         let mut state = MockState::new();
         state.expect_execute().return_once(Clone::clone);
+        state.expect_is_command_valid().return_const(true);
         let mut replica = fixture.create_replica(state, RoleType::RegencyChangeCorrectReplica);
         set.spawn(async move {
             replica.0.listen().await;
@@ -78,6 +80,7 @@ fn setup_correct_replicas_for_echo(correct: usize) -> (Fixture, JoinSet<()>) {
     for _ in 0..correct {
         let mut state = MockState::new();
         state.expect_execute().return_once(Clone::clone);
+        state.expect_is_command_valid().return_const(true);
         let mut replica = fixture.create_replica(state, RoleType::Echo);
         set.spawn(async move {
             replica.0.listen().await;
@@ -171,10 +174,10 @@ mod fixture {
 
         fn handle_message(
             &mut self, _: NodeId, proto: Self::Protocol, _: ReplicaContext<'_, Self::Proof>,
-        ) -> Vec<(Decision, Self::Proof)> {
+        ) -> Option<(Decision, Self::Proof)> {
             self.deciding = false;
             self.instance += 1;
-            vec![proto.0]
+            Some(proto.0)
         }
 
         fn propose(
