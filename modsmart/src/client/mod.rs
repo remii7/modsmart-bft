@@ -32,10 +32,16 @@ pub struct Client<S: PeerSender> {
 }
 
 impl<S: PeerSender> Client<S> {
-    /// Creates a new [`Client<S>`].
+    /// Creates a new [`Client`].
     ///
-    /// `peer` will be used to communicate with the set of trusted replicas (`replicas`) and to
-    /// listen for their replies. `config` needs to be built via a `ClientConfigBuilder` instance.
+    /// For the system to work correctly, all clients need to be provided with an identical set of
+    /// trusted replicas, and the given [`ClientConfig`] needs to carry a valid private key (which
+    /// must belong to the same pair as the public key associated with this client in the client
+    /// trusted set that's passed to all replicas).
+    ///
+    /// If [`QuicPeer`] is used as the implementation of [`PeerSender`], its private key and
+    /// certificates must correspond to, respectively, this client's private key and the
+    /// certificates of all trusted replicas and clients.
     pub fn new(
         replicas: Trusted, peer: (S, impl PeerReceiver + Send + 'static), config: ClientConfig,
     ) -> Self {

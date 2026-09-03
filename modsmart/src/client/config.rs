@@ -4,11 +4,13 @@ use network::crypto::signing::PrivateKey;
 
 use crate::common::NodeId;
 
+/// Contains ID and private key.
 pub struct ClientConfig {
     pub(super) id: NodeId,
     pub(super) private_key: PrivateKey,
 }
 
+/// Builder for [`ClientConfig`].
 #[derive(Default)]
 pub struct ClientConfigBuilder {
     id: Option<NodeId>,
@@ -22,6 +24,7 @@ pub enum ClientConfigError {
 }
 
 impl ClientConfigBuilder {
+    /// Creates a new `ClientConfigBuilder`.
     #[must_use]
     pub fn new() -> Self {
         Self { id: None, private_key: None }

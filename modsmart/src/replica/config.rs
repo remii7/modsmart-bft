@@ -8,6 +8,7 @@ use crate::{common::NodeId, replica::logs::RequestsById, request::RequestId};
 pub trait FairnessPredicate: FnMut(&RequestsById) -> Vec<RequestId> + Send {}
 impl<F> FairnessPredicate for F where F: FnMut(&RequestsById) -> Vec<RequestId> + Send {}
 
+/// Contains data such as ID, private key and fairness predicate implementation.
 pub struct ReplicaConfig {
     pub id: NodeId,
     pub private_key: PrivateKey,
@@ -16,6 +17,7 @@ pub struct ReplicaConfig {
     pub fairness_predicate: Box<dyn FairnessPredicate>,
 }
 
+/// Builder for [`ReplicaConfig`].
 #[derive(Default)]
 pub struct ReplicaConfigBuilder {
     id: Option<NodeId>,
@@ -53,30 +55,35 @@ impl ReplicaConfigBuilder {
         }
     }
 
+    /// Sets the replica ID.
     #[must_use]
     pub fn id(mut self, id: NodeId) -> ReplicaConfigBuilder {
         self.id = Some(id);
         self
     }
 
+    /// Sets the private key.
     #[must_use]
     pub fn private_key(mut self, key: PrivateKey) -> ReplicaConfigBuilder {
         self.private_key = Some(key);
         self
     }
 
+    /// Sets the duration of each request's timer (both first and second).
     #[must_use]
     pub fn request_timeout(mut self, duration: Duration) -> ReplicaConfigBuilder {
         self.request_timeout = duration;
         self
     }
 
+    /// Sets the buffer size for timed-out requests.
     #[must_use]
     pub fn timeout_buffer_size(mut self, size: usize) -> ReplicaConfigBuilder {
         self.timeout_buffer_size = size;
         self
     }
 
+    /// Sets the fairness predicate implementation.
     #[must_use]
     pub fn fairness_predicate(
         mut self, predicate: Box<dyn FairnessPredicate>,

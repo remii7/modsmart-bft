@@ -72,6 +72,15 @@ where
     C: VPConsensus,
 {
     /// Creates a new [`Replica`].
+    ///
+    /// For the system to work correctly, all replicas need to be provided with identical sets of
+    /// trusted replicas and clients and identical [`VPConsensus`] and [`State`] implementations.
+    /// The given [`ReplicaConfig`] needs to carry a valid private key (which must belong to the
+    /// same pair as the public key associated with this replica in the replica trusted set).
+    ///
+    /// If [`QuicPeer`] is used as the implementation of [`PeerSender`] and [`PeerReceiver`], its
+    /// private key and certificates must correspond to, respectively, this replica's private key
+    /// and the certificates of all trusted replicas and clients.
     pub fn new(
         replicas: Trusted, clients: Trusted, consensus: C, config: ReplicaConfig, state: S,
         peer: (PS, PR),
@@ -214,10 +223,13 @@ where
         }
 
         self.decision_log.insert((decision, proof));
-        // Calling VP-Propose as 'current_instance' may have changed
+        // Calling VP-Propose as there's no active consensus anymore and new requests may have
+        // arrived in the meantime.
         self.try_propose();
     }
 
+    /// Callback executed when the first timer associated with the given requests has elapsed.
+    /// Forwards the given requests to all replicas and starts a second timer for each of them.
     fn handle_first_timeouts(&mut self, timeouts: &mut Vec<RequestId>) {
         if timeouts.is_empty() {
             log::warn!("Called first timeouts handler with no timeouts to process.");
@@ -234,6 +246,8 @@ where
         timeouts.clear();
     }
 
+    /// Callback executed when the second timer associated with the given requests has elapsed.
+    /// Triggers a leader change.
     fn handle_second_timeouts(&mut self, timeouts: &mut Vec<RequestId>) {
         if timeouts.is_empty() {
             log::warn!("Called second timeouts handler with no timeouts to process.");
@@ -258,6 +272,7 @@ where
         log::info!("Beginning synchronization");
     }
 
+    /// Processes the given forwarded requests.
     fn handle_forwarded(&mut self, forwarded: Forwarded, sender: NodeId) {
         log::debug!("{} request(s) forwarded by r{}", forwarded.0.len(), sender);
         for request in forwarded.0 {
@@ -274,6 +289,7 @@ where
         }
     }
 
+    /// Processes a Stop message sent by a replica.
     fn handle_stop(&mut self, stop: Synchronization<C::Proof>, sender: NodeId) {
         match self.regency.try_gather_stop(stop, sender) {
             Err(RegencyError::OutOfSync(expected, got)) => {
@@ -325,6 +341,7 @@ where
         }
     }
 
+    /// Processes a StopData message sent by a replica.
     fn handle_stopdata(&mut self, stopdata: Synchronization<C::Proof>, sender: NodeId) {
         let predicate = |d: &Decision, p: &C::Proof| self.consensus.verify_proof(d, p).is_ok();
         let logs = match self.regency.try_gather_stopdata(stopdata, sender, predicate) {
@@ -350,6 +367,8 @@ where
         }
     }
 
+    /// Processes a Sync message sent by a replica and ends the synchronization phase if the given
+    /// message is valid.
     fn handle_sync(&mut self, sync: Synchronization<C::Proof>, sender: NodeId) {
         let predicate = |d: &Decision, p: &C::Proof| self.consensus.verify_proof(d, p).is_ok();
         let (mut largest_sync, _) = match self.regency.try_gather_sync(sync, sender, predicate) {
@@ -377,7 +396,6 @@ where
             LargestLog::Own => declog_highest_instance,
             LargestLog::Other(log) => log.highest_instance(),
         };
-
         // If the largest log happens to be `self.decision_log`, then there's no point in triggering
         // VP-Decide on its Decisions since all of them must have already been handled.
         if let LargestLog::Other(log) = largest {
@@ -394,11 +412,13 @@ where
         self.try_propose();
     }
 
+    /// Returns the address of the current leader.
     fn leader_addr(&self) -> NodeAddr {
         self.replicas.addr(self.regency.leader_id()).unwrap()
     }
 }
 
+/// Type of log selected at the end of a leader change.
 enum LargestLog<'a, P: DecisionProof> {
     Own,
     Other(&'a mut DecisionLog<P>),

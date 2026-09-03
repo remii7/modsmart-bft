@@ -37,6 +37,8 @@ enum State<TProof: DecisionProof> {
     RecvSync,
 }
 
+/// Transition event that occurs when processing synchronization messages. `Nil` means that no
+/// transition should be triggered yet.
 #[derive(Clone, Copy)]
 pub(crate) enum Event {
     Nil,
@@ -51,6 +53,7 @@ pub(crate) struct Buffer<P: DecisionProof> {
     lanes: HashMap<LaneType, RegLane<P>>,
 }
 
+/// Distinguishes between types of message sub-buffers.
 #[derive(Clone, Copy, Eq, PartialEq, Hash)]
 enum LaneType {
     Stop,
@@ -58,19 +61,25 @@ enum LaneType {
     Sync,
 }
 
+/// Message sub-buffer.
 #[derive(Default)]
 struct RegLane<P: DecisionProof> {
     map: HashMap<RegencyNumber, ByNode<Synchronization<P>>>,
 }
 
-pub(crate) enum StopQuorum {
-    NotReached,
-    Reached(StopQuorumThreshold, RequestsById),
+pub(crate) enum StopQuorumThreshold {
+    /// `f+1`
+    GreaterThanF,
+    /// `2f+1`
+    GreaterThan2F,
 }
 
-pub(crate) enum StopQuorumThreshold {
-    GreaterThanF,
-    GreaterThan2F,
+pub(crate) enum StopQuorum {
+    /// No Stop quorum reached
+    NotReached,
+    /// Carries the type of Stop threshold that was reached and what the paper calls `Tmp` (all
+    /// requests gathered across every Stop message received)
+    Reached(StopQuorumThreshold, RequestsById),
 }
 
 pub(crate) enum RegencyError {
@@ -81,8 +90,8 @@ pub(crate) enum RegencyError {
     WrongLeader,
 }
 
-// Only used for the return type of try_collect_stopdata because Clippy complains about the
-// complexity of the original type.
+/// Only used for the return type of try_collect_stopdata because Clippy complains about the
+/// complexity of the original type.
 pub(crate) type StopDataByReplica<P> = HashMap<NodeId, Signed<DecisionLog<P>>>;
 
 impl StopQuorumThreshold {

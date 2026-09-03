@@ -17,6 +17,7 @@ use crate::{
     state::State,
 };
 
+/// Signed requests identified by their IDs.
 pub type RequestsById = HashMap<RequestId, Signed<Request>>;
 
 /// Holds the `ToOrder` set of requests and keeps track of the last sequence number used by every
@@ -167,7 +168,7 @@ impl RequestLog {
     }
 }
 
-/// Container for [`Decision`] objects.
+/// Container for [`Decision`] values.
 #[derive(Default, Serialize, Deserialize, Clone)]
 #[serde(bound = "TProof: DeserializeOwned")]
 pub(crate) struct DecisionLog<TProof: DecisionProof> {
@@ -175,10 +176,15 @@ pub(crate) struct DecisionLog<TProof: DecisionProof> {
 }
 
 impl<TProof: DecisionProof> DecisionLog<TProof> {
+    /// Creates a new [`DecisionLog`].
     pub(crate) fn new() -> Self {
         Self { log: BTreeMap::default() }
     }
 
+    /// TODO This should probably error out or something if an existing decision is replaced.
+    ///
+    /// Inserts the given decision and proof into this log, and optionally returns the old value if
+    /// an entry with the same instance number exists.
     pub(crate) fn insert(&mut self, entry: (Decision, TProof)) -> Option<(Decision, TProof)> {
         let instance = *entry.0.instance();
         self.log.insert(instance, entry)
@@ -189,6 +195,7 @@ impl<TProof: DecisionProof> DecisionLog<TProof> {
         self.log
     }
 
+    /// Returns the number of entries stored in this log.
     pub(crate) fn len(&self) -> usize {
         self.log.len()
     }

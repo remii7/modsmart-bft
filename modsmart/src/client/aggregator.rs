@@ -8,18 +8,18 @@ use crate::{
     state::CommandResult,
 };
 
-type VotesByResult = HashMap<CommandResult, usize>;
-
 /// Keeps track of requests sent by the client and asynchronously gathers f+1 identical replies for
 /// each of them.
 pub(crate) struct Aggregator {
     tx_command: mpsc::UnboundedSender<AggregatorProtocol>,
 }
 
-pub(crate) enum AggregatorProtocol {
+enum AggregatorProtocol {
     Track(Sequence),
     Process(Reply),
 }
+
+type VotesByResult = HashMap<CommandResult, usize>;
 
 struct AggregatorActor {
     threshold: usize,
