@@ -151,11 +151,7 @@ where
     /// completed, it processes its decision.
     fn handle_consensus_message(&mut self, message: C::Protocol, from: NodeId) {
         if let Some((decision, proof)) = self.consensus.handle_message(from, message, ctx!(self)) {
-            if let Err(e) = self.consensus.verify_proof(&decision, &proof) {
-                log::warn!("{e}");
-            } else {
-                self.handle_decision((decision, proof));
-            }
+            self.handle_decision((decision, proof));
         }
     }
 
@@ -235,7 +231,7 @@ where
             log::warn!("Called first timeouts handler with no timeouts to process.");
             return;
         }
-        let to_forward = timeouts.iter().map(|id| self.requests.to_order()[id].clone()).collect();
+        let to_forward = self.requests.get_by_id(&timeouts);
         let Ok(msg) = serialize(&Forwarded(to_forward)) else {
             return;
         };

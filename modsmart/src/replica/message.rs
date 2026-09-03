@@ -43,13 +43,11 @@ impl<TProof: DecisionProof> From<Synchronization<TProof>>
     }
 }
 
-// TODO Replace the HashMap with a Vec
-#[allow(clippy::implicit_hasher)]
 impl<TProof: DecisionProof> From<Synchronization<TProof>>
-    for Option<(RegencyNumber, HashMap<NodeId, Signed<DecisionLog<TProof>>>)>
+    for Option<(RegencyNumber, Vec<(NodeId, Signed<DecisionLog<TProof>>)>)>
 {
     fn from(value: Synchronization<TProof>) -> Self {
         let Synchronization::Sync(reg_number, logs) = value else { return None };
-        Some((reg_number, logs))
+        Some((reg_number, logs.into_iter().collect()))
     }
 }
