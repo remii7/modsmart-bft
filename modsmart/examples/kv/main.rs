@@ -1,6 +1,7 @@
 mod app;
 mod client;
 mod config;
+mod faulty;
 mod model;
 mod service;
 mod terminal;

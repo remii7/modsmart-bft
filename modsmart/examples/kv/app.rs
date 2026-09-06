@@ -2,7 +2,7 @@ use std::{env::Args, error::Error, path::Path};
 
 use crate::{client::KVClient, config::SetupParams, service::KVBackend, terminal::start_cli};
 
-const USAGE: &str = "Usage: {client | replica} <id> <config-path> <privkey-path>";
+const USAGE: &str = "Usage: {client | replica | faulty-replica} <id> <config-path> <privkey-path>";
 
 pub async fn run(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
     env_logger::builder().filter_level(log::LevelFilter::Info).init();
@@ -17,7 +17,7 @@ pub async fn run(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
 
     match role.as_str() {
         "client" => start_cli(KVClient::new(setup, id)).await,
-        "replica" => KVBackend::new(setup, id).run().await,
+        r @ ("replica" | "faulty-replica") => KVBackend::new(setup, id, r).run().await,
         _ => return Err(USAGE.into()),
     }
 
