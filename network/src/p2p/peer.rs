@@ -35,6 +35,7 @@ pub trait PeerReceiver {
 
 /// Message received from a peer. Its contents are in a serialized format established by the
 /// application. The certificate uniquely identifies the sender.
+#[derive(Clone)]
 pub struct Message {
     pub data: Vec<u8>,
     pub source: CertificateDer<'static>,

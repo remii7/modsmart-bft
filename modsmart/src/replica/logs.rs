@@ -55,8 +55,8 @@ impl RequestLog {
     /// Returns the last sequence number used by the given client, or 0 if that client has not sent
     /// any requests yet.
     #[must_use]
-    pub fn last_sequence(&self, client: &NodeId) -> Sequence {
-        *self.last_sequence.get(client).unwrap_or(&0)
+    pub fn last_sequence(&self, client: NodeId) -> Sequence {
+        *self.last_sequence.get(&client).unwrap_or(&0)
     }
 
     /// Clones and returns a list of signed requests given their ids. Unknown ids are ignored.
@@ -171,7 +171,7 @@ impl RequestLog {
 /// Container for [`Decision`] values.
 #[derive(Default, Serialize, Deserialize, Clone)]
 #[serde(bound = "TProof: DeserializeOwned")]
-pub(crate) struct DecisionLog<TProof: DecisionProof> {
+pub struct DecisionLog<TProof: DecisionProof> {
     log: BTreeMap<ConsensusInstance, (Decision, TProof)>,
 }
 

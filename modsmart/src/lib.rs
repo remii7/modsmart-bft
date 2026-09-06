@@ -1,11 +1,9 @@
 pub mod client;
 pub mod common;
+pub mod consensus;
 pub mod replica;
 pub mod request;
 pub mod state;
-
-#[cfg(feature = "consensus")]
-pub mod consensus;
 
 mod buffer;
 

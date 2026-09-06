@@ -2,12 +2,20 @@
 //! Mod-SMaRT algorithm.
 
 pub mod config;
-pub mod logs;
 pub mod regency;
 pub mod vpconsensus;
 
-mod message;
 mod timeout;
+
+#[cfg(feature = "internals")]
+pub mod logs;
+#[cfg(not(feature = "internals"))]
+pub(crate) mod logs;
+
+#[cfg(feature = "internals")]
+pub mod message;
+#[cfg(not(feature = "internals"))]
+mod message;
 
 use std::mem;
 
@@ -231,7 +239,7 @@ where
             log::warn!("Called first timeouts handler with no timeouts to process.");
             return;
         }
-        let to_forward = self.requests.get_by_id(&timeouts);
+        let to_forward = self.requests.get_by_id(timeouts);
         let Ok(msg) = serialize(&Forwarded(to_forward)) else {
             return;
         };
@@ -302,7 +310,7 @@ where
                             return false;
                         };
                         key.verify(req_data, r.1.signature()).is_ok()
-                            && req_data.sequence() > self.requests.last_sequence(&req_data.client())
+                            && req_data.sequence() > self.requests.last_sequence(req_data.client())
                     })
                     .map(|r| (*r.0, r.1.clone()))
                     .collect();
@@ -337,7 +345,7 @@ where
         }
     }
 
-    /// Processes a StopData message sent by a replica.
+    /// Processes a `StopData` message sent by a replica.
     fn handle_stopdata(&mut self, stopdata: Synchronization<C::Proof>, sender: NodeId) {
         let predicate = |d: &Decision, p: &C::Proof| self.consensus.verify_proof(d, p).is_ok();
         let logs = match self.regency.try_gather_stopdata(stopdata, sender, predicate) {

@@ -14,12 +14,12 @@ use crate::{
 
 /// Mod-SMaRt message broadcast by a replica on a first timeout.
 #[derive(Serialize, Deserialize)]
-pub(crate) struct Forwarded(pub(crate) Vec<Signed<Request>>);
+pub struct Forwarded(pub Vec<Signed<Request>>);
 
 /// Mod-SMaRt messages sent among replicas during synchronization.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(bound = "TProof: DeserializeOwned")]
-pub(crate) enum Synchronization<TProof: DecisionProof> {
+pub enum Synchronization<TProof: DecisionProof> {
     Stop(RegencyNumber, RequestsById),
     StopData(RegencyNumber, Signed<DecisionLog<TProof>>),
     Sync(RegencyNumber, HashMap<NodeId, Signed<DecisionLog<TProof>>>),

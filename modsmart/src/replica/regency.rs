@@ -90,7 +90,7 @@ pub(crate) enum RegencyError {
     WrongLeader,
 }
 
-/// Only used for the return type of try_collect_stopdata because Clippy complains about the
+/// Only used for the return type of `try_collect_stopdata` because Clippy complains about the
 /// complexity of the original type.
 pub(crate) type StopDataByReplica<P> = HashMap<NodeId, Signed<DecisionLog<P>>>;
 
