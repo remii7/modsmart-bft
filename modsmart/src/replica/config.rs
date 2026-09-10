@@ -6,7 +6,7 @@ use crate::{common::NodeId, replica::logs::RequestsById, request::RequestId};
 
 /// Predicate used by replicas to select the next batch of requests when calling VP-Propose.
 pub trait FairnessPredicate: FnMut(&RequestsById) -> Vec<RequestId> + Send {}
-impl<F> FairnessPredicate for F where F: FnMut(&RequestsById) -> Vec<RequestId> + Send {}
+impl<F> FairnessPredicate for F where F: Fn(&RequestsById) -> Vec<RequestId> + Send {}
 
 /// Contains data such as ID, private key and fairness predicate implementation.
 pub struct ReplicaConfig {
