@@ -13,6 +13,8 @@
 //!
 //! Licensed under the Apache License, Version 2.0.
 
+pub mod factory;
+
 mod digest;
 mod message;
 
@@ -129,7 +131,7 @@ struct Buffer {
 impl<S: PeerSender> ConsensusManager<S> {
     /// Creates a new [`ConsensusManager`] with the given [`PeerSender`], sets of trusted replicas
     /// and clients, and private key for signing batch digests.
-    pub fn new(
+    pub(crate) fn new(
         sender: S, trusted_replicas: Trusted, trusted_clients: Trusted, key: PrivateKey,
     ) -> Self {
         Self {

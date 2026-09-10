@@ -115,7 +115,8 @@ mod fixture {
             Replica,
             config::{ReplicaConfig, ReplicaConfigBuilder},
             vpconsensus::{
-                Decision, ProtocolMessage, ReplicaContext, VPConsensus, test::MockProof,
+                Decision, ProtocolMessage, ReplicaContext, VPConsensus, VPConsensusFactory,
+                test::MockProof,
             },
         },
         request::RequestId,
@@ -364,7 +365,7 @@ mod fixture {
 
             let (sender, receiver) = peer.into();
             let cloned = sender.clone();
-            let consensus = MockConsensus::new(role, cloned, fixture.replica_addresses[id]);
+            let consensus = MockConsensusFactory::new(role, cloned, fixture.replica_addresses[id]);
 
             FixtureReplica(Replica::new(
                 trusted_replicas,
@@ -374,6 +375,24 @@ mod fixture {
                 state,
                 (sender, receiver),
             ))
+        }
+    }
+
+    struct MockConsensusFactory<S: PeerSender> {
+        role: RoleType,
+        sender: S,
+        own_address: NodeAddr,
+    }
+
+    impl<S: PeerSender> MockConsensusFactory<S> {
+        fn new(role: RoleType, sender: S, own_address: NodeAddr) -> Self {
+            Self { role, sender, own_address }
+        }
+    }
+
+    impl<S: PeerSender> VPConsensusFactory<MockConsensus<S>> for MockConsensusFactory<S> {
+        fn create(self, _: Trusted, _: Trusted, _: PrivateKey) -> MockConsensus<S> {
+            MockConsensus::new(self.role, self.sender, self.own_address)
         }
     }
 

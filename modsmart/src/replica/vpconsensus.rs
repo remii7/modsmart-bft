@@ -1,6 +1,9 @@
 use std::error::Error;
 
-use network::crypto::signing::{Signable, Signed};
+use network::{
+    crypto::signing::{PrivateKey, Signable, Signed},
+    trust::Trusted,
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
@@ -69,6 +72,15 @@ pub trait VPConsensus {
 pub struct Decision {
     value: Vec<RequestId>,
     instance: ConsensusInstance,
+}
+
+/// Factory for a specific [`VPConsensus`] implementation. Used by [`Replica`] to make sure that
+/// both itself and the consensus module share the same sets of trusted replicas and clients and
+/// the same private key for external validation.
+pub trait VPConsensusFactory<C: VPConsensus> {
+    /// Creates a new consensus module of type `C` with the given sets of trusted replicas and
+    /// clients and the given private key.
+    fn create(self, trusted_replicas: Trusted, trusted_clients: Trusted, key: PrivateKey) -> C;
 }
 
 impl<'a, P: DecisionProof> ReplicaContext<'a, P> {

@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use itertools::Itertools;
 use modsmart::consensus::ConsensusManager;
+use modsmart::consensus::factory::ConsensusFactory;
 use modsmart::replica::{
     Replica,
     config::{FairnessPredicate, ReplicaConfigBuilder},
@@ -53,18 +54,13 @@ impl KVBackend {
             .unwrap();
 
         let (sender, receiver) = peer.into();
-        let consensus = ConsensusManager::new(
-            sender.clone(),
-            params.trusted_replicas.clone(),
-            params.trusted_clients.clone(),
-            replica_config.private_key.clone(),
-        );
+        let consensus_factory = ConsensusFactory::new(sender.clone());
 
         let replica = match replica_type {
             "replica" => ReplicaType::Correct(Replica::new(
                 params.trusted_replicas,
                 params.trusted_clients,
-                consensus,
+                consensus_factory,
                 replica_config,
                 StateWrapper::new(),
                 (sender, receiver),

@@ -35,7 +35,7 @@ use crate::{
         message::{Forwarded, Synchronization},
         regency::{Regency, RegencyError, StopQuorum, StopQuorumThreshold},
         timeout::TimeoutManager,
-        vpconsensus::{Decision, DecisionProof, ReplicaContext, VPConsensus},
+        vpconsensus::{Decision, DecisionProof, ReplicaContext, VPConsensus, VPConsensusFactory},
     },
     request::{Reply, Request, RequestId},
     state::State,
@@ -81,19 +81,20 @@ where
 {
     /// Creates a new [`Replica`].
     ///
-    /// For the system to work correctly, all replicas need to be provided with identical sets of
-    /// trusted replicas and clients and identical [`VPConsensus`] and [`State`] implementations.
-    /// The given [`ReplicaConfig`] needs to carry a valid private key (which must belong to the
-    /// same pair as the public key associated with this replica in the replica trusted set).
-    ///
-    /// If [`QuicPeer`] is used as the implementation of [`PeerSender`] and [`PeerReceiver`], its
-    /// private key and certificates must correspond to, respectively, this replica's private key
-    /// and the certificates of all trusted replicas and clients.
+    /// For the system to work correctly, all replicas must be provided with identical sets of
+    /// trusted replicas and clients and identical [`VPConsensusFactory`] and [`State`]
+    /// implementations.
+    /// The given [`ReplicaConfig`] needs to carry a valid private key, which must belong to the
+    /// same pair as the public key associated with this replica in the replica trusted set. This
+    /// key will be used to sign specific messages for which the "external validity" property
+    /// described in the paper needs to hold.
     pub fn new(
-        replicas: Trusted, clients: Trusted, consensus: C, config: ReplicaConfig, state: S,
-        peer: (PS, PR),
+        replicas: Trusted, clients: Trusted, consensus_factory: impl VPConsensusFactory<C>,
+        config: ReplicaConfig, state: S, peer: (PS, PR),
     ) -> Self {
         let regency = Regency::new(config.id, replicas.addresses().len());
+        let consensus =
+            consensus_factory.create(replicas.clone(), clients.clone(), config.private_key.clone());
         let timer = TimeoutManager::new(config.timeout_buffer_size, config.request_timeout);
         let (sender, receiver) = peer;
         Self {
@@ -471,7 +472,7 @@ mod tests {
             logs::DecisionLog,
             message::Forwarded,
             vpconsensus::{
-                Decision, MockVPConsensus,
+                Decision, MockVPConsensus, VPConsensusFactory,
                 test::{MockProof, MockVPProtocol},
             },
         },
@@ -1224,7 +1225,7 @@ mod tests {
                 replica: Replica::new(
                     trusted_replicas,
                     Trusted::new(client_info),
-                    MockVPConsensus::new(),
+                    MockConsensusFactory {},
                     config,
                     MockState::new(),
                     (MockSender::new(), MockReceiver::new()),
@@ -1243,6 +1244,14 @@ mod tests {
             });
             self.replica.consensus.expect_is_deciding().return_const(false);
             self
+        }
+    }
+
+    struct MockConsensusFactory {}
+
+    impl VPConsensusFactory<MockVPConsensus> for MockConsensusFactory {
+        fn create(self, _: Trusted, _: Trusted, _: PrivateKey) -> MockVPConsensus {
+            MockVPConsensus::new()
         }
     }
 
