@@ -20,14 +20,7 @@ struct ConfigVec<T: Serialize + DeserializeOwned> {
 }
 
 #[derive(Serialize, Deserialize)]
-struct ReplicaConfigFileUnit {
-    address: String,
-    port: usize,
-    hostname: String,
-}
-
-#[derive(Serialize, Deserialize)]
-struct ClientConfigFileUnit {
+struct ConfigFileUnit {
     address: String,
     port: usize,
     hostname: String,
@@ -40,57 +33,68 @@ pub(crate) struct SetupParams {
     pub hostname_map: HashMap<NodeAddr, String>,
 }
 
-impl SetupParams {
-    pub fn read(config_path: &Path, privkey: &Path) -> Result<Self, Box<dyn Error + Send + Sync>> {
-        let private_key = read_private_key(privkey)?;
-        let replica_pubkeys = read_all(&config_path.join(REPLICA_PUBLIC_DIR), read_public_key)?;
-        let replica_certs = read_all(&config_path.join(REPLICA_PUBLIC_DIR), read_certificate)?;
-        let client_pubkeys = read_all(&config_path.join(CLIENT_PUBLIC_DIR), read_public_key)?;
-        let client_certs = read_all(&config_path.join(CLIENT_PUBLIC_DIR), read_certificate)?;
+struct IntermediateData {
+    trusted: Trusted,
+    units: ConfigVec<ConfigFileUnit>,
+    addrs: Vec<NodeAddr>,
+}
 
-        let replicas: ConfigVec<ReplicaConfigFileUnit> =
-            toml::from_str(&fs::read_to_string(config_path.join(REPLICA_CONFIG_FILE))?)?;
-        let clients: ConfigVec<ClientConfigFileUnit> =
-            toml::from_str(&fs::read_to_string(config_path.join(CLIENT_CONFIG_FILE))?)?;
-        if clients.list.len() != client_certs.len() || clients.list.len() != client_pubkeys.len() {
-            return Err("# of clients declared in config file != # of available certs/keys".into());
-        }
-        if replicas.list.len() != replica_certs.len()
-            || replicas.list.len() != replica_pubkeys.len()
-        {
-            return Err("# of replicas declared in config file != # of available certs/keys".into());
+impl IntermediateData {
+    fn get(
+        config_path: &Path, public_dir: &str, config_file: &str,
+    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        let pubkeys = read_all(&config_path.join(public_dir), read_public_key)?;
+        let certs = read_all(&config_path.join(public_dir), read_certificate)?;
+
+        let units: ConfigVec<ConfigFileUnit> =
+            toml::from_str(&fs::read_to_string(config_path.join(config_file))?)?;
+        if units.list.len() != certs.len() || units.list.len() != pubkeys.len() {
+            let e = format!(
+                "# of nodes declared in config file {config_file} != # of available certs/keys"
+            );
+            return Err(e.into());
         }
 
-        let replica_addrs: Vec<NodeAddr> = replicas
+        let addrs: Vec<NodeAddr> = units
             .list
             .iter()
             .map(|r| format!("{}:{}", r.address, r.port).parse().unwrap())
             .collect();
-        let client_addrs: Vec<NodeAddr> = clients
-            .list
-            .iter()
-            .map(|c| format!("{}:{}", c.address, c.port).parse().unwrap())
-            .collect();
-        let trusted_replicas =
-            Trusted::from_split(replica_addrs.clone(), replica_pubkeys, replica_certs);
-        let trusted_clients =
-            Trusted::from_split(client_addrs.clone(), client_pubkeys, client_certs);
+
+        let trusted = Trusted::from_split(addrs.clone(), pubkeys, certs);
+        Ok(Self { trusted, units, addrs })
+    }
+}
+
+impl SetupParams {
+    pub fn read(config_path: &Path, privkey: &Path) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        let private_key = read_private_key(privkey)?;
+
+        let replicas = IntermediateData::get(config_path, REPLICA_PUBLIC_DIR, REPLICA_CONFIG_FILE)?;
+        let clients = IntermediateData::get(config_path, CLIENT_PUBLIC_DIR, CLIENT_CONFIG_FILE)?;
 
         let hostname_map: HashMap<NodeAddr, String> = replicas
+            .units
             .list
             .iter()
             .enumerate()
-            .map(|(idx, r)| (replica_addrs[idx], r.hostname.clone()))
+            .map(|(idx, r)| (replicas.addrs[idx], r.hostname.clone()))
             .chain(
                 clients
+                    .units
                     .list
                     .iter()
                     .enumerate()
-                    .map(|(idx, c)| (client_addrs[idx], c.hostname.clone())),
+                    .map(|(idx, c)| (clients.addrs[idx], c.hostname.clone())),
             )
             .collect();
 
-        Ok(Self { private_key, trusted_replicas, trusted_clients, hostname_map })
+        Ok(Self {
+            private_key,
+            trusted_replicas: replicas.trusted,
+            trusted_clients: clients.trusted,
+            hostname_map,
+        })
     }
 }
 

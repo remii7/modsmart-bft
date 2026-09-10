@@ -45,7 +45,7 @@ impl KVBackend {
         )
         .expect("Failed to create peer");
 
-        let replica_config = ReplicaConfigBuilder::new()
+        let config = ReplicaConfigBuilder::new()
             .id(id)
             .private_key(params.private_key)
             .trusted_replicas(params.trusted_replicas)
@@ -58,20 +58,18 @@ impl KVBackend {
         let (sender, receiver) = peer.into();
         let consensus_factory = ConsensusFactory::new(sender.clone());
 
-        let replica = match replica_type {
+        let stub = match replica_type {
             "replica" => ReplicaType::Correct(Replica::new(
                 consensus_factory,
-                replica_config,
+                config,
                 StateWrapper::new(),
                 (sender, receiver),
             )),
-            "faulty-replica" => {
-                ReplicaType::Faulty(FaultyReplica::new(replica_config, (sender, receiver)))
-            }
+            "faulty-replica" => ReplicaType::Faulty(FaultyReplica::new(config, (sender, receiver))),
             _ => panic!("Unexpected replica type"),
         };
 
-        Self { stub: replica }
+        Self { stub }
     }
 
     pub async fn run(self) {

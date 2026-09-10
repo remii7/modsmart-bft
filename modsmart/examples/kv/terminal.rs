@@ -12,13 +12,13 @@ pub async fn start_cli(mut client: KVClient) {
         let elems: Vec<_> = buffer.trim().splitn(3, ' ').collect();
         let result = match elems.as_slice() {
             ["put", key, value] => client.put(key, value).await.map(|()| "Done".to_string()),
-            ["get", key] => client.get(key).await.map(|v| format!("{v:?}")),
+            ["get", key] => client.get(key).await,
             ["del", key] => client.del(key).await.map(|()| "Done".to_string()),
             _ => Ok(COMMANDS.to_string()),
         };
         match result {
-            Ok(msg) => println!("{msg}"),
-            Err(e) => println!("Error: {e}"),
+            Ok(msg) => println!("-> {msg}"),
+            Err(e) => println!("-> {e}"),
         }
         buffer.clear();
     }
