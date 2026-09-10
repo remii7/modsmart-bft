@@ -1,6 +1,6 @@
 use std::{error::Error, fmt::Display, time::Duration};
 
-use network::crypto::signing::PrivateKey;
+use network::{crypto::signing::PrivateKey, trust::Trusted};
 
 use crate::{common::NodeId, replica::logs::RequestsById, request::RequestId};
 
@@ -12,6 +12,8 @@ impl<F> FairnessPredicate for F where F: Fn(&RequestsById) -> Vec<RequestId> + S
 pub struct ReplicaConfig {
     pub id: NodeId,
     pub private_key: PrivateKey,
+    pub replicas: Trusted,
+    pub clients: Trusted,
     pub request_timeout: Duration,
     pub timeout_buffer_size: usize,
     pub fairness_predicate: Box<dyn FairnessPredicate>,
@@ -22,6 +24,8 @@ pub struct ReplicaConfig {
 pub struct ReplicaConfigBuilder {
     id: Option<NodeId>,
     private_key: Option<PrivateKey>,
+    replicas: Option<Trusted>,
+    clients: Option<Trusted>,
     request_timeout: Duration,
     timeout_buffer_size: usize,
     fairness_predicate: Option<Box<dyn FairnessPredicate>>,
@@ -32,12 +36,15 @@ pub enum ReplicaConfigError {
     IdMissing,
     PrivateKeyMissing,
     PredicateMissing,
+    ReplicasMissing,
+    ClientsMissing,
 }
 
 impl ReplicaConfigBuilder {
     /// Creates a new [`ReplicaConfigBuilder`] for constructing [`ReplicaConfig`] values.
     ///
-    /// Id, private key and fairness predicate must be provided manually.
+    /// Id, private key, trusted replicas and clients, and fairness predicate must be provided
+    /// manually.
     /// Default values:
     /// - `request_timeout` (500 ms)
     /// - `timeout_buffer_size` (256)
@@ -49,6 +56,8 @@ impl ReplicaConfigBuilder {
         Self {
             id: None,
             private_key: None,
+            clients: None,
+            replicas: None,
             request_timeout: REQUEST_TIMEOUT,
             timeout_buffer_size: TIMEOUT_BUFFER_SIZE,
             fairness_predicate: None,
@@ -66,6 +75,20 @@ impl ReplicaConfigBuilder {
     #[must_use]
     pub fn private_key(mut self, key: PrivateKey) -> ReplicaConfigBuilder {
         self.private_key = Some(key);
+        self
+    }
+
+    /// Sets the trusted replicas.
+    #[must_use]
+    pub fn trusted_replicas(mut self, replicas: Trusted) -> ReplicaConfigBuilder {
+        self.replicas = Some(replicas);
+        self
+    }
+
+    /// Sets the trusted clients.
+    #[must_use]
+    pub fn trusted_clients(mut self, clients: Trusted) -> ReplicaConfigBuilder {
+        self.clients = Some(clients);
         self
     }
 
@@ -105,12 +128,20 @@ impl ReplicaConfigBuilder {
         let Some(private_key) = self.private_key else {
             return Err(ReplicaConfigError::PrivateKeyMissing);
         };
+        let Some(trusted_replicas) = self.replicas else {
+            return Err(ReplicaConfigError::ReplicasMissing);
+        };
+        let Some(trusted_clients) = self.clients else {
+            return Err(ReplicaConfigError::ClientsMissing);
+        };
         let Some(predicate) = self.fairness_predicate else {
             return Err(ReplicaConfigError::PredicateMissing);
         };
         Ok(ReplicaConfig {
             id,
             private_key,
+            replicas: trusted_replicas,
+            clients: trusted_clients,
             request_timeout: self.request_timeout,
             timeout_buffer_size: self.timeout_buffer_size,
             fairness_predicate: predicate,
@@ -124,6 +155,8 @@ impl Display for ReplicaConfigError {
         match self {
             ReplicaConfigError::IdMissing => write!(f, "Replica ID not set"),
             ReplicaConfigError::PrivateKeyMissing => write!(f, "Private key not set"),
+            ReplicaConfigError::ReplicasMissing => write!(f, "Trusted replicas not set"),
+            ReplicaConfigError::ClientsMissing => write!(f, "Trusted clients not set"),
             ReplicaConfigError::PredicateMissing => write!(f, "Fairness predicate not set"),
         }
     }

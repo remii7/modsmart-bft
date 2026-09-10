@@ -366,15 +366,14 @@ mod fixture {
             let (sender, receiver) = peer.into();
             let cloned = sender.clone();
             let consensus = MockConsensusFactory::new(role, cloned, fixture.replica_addresses[id]);
-
-            FixtureReplica(Replica::new(
+            let config = default_replica_config(
+                id,
+                fixture.replica_keys[id].0.clone(),
                 trusted_replicas,
                 trusted_client,
-                consensus,
-                default_replica_config(id, fixture.replica_keys[id].0.clone()),
-                state,
-                (sender, receiver),
-            ))
+            );
+
+            FixtureReplica(Replica::new(consensus, config, state, (sender, receiver)))
         }
     }
 
@@ -396,10 +395,14 @@ mod fixture {
         }
     }
 
-    fn default_replica_config(id: NodeId, private_key: PrivateKey) -> ReplicaConfig {
+    fn default_replica_config(
+        id: NodeId, private_key: PrivateKey, replicas: Trusted, clients: Trusted,
+    ) -> ReplicaConfig {
         ReplicaConfigBuilder::new()
             .id(id)
             .private_key(private_key)
+            .trusted_replicas(replicas)
+            .trusted_clients(clients)
             .request_timeout(DEFAULT_REQUEST_TIMEOUT)
             .timeout_buffer_size(DEFAULT_TIMEOUT_BUFFER_SIZE)
             .fairness_predicate(mock_fair(DEFAULT_FAIRNESS_BUF_SIZE))

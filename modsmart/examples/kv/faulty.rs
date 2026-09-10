@@ -11,7 +11,6 @@ use modsmart::{
     signing::Signed,
     state::CommandResult,
 };
-use network::trust::Trusted;
 use serde_wrapper::{deserialize_no_log, serialize};
 
 use bytes::Bytes;
@@ -33,8 +32,6 @@ where
     PR: PeerReceiver,
     C: VPConsensus,
 {
-    replicas: Trusted,
-    clients: Trusted,
     config: ReplicaConfig,
     sender: PS,
     receiver: PR,
@@ -50,11 +47,9 @@ where
     PR: PeerReceiver,
     C: VPConsensus,
 {
-    pub fn new(replicas: Trusted, clients: Trusted, config: ReplicaConfig, peer: (PS, PR)) -> Self {
+    pub fn new(config: ReplicaConfig, peer: (PS, PR)) -> Self {
         let (sender, receiver) = peer;
         Self {
-            replicas,
-            clients,
             config,
             sender,
             receiver,
@@ -80,7 +75,7 @@ where
                         self.forge_reply(request);
                         continue;
                     }
-                    if let Some(id) = self.replicas.id_by_cert(&msg.source)
+                    if let Some(id) = self.config.replicas.id_by_cert(&msg.source)
                         && id != self.config.id
                     {
                         self.store_last_regency_number(&msg);
@@ -104,7 +99,7 @@ where
         }
         let msg = self.to_be_replayed[self.rand.random_range(..self.to_be_replayed.len())].clone();
         log::info!("Replaying captured message");
-        self.sender.broadcast(self.replicas.addresses(), Bytes::from(msg.data));
+        self.sender.broadcast(self.config.replicas.addresses(), Bytes::from(msg.data));
     }
 
     fn forge_sync_message(&mut self) {
@@ -119,7 +114,7 @@ where
         };
         if let Ok(msg) = serialize(&message) {
             log::info!("Forging synchronization message");
-            self.sender.broadcast(self.replicas.addresses(), Bytes::from(msg));
+            self.sender.broadcast(self.config.replicas.addresses(), Bytes::from(msg));
         }
     }
 
@@ -127,9 +122,9 @@ where
         let reply = Reply::new(self.config.id, request.data().sequence(), CommandResult::default());
         let signed = Signed::from_signer(reply, &self.config.private_key).unwrap();
         if let Ok(msg) = serialize(&signed) {
-            let Some(client_addr) = self.clients.addr(request.data().client()) else { return };
+            let Some(client) = self.config.clients.addr(request.data().client()) else { return };
             log::info!("Forging reply for request {:?}", request.data().id());
-            self.sender.send(client_addr, Bytes::from(msg));
+            self.sender.send(client, Bytes::from(msg));
         }
     }
 

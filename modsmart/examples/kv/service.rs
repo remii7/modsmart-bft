@@ -48,6 +48,8 @@ impl KVBackend {
         let replica_config = ReplicaConfigBuilder::new()
             .id(id)
             .private_key(params.private_key)
+            .trusted_replicas(params.trusted_replicas)
+            .trusted_clients(params.trusted_clients)
             .fairness_predicate(uniform(MAX_BATCH))
             .request_timeout(Duration::from_millis(600))
             .build()
@@ -58,19 +60,14 @@ impl KVBackend {
 
         let replica = match replica_type {
             "replica" => ReplicaType::Correct(Replica::new(
-                params.trusted_replicas,
-                params.trusted_clients,
                 consensus_factory,
                 replica_config,
                 StateWrapper::new(),
                 (sender, receiver),
             )),
-            "faulty-replica" => ReplicaType::Faulty(FaultyReplica::new(
-                params.trusted_replicas,
-                params.trusted_clients,
-                replica_config,
-                (sender, receiver),
-            )),
+            "faulty-replica" => {
+                ReplicaType::Faulty(FaultyReplica::new(replica_config, (sender, receiver)))
+            }
             _ => panic!("Unexpected replica type"),
         };
 

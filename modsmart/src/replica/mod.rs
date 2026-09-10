@@ -24,7 +24,6 @@ use bytes::Bytes;
 use network::{
     crypto::signing::{Signed, Verifier},
     p2p::peer::{PeerReceiver, PeerSender},
-    trust::Trusted,
 };
 use serde_wrapper::{deserialize_no_log, serialize};
 
@@ -59,8 +58,6 @@ where
     PR: PeerReceiver,
     C: VPConsensus,
 {
-    replicas: Trusted,
-    clients: Trusted,
     consensus: C,
     config: ReplicaConfig,
     state: S,
@@ -84,26 +81,27 @@ where
     /// Creates a new [`Replica`].
     ///
     /// For the system to work correctly, all replicas must be provided with identical sets of
-    /// trusted replicas and clients and identical [`VPConsensusFactory`] and [`State`]
-    /// implementations.
-    /// The given [`ReplicaConfig`] needs to carry a valid private key, which must belong to the
-    /// same pair as the public key associated with this replica in the replica trusted set. This
-    /// key will be used to sign specific messages for which the "external validity" property
-    /// described in the paper needs to hold.
+    /// trusted replicas and clients via [`ReplicaConfig`] and identical [`VPConsensusFactory`] and
+    /// [`State`] implementations.
+    /// `ReplicaConfig` also needs to carry a valid private key, which must belong to the same pair
+    /// as this replica's public key in the replica trusted set. This key will be used to sign
+    /// specific messages for which the "external validity" property described in the paper needs
+    /// to hold.
     pub fn new(
-        replicas: Trusted, clients: Trusted, consensus_factory: impl VPConsensusFactory<C>,
-        config: ReplicaConfig, state: S, peer: (PS, PR),
+        consensus_factory: impl VPConsensusFactory<C>, config: ReplicaConfig, state: S,
+        peer: (PS, PR),
     ) -> Self {
-        let regency = Regency::new(config.id, replicas.addresses().len());
-        let consensus =
-            consensus_factory.create(replicas.clone(), clients.clone(), config.private_key.clone());
+        let regency = Regency::new(config.id, config.replicas.addresses().len());
+        let consensus = consensus_factory.create(
+            config.replicas.clone(),
+            config.clients.clone(),
+            config.private_key.clone(),
+        );
         let timer = TimeoutManager::new(config.timeout_buffer_size, config.request_timeout);
         let (sender, receiver) = peer;
         Self {
-            replicas,
-            clients,
-            config,
             consensus,
+            config,
             state,
             sender,
             receiver,
@@ -142,7 +140,7 @@ where
                         continue;
                     }
 
-                    let Some(id) = self.replicas.id_by_cert(&msg.source) else {
+                    let Some(id) = self.config.replicas.id_by_cert(&msg.source) else {
                         continue;
                     };
 
@@ -169,7 +167,7 @@ where
     /// Implementation of `RequestReceived` from algorithm 2, line 20.
     fn handle_request(&mut self, request: Signed<Request>) {
         let request_id = *request.data().id();
-        if let Err(e) = self.requests.try_add(request, &self.clients, &self.state) {
+        if let Err(e) = self.requests.try_add(request, &self.config.clients, &self.state) {
             log::debug!("{e}");
             return;
         }
@@ -214,7 +212,7 @@ where
                 log::error!("Decided request {request_id:?} not found in request log!");
                 continue;
             };
-            let Some(client_addr) = self.clients.addr(request.data().client()) else {
+            let Some(client_addr) = self.config.clients.addr(request.data().client()) else {
                 log::error!("Unknown client ID in decision!");
                 continue;
             };
@@ -246,7 +244,7 @@ where
         let Ok(msg) = serialize(&Forwarded(to_forward)) else {
             return;
         };
-        self.sender.broadcast(self.replicas.addresses(), Bytes::from(msg));
+        self.sender.broadcast(self.config.replicas.addresses(), Bytes::from(msg));
         for id in timeouts.iter() {
             self.timer.start_second(*id);
         }
@@ -274,7 +272,7 @@ where
         self.timer.cancel_all(self.requests.ids());
         let stop_message = Synchronization::<C::Proof>::Stop(self.regency.next(), timed_out);
         if let Ok(stop_message) = serialize(&stop_message) {
-            self.sender.broadcast(self.replicas.addresses(), Bytes::from(stop_message));
+            self.sender.broadcast(self.config.replicas.addresses(), Bytes::from(stop_message));
         }
         log::info!("Beginning synchronization");
     }
@@ -309,7 +307,7 @@ where
                     .iter()
                     .filter(|&r| {
                         let req_data = r.1.data();
-                        let Some(key) = self.clients.public_key(req_data.client()) else {
+                        let Some(key) = self.config.clients.public_key(req_data.client()) else {
                             return false;
                         };
                         key.verify(req_data, r.1.signature()).is_ok()
@@ -370,7 +368,7 @@ where
         };
         let sync_msg = Synchronization::Sync(self.regency.current(), logs);
         if let Ok(sync_msg) = serialize(&sync_msg) {
-            self.sender.broadcast(self.replicas.addresses(), Bytes::from(sync_msg));
+            self.sender.broadcast(self.config.replicas.addresses(), Bytes::from(sync_msg));
         }
     }
 
@@ -421,7 +419,7 @@ where
 
     /// Returns the address of the current leader.
     fn leader_addr(&self) -> NodeAddr {
-        self.replicas.addr(self.regency.leader_id()).unwrap()
+        self.config.replicas.addr(self.regency.leader_id()).unwrap()
     }
 }
 
@@ -904,6 +902,8 @@ mod tests {
             .private_key(private_key)
             .request_timeout(REQUEST_TIMEOUT)
             .fairness_predicate(mock_fair(DEFAULT_FAIRNESS_BUF_SIZE))
+            .trusted_replicas(Trusted::new(vec![]))
+            .trusted_clients(Trusted::new(vec![]))
             .build()
             .unwrap();
         let mut fixture =
@@ -952,6 +952,8 @@ mod tests {
             .private_key(private_key)
             .request_timeout(REQUEST_TIMEOUT)
             .fairness_predicate(mock_fair(DEFAULT_FAIRNESS_BUF_SIZE))
+            .trusted_replicas(Trusted::new(vec![]))
+            .trusted_clients(Trusted::new(vec![]))
             .build()
             .unwrap();
         let mut fixture =
@@ -1019,6 +1021,8 @@ mod tests {
             .private_key(private_key)
             .request_timeout(REQUEST_TIMEOUT)
             .fairness_predicate(mock_fair(DEFAULT_FAIRNESS_BUF_SIZE))
+            .trusted_replicas(Trusted::new(vec![]))
+            .trusted_clients(Trusted::new(vec![]))
             .build()
             .unwrap();
         let mut fixture = Fixture::new(REPLICA_ID_COUNT, config, public_key);
@@ -1090,6 +1094,8 @@ mod tests {
             .id(0)
             .private_key(private_key)
             .fairness_predicate(mock_fair(0))
+            .trusted_replicas(Trusted::new(vec![]))
+            .trusted_clients(Trusted::new(vec![]))
             .build()
             .unwrap();
         let mut fixture =
@@ -1121,6 +1127,8 @@ mod tests {
             .private_key(private_key)
             .request_timeout(REQUEST_TIMEOUT)
             .fairness_predicate(mock_fair(DEFAULT_FAIRNESS_BUF_SIZE))
+            .trusted_replicas(Trusted::new(vec![]))
+            .trusted_clients(Trusted::new(vec![]))
             .build()
             .unwrap();
         let mut fixture =
@@ -1199,7 +1207,7 @@ mod tests {
     }
 
     impl Fixture {
-        fn new(replica_count: usize, config: ReplicaConfig, public_key: PublicKey) -> Self {
+        fn new(replica_count: usize, mut config: ReplicaConfig, public_key: PublicKey) -> Self {
             let _ =
                 env_logger::builder().filter_level(log::LevelFilter::Info).is_test(true).try_init();
 
@@ -1219,14 +1227,14 @@ mod tests {
             let client_keypair = [generate_key_pair()];
             let client_keys = generate_private_public_keys(&client_keypair).remove(0);
             let client_cert = self_signed_cert(&client_keypair[0], HOSTNAME);
-            let client_info = vec![(CLIENT_ADDR, client_keys.1, client_cert.clone())];
 
             let trusted_replicas = Trusted::new(replica_infos.clone());
+            let client_info = vec![(CLIENT_ADDR, client_keys.1, client_cert.clone())];
+            config.replicas = trusted_replicas;
+            config.clients = Trusted::new(client_info);
 
             Fixture {
                 replica: Replica::new(
-                    trusted_replicas,
-                    Trusted::new(client_info),
                     MockConsensusFactory {},
                     config,
                     MockState::new(),
@@ -1264,6 +1272,9 @@ mod tests {
             .request_timeout(DEFAULT_REQUEST_TIMEOUT)
             .timeout_buffer_size(DEFAULT_TIMEOUT_BUFFER_SIZE)
             .fairness_predicate(mock_fair(DEFAULT_FAIRNESS_BUF_SIZE))
+            // Will be overwritten in FixtureReplica's constructor
+            .trusted_replicas(Trusted::new(vec![]))
+            .trusted_clients(Trusted::new(vec![]))
             .build()
             .unwrap()
     }
