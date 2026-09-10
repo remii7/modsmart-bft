@@ -3,10 +3,7 @@ use std::error::Error;
 use crate::{
     common::{ConsensusInstance, NodeId, RegencyNumber},
     consensus::{CommitProof, ConsensusContext, digest::BatchDigest},
-    replica::{
-        logs::BatchUpdate,
-        vpconsensus::{ProtocolMessage, ReplicaContext},
-    },
+    replica::{context::ReplicaContext, logs::BatchUpdate, vpconsensus::ProtocolMessage},
     request::Request,
     signing::Signed,
 };

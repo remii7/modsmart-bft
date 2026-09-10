@@ -8,9 +8,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
     common::{ConsensusInstance, NodeId},
-    replica::{logs::RequestLog, regency::Regency},
+    replica::context::ReplicaContext,
     request::RequestId,
-    state::State,
 };
 
 #[cfg(test)]
@@ -20,13 +19,6 @@ use mockall::automock;
 pub trait ProtocolMessage: Serialize + DeserializeOwned {}
 /// Cryptographic proof associated with a [`Decision`] made by the consensus protocol.
 pub trait DecisionProof: Serialize + DeserializeOwned + Clone + Default {}
-
-/// Wrapper for data that represents part of the current state of this replica.
-pub struct ReplicaContext<'a, P: DecisionProof> {
-    pub regency: &'a Regency<P>,
-    pub requests: &'a mut RequestLog,
-    pub state: &'a dyn State,
-}
 
 /// VP-Consensus primitives from the paper.
 #[cfg_attr(test, automock(type Protocol=test::MockVPProtocol; type Proof=test::MockProof;))]
@@ -81,15 +73,6 @@ pub trait VPConsensusFactory<C: VPConsensus> {
     /// Creates a new consensus module of type `C` with the given sets of trusted replicas and
     /// clients and the given private key.
     fn create(self, trusted_replicas: Trusted, trusted_clients: Trusted, key: PrivateKey) -> C;
-}
-
-impl<'a, P: DecisionProof> ReplicaContext<'a, P> {
-    /// Creates a new `ReplicaContext` with the given references.
-    pub fn new(
-        regency: &'a Regency<P>, requests: &'a mut RequestLog, state: &'a dyn State,
-    ) -> Self {
-        Self { regency, requests, state }
-    }
 }
 
 impl Decision {

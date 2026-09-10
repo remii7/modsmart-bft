@@ -5,6 +5,7 @@ pub mod config;
 pub mod regency;
 pub mod vpconsensus;
 
+pub(crate) mod context;
 mod timeout;
 
 #[cfg(feature = "internals")]
@@ -31,11 +32,12 @@ use crate::{
     common::{NodeAddr, NodeId},
     replica::{
         config::ReplicaConfig,
+        context::ReplicaContext,
         logs::{DecisionLog, RequestLog, RequestsById},
         message::{Forwarded, Synchronization},
         regency::{Regency, RegencyError, StopQuorum, StopQuorumThreshold},
         timeout::TimeoutManager,
-        vpconsensus::{Decision, DecisionProof, ReplicaContext, VPConsensus, VPConsensusFactory},
+        vpconsensus::{Decision, DecisionProof, VPConsensus, VPConsensusFactory},
     },
     request::{Reply, Request, RequestId},
     state::State,

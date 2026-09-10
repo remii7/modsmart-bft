@@ -114,9 +114,9 @@ mod fixture {
         replica::{
             Replica,
             config::{ReplicaConfig, ReplicaConfigBuilder},
+            context::ReplicaContext,
             vpconsensus::{
-                Decision, ProtocolMessage, ReplicaContext, VPConsensus, VPConsensusFactory,
-                test::MockProof,
+                Decision, ProtocolMessage, VPConsensus, VPConsensusFactory, test::MockProof,
             },
         },
         request::RequestId,

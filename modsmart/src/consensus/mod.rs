@@ -29,7 +29,10 @@ use crate::{
         message::{ConsensusMessage, ConsensusMessageKind},
     },
     peer::PeerSender,
-    replica::vpconsensus::{Decision, DecisionProof, ReplicaContext, VPConsensus},
+    replica::{
+        context::ReplicaContext,
+        vpconsensus::{Decision, DecisionProof, VPConsensus},
+    },
     request::RequestId,
     signing::{PrivateKey, Signed, Verifier},
     trust::Trusted,
@@ -526,9 +529,10 @@ mod tests {
         },
         peer::{BroadcastResultHandle, PeerSender, SendResultHandle},
         replica::{
+            context::ReplicaContext,
             logs::RequestLog,
             regency::Regency,
-            vpconsensus::{Decision, ReplicaContext, VPConsensus},
+            vpconsensus::{Decision, VPConsensus},
         },
         request::{Request, RequestId},
         signing::{PrivateKey, Signed},
