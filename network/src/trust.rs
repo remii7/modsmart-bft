@@ -2,8 +2,11 @@ use std::net::SocketAddr;
 
 use crate::crypto::signing::{CertificateDer, PublicKey};
 
-/// Set of trusted nodes that stores their addresses, public keys and certificates for signature
-/// verification.
+/// Set of trusted nodes that stores their addresses, public keys and certificates.
+/// Addresses are used for communication between nodes, while public keys and certificates are
+/// needed for, respectively, signature verification of `Signed` messages and node identification
+/// for messages received by `PeerReceiver` (the latter is done here because it shouldn't be
+/// `PeerReceiver`'s responsibility to distinguish between clients and replicas).
 #[derive(Clone)]
 pub struct Trusted {
     addresses: Vec<SocketAddr>,

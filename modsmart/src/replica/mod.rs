@@ -51,6 +51,8 @@ macro_rules! ctx {
 
 /// Models a Mod-SMaRt replica holding a [`State`] (the service), a VP-Consensus implementation and
 /// a [`PeerSender`] - [`PeerReceiver`] pair for communicating with trusted clients and replicas.
+/// After instantiating `Replica`, call [`Replica::listen`] from inside a new async task to start
+/// listening to incoming messages from clients and replicas in the system.
 pub struct Replica<S, PS, PR, C>
 where
     S: State,
@@ -67,7 +69,6 @@ where
     requests: RequestLog,
     timer: TimeoutManager,
     decision_log: DecisionLog<C::Proof>,
-    // TODO Move to Regency
     pending_decisions: DecisionLog<C::Proof>,
 }
 
@@ -156,14 +157,6 @@ where
         }
     }
 
-    /// Forwards a consensus protocol message to the VP-Consensus module and, if the instance has
-    /// completed, it processes its decision.
-    fn handle_consensus_message(&mut self, message: C::Protocol, from: NodeId) {
-        if let Some((decision, proof)) = self.consensus.handle_message(from, message, ctx!(self)) {
-            self.handle_decision((decision, proof));
-        }
-    }
-
     /// Implementation of `RequestReceived` from algorithm 2, line 20.
     fn handle_request(&mut self, request: Signed<Request>) {
         let request_id = *request.data().id();
@@ -195,6 +188,14 @@ where
         log::info!("Proposing batch of {} request(s)", batch.len());
         let instance = self.decision_log.highest_instance() + 1;
         self.consensus.propose(instance, batch, ctx!(self));
+    }
+
+    /// Forwards a consensus protocol message to the VP-Consensus module and, if the instance has
+    /// completed, it processes its decision.
+    fn handle_consensus_message(&mut self, message: C::Protocol, from: NodeId) {
+        if let Some(decision) = self.consensus.handle_message(from, message, ctx!(self)) {
+            self.handle_decision(decision);
+        }
     }
 
     /// Implementation of the VP-Decide handler from algorithm 2, line 7.
@@ -277,7 +278,7 @@ where
         log::info!("Beginning synchronization");
     }
 
-    /// Processes the given forwarded requests.
+    /// Processes the given forwarded requests following a timeout.
     fn handle_forwarded(&mut self, forwarded: Forwarded, sender: NodeId) {
         log::debug!("{} request(s) forwarded by r{}", forwarded.0.len(), sender);
         for request in forwarded.0 {
@@ -295,6 +296,8 @@ where
     }
 
     /// Processes a Stop message sent by a replica.
+    /// As soon as [`Regency::try_gather_stop`] signals that the final Stop quorum has been
+    /// reached, this replica will build the M' set of requests and then send a StopData message.
     fn handle_stop(&mut self, stop: Synchronization<C::Proof>, sender: NodeId) {
         match self.regency.try_gather_stop(stop, sender) {
             Err(RegencyError::OutOfSync(expected, got)) => {
@@ -347,6 +350,8 @@ where
     }
 
     /// Processes a `StopData` message sent by a replica.
+    /// As soon as [`Regency::try_gather_stopdata`] signals that the StopData quorum has been
+    /// reached, this replica will broadcast its Sync message to the others.
     fn handle_stopdata(&mut self, stopdata: Synchronization<C::Proof>, sender: NodeId) {
         let predicate = |d: &Decision, p: &C::Proof| self.consensus.verify_proof(d, p).is_ok();
         let logs = match self.regency.try_gather_stopdata(stopdata, sender, predicate) {
@@ -372,14 +377,14 @@ where
         }
     }
 
-    /// Processes a Sync message sent by a replica and ends the synchronization phase if the given
+    /// Processes a Sync message sent by the leader and ends the synchronization phase if the given
     /// message is valid.
     fn handle_sync(&mut self, sync: Synchronization<C::Proof>, sender: NodeId) {
         let predicate = |d: &Decision, p: &C::Proof| self.consensus.verify_proof(d, p).is_ok();
         let (mut largest_sync, _) = match self.regency.try_gather_sync(sync, sender, predicate) {
             Err(RegencyError::WrongLeader) => {
                 let leader = self.regency.leader_id();
-                log::warn!("Invalid Sync from r{sender}: r{leader} is the current leader");
+                log::warn!("Invalid Sync from r{sender}: current leader is r{leader}");
                 return;
             }
             Err(RegencyError::OutOfSync(expected, got)) => {
@@ -480,7 +485,6 @@ mod tests {
         state::MockState,
         tests::common::{
             HOSTNAME, MockReceiver, MockSender, assert_task_does_not_panic, mock_fair,
-            signed_request,
         },
     };
 
@@ -514,7 +518,7 @@ mod tests {
         let unknown_client: NodeId = 10;
         let (priv_key, _) = derive_private_public_keys(&generate_key_pair());
         let req = Request::new(unknown_client, 1, vec![]);
-        let req = signed_request(req, &priv_key).unwrap();
+        let req = Signed::from_signer(req, &priv_key).unwrap();
         client_to_replica.send(serialize_message(req, fixture.client_cert)).await.unwrap();
         assert_task_does_not_panic(task, DEFAULT_ASSERT_WAIT).await;
     }
@@ -537,7 +541,7 @@ mod tests {
         // A faulty replica signs the request, then wraps it in a FORWARDED message
         let (priv_key, _) = derive_private_public_keys(&generate_key_pair());
         let req = Request::new(CLIENT_ID, 1, vec![]);
-        let req = signed_request(req, &priv_key).unwrap();
+        let req = Signed::from_signer(req, &priv_key).unwrap();
         let forwarded = Forwarded(vec![req]);
         let cert = fixture.replica_infos[1].2.clone();
         replica_to_replica.send(serialize_message(forwarded, cert)).await.unwrap();
@@ -887,7 +891,7 @@ mod tests {
         });
 
         let request = Request::new(CLIENT_ID, 1, vec![]);
-        let request = signed_request(request, &fixture.client_signer).unwrap();
+        let request = Signed::from_signer(request, &fixture.client_signer).unwrap();
         client_to_replica.send(serialize_message(request, fixture.client_cert)).await.unwrap();
         assert_task_does_not_panic(task, DEFAULT_ASSERT_WAIT).await;
     }
@@ -936,7 +940,7 @@ mod tests {
         });
 
         let request = Request::new(CLIENT_ID, 1, vec![]);
-        let request = signed_request(request, &fixture.client_signer).unwrap();
+        let request = Signed::from_signer(request, &fixture.client_signer).unwrap();
         client_to_replica.send(serialize_message(request, fixture.client_cert)).await.unwrap();
         assert_task_does_not_panic(task, ASSERT_WAIT).await;
     }
@@ -973,7 +977,7 @@ mod tests {
         });
 
         let req = Request::new(CLIENT_ID, 1, vec![]);
-        let req = signed_request(req, &fixture.client_signer).unwrap();
+        let req = Signed::from_signer(req, &fixture.client_signer).unwrap();
         let forwarded = Forwarded(vec![req]);
         let source = fixture.replica_infos[1].2.clone();
         replica_to_replica.send(serialize_message(forwarded, source)).await.unwrap();
@@ -1004,7 +1008,7 @@ mod tests {
         });
 
         let request = Request::new(CLIENT_ID, 1, vec![]);
-        let request = signed_request(request, &fixture.client_signer).unwrap();
+        let request = Signed::from_signer(request, &fixture.client_signer).unwrap();
         client_to_replica.send(serialize_message(request, fixture.client_cert)).await.unwrap();
         assert_task_does_not_panic(task, assert_wait).await;
     }
@@ -1076,7 +1080,7 @@ mod tests {
 
         let n = serialize(&START_VALUE).unwrap();
         let request = Request::new(CLIENT_ID, 1, n);
-        let request = signed_request(request, &fixture.client_signer).unwrap();
+        let request = Signed::from_signer(request, &fixture.client_signer).unwrap();
         net_to_replica.send(serialize_message(request, fixture.client_cert)).await.unwrap();
         tokio::task::yield_now().await;
 
@@ -1111,7 +1115,7 @@ mod tests {
         });
 
         let request = Request::new(CLIENT_ID, 1, vec![]);
-        let request = signed_request(request, &fixture.client_signer).unwrap();
+        let request = Signed::from_signer(request, &fixture.client_signer).unwrap();
         client_to_replica.send(serialize_message(request, fixture.client_cert)).await.unwrap();
         assert_task_does_not_panic(task, DEFAULT_ASSERT_WAIT).await;
     }
@@ -1148,7 +1152,7 @@ mod tests {
         });
 
         let request = Request::new(CLIENT_ID, 1, vec![]);
-        let request = signed_request(request, &fixture.client_signer).unwrap();
+        let request = Signed::from_signer(request, &fixture.client_signer).unwrap();
         client_to_replica.send(serialize_message(request, fixture.client_cert)).await.unwrap();
         assert_task_does_not_panic(task, ASSERT_WAIT).await;
     }
@@ -1172,7 +1176,7 @@ mod tests {
 
         let wrong_seq = 10;
         let request = Request::new(CLIENT_ID, wrong_seq, vec![]);
-        let request = signed_request(request, &fixture.client_signer).unwrap();
+        let request = Signed::from_signer(request, &fixture.client_signer).unwrap();
         client_to_replica.send(serialize_message(request, fixture.client_cert)).await.unwrap();
         assert_task_does_not_panic(task, DEFAULT_ASSERT_WAIT).await;
     }

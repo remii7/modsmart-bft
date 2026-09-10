@@ -4,12 +4,11 @@ use bytes::Bytes;
 use tokio::sync::mpsc;
 
 use mockall::mock;
-use network::{
-    crypto::signing::{PrivateKey, Signed, Signer},
-    p2p::peer::{BroadcastResultHandle, Message, PeerReceiver, PeerSender, SendResultHandle},
+use network::p2p::peer::{
+    BroadcastResultHandle, Message, PeerReceiver, PeerSender, SendResultHandle,
 };
 
-use crate::{replica::config::FairnessPredicate, request::Request};
+use crate::replica::config::FairnessPredicate;
 
 pub(crate) const HOSTNAME: &str = "localhost";
 
@@ -50,11 +49,4 @@ pub(crate) async fn assert_tasks_do_not_panic(mut set: tokio::task::JoinSet<()>,
             _ => (),
         }
     }
-}
-
-pub fn signed_request(
-    req: Request, key: &PrivateKey,
-) -> Result<Signed<Request>, Box<dyn std::error::Error + Send + Sync>> {
-    let signature = key.sign(&req)?;
-    Ok(Signed::<Request>::new(req, signature))
 }

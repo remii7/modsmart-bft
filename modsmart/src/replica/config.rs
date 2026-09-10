@@ -5,6 +5,7 @@ use network::{crypto::signing::PrivateKey, trust::Trusted};
 use crate::{common::NodeId, replica::logs::RequestsById, request::RequestId};
 
 /// Predicate used by replicas to select the next batch of requests when calling VP-Propose.
+/// The predicate must ensure that selected batches are non-empty.
 pub trait FairnessPredicate: FnMut(&RequestsById) -> Vec<RequestId> + Send {}
 impl<F> FairnessPredicate for F where F: Fn(&RequestsById) -> Vec<RequestId> + Send {}
 
@@ -106,7 +107,7 @@ impl ReplicaConfigBuilder {
         self
     }
 
-    /// Sets the fairness predicate implementation.
+    /// Sets the [`FairnessPredicate`] implementation.
     #[must_use]
     pub fn fairness_predicate(
         mut self, predicate: Box<dyn FairnessPredicate>,
