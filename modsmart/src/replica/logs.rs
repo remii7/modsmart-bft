@@ -211,14 +211,13 @@ impl<TProof: DecisionProof> DecisionLog<TProof> {
         self.log.keys().zip(self.log.keys().skip(1)).all(|(a, b)| *b == a + 1)
     }
 
-    /// Verifies that all `Decision`s in this log have valid proofs based on the given verification
-    /// logic.
-    /// Returns `true` if all proofs are valid, `false` otherwise.
-    pub(crate) fn all_valid<F>(&self, verify: F) -> bool
+    /// Returns `true` if the given predicate returns `true` for all decisions and proofs of this
+    /// log, `false` otherwise.
+    pub(crate) fn all<F>(&self, predicate: F) -> bool
     where
-        F: Fn(&Decision, &TProof) -> bool,
+        F: FnMut((&u64, &(Decision, TProof))) -> bool,
     {
-        self.log.iter().all(|(_, (decision, proof))| verify(decision, proof))
+        self.log.iter().all(predicate)
     }
 }
 

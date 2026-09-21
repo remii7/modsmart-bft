@@ -49,6 +49,14 @@ macro_rules! ctx {
     };
 }
 
+/// Checks if all proofs in the given log are valid. Doing this in a regular method would make the
+/// borrow checker complain about `self` being borrowed multiple times.
+macro_rules! are_log_proofs_valid {
+    ($self:ident, $log:ident) => {
+        $log.all(|(_, (d, p))| $self.consensus.verify_proof(d, p, &$self.config.replicas).is_ok())
+    };
+}
+
 /// Models a Mod-SMaRt replica holding a [`State`] (the service), a VP-Consensus implementation and
 /// a [`PeerSender`] - [`PeerReceiver`] pair for communicating with trusted clients and replicas.
 /// After instantiating `Replica`, call [`Replica::listen`] from inside a new async task to start
@@ -349,7 +357,7 @@ where
     /// As soon as [`Regency::try_gather_stopdata`] signals that the StopData quorum has been
     /// reached, this replica will broadcast its Sync message to the others.
     fn handle_stopdata(&mut self, stopdata: Synchronization<C::Proof>, sender: NodeId) {
-        let predicate = |d: &Decision, p: &C::Proof| self.consensus.verify_proof(d, p).is_ok();
+        let predicate = |l: &DecisionLog<C::Proof>| are_log_proofs_valid!(self, l);
         let logs = match self.regency.try_gather_stopdata(stopdata, sender, predicate) {
             Err(RegencyError::OutOfSync(expected, got)) => {
                 log::warn!(
@@ -376,7 +384,7 @@ where
     /// Processes a Sync message sent by the leader and ends the synchronization phase if the given
     /// message is valid.
     fn handle_sync(&mut self, sync: Synchronization<C::Proof>, sender: NodeId) {
-        let predicate = |d: &Decision, p: &C::Proof| self.consensus.verify_proof(d, p).is_ok();
+        let predicate = |l: &DecisionLog<C::Proof>| are_log_proofs_valid!(self, l);
         let (mut largest_sync, _) = match self.regency.try_gather_sync(sync, sender, predicate) {
             Err(RegencyError::WrongLeader) => {
                 let leader = self.regency.leader_id();

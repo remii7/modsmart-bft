@@ -9,7 +9,7 @@ use crate::{
     replica::{
         logs::{DecisionLog, RequestsById},
         message::Synchronization,
-        vpconsensus::{Decision, DecisionProof},
+        vpconsensus::DecisionProof,
     },
 };
 
@@ -288,10 +288,10 @@ impl<TProof: DecisionProof> Regency<TProof> {
     /// This function will return an error if the given `ReplicaMessage` is not `StopData` or the
     /// regency number is lower or higher than expected.
     pub(crate) fn try_gather_stopdata<F>(
-        &mut self, stopdata: Synchronization<TProof>, sender: NodeId, verify: F,
+        &mut self, stopdata: Synchronization<TProof>, sender: NodeId, is_log_valid: F,
     ) -> StateResult<Option<StopDataByReplica<TProof>>>
     where
-        F: Fn(&Decision, &TProof) -> bool,
+        F: Fn(&DecisionLog<TProof>) -> bool,
     {
         let Synchronization::StopData(reg_number, _) = &stopdata else {
             return Err(RegencyError::UnexpectedVariant);
@@ -310,7 +310,7 @@ impl<TProof: DecisionProof> Regency<TProof> {
         let Synchronization::StopData(_, log) = stopdata else { panic!() };
         let res = match self.state {
             State::RecvStopdata(ref mut logs_by_replica) => {
-                if !(log.data().has_no_gaps() && log.data().all_valid(&verify)) {
+                if !(log.data().has_no_gaps() && is_log_valid(log.data())) {
                     return Err(RegencyError::InvalidLog);
                 }
                 logs_by_replica.insert(sender, log);
@@ -338,10 +338,10 @@ impl<TProof: DecisionProof> Regency<TProof> {
     /// lower or higher than expected, or the replica that sent this message is not the expected
     /// leader for the current regency.
     pub(crate) fn try_gather_sync<F>(
-        &mut self, sync: Synchronization<TProof>, sender: NodeId, verify: F,
+        &mut self, sync: Synchronization<TProof>, sender: NodeId, is_log_valid: F,
     ) -> StateResult<Option<Signed<DecisionLog<TProof>>>>
     where
-        F: Fn(&Decision, &TProof) -> bool,
+        F: Fn(&DecisionLog<TProof>) -> bool,
     {
         let Synchronization::Sync(reg_number, _) = &sync else {
             return Err(RegencyError::UnexpectedVariant);
@@ -363,7 +363,7 @@ impl<TProof: DecisionProof> Regency<TProof> {
             State::RecvSync => {
                 let valid: Vec<_> = logs
                     .into_values()
-                    .filter(|l| l.data().has_no_gaps() && l.data().all_valid(&verify))
+                    .filter(|l| l.data().has_no_gaps() && is_log_valid(l.data()))
                     .collect();
                 if valid.len() >= self.n - self.f {
                     valid.into_iter().max_by_key(|l| l.data().len())
@@ -579,13 +579,13 @@ mod tests {
         let seq = 0;
         let signed_log = Signed::new(DecisionLog::default(), keygen::empty_signature());
         let late_stopdata = Synchronization::<MockProof>::StopData(seq, signed_log.clone());
-        let res = regency.try_gather_stopdata(late_stopdata, DEFAULT_ID, |_, _| true);
+        let res = regency.try_gather_stopdata(late_stopdata, DEFAULT_ID, |_| true);
         assert!(matches!(res, Err(RegencyError::OutOfSync(_, _))));
         assert!(regency.buffer.remove(seq, LaneType::StopData).is_none());
 
         let seq = 2;
         let early_stopdata = Synchronization::<MockProof>::StopData(seq, signed_log);
-        let res = regency.try_gather_stopdata(early_stopdata, DEFAULT_ID, |_, _| true);
+        let res = regency.try_gather_stopdata(early_stopdata, DEFAULT_ID, |_| true);
         assert!(matches!(res, Err(RegencyError::OutOfSync(_, _))));
         match regency.buffer.remove(seq, LaneType::StopData) {
             Some(by_replica) => {
@@ -606,13 +606,13 @@ mod tests {
 
         let seq = 0;
         let late_sync = Synchronization::<MockProof>::Sync(seq, logs.clone());
-        let res = regency.try_gather_sync(late_sync, FUTURE_LEADER_ID, |_, _| true);
+        let res = regency.try_gather_sync(late_sync, FUTURE_LEADER_ID, |_| true);
         assert!(matches!(res, Err(RegencyError::OutOfSync(_, _))));
         assert!(regency.buffer.remove(seq, LaneType::Sync).is_none());
 
         let seq = 2;
         let early_sync = Synchronization::<MockProof>::Sync(seq, logs);
-        let res = regency.try_gather_sync(early_sync, FUTURE_LEADER_ID, |_, _| true);
+        let res = regency.try_gather_sync(early_sync, FUTURE_LEADER_ID, |_| true);
         assert!(matches!(res, Err(RegencyError::OutOfSync(_, _))));
         match regency.buffer.remove(seq, LaneType::Sync) {
             Some(by_replica) => {
