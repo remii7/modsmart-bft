@@ -5,7 +5,7 @@ use tokio::{task::JoinSet, time::timeout};
 use crate::{
     state::MockState,
     tests::{
-        client_replica_quic::fixture::{DEFAULT_REPLICA_COUNT, Fixture, RoleType},
+        client_replica_peer::fixture::{DEFAULT_REPLICA_COUNT, Fixture, RoleType},
         common::assert_tasks_do_not_panic,
     },
 };
