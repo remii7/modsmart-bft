@@ -6,9 +6,8 @@ use std::{error::Error, sync::Arc};
 
 use bytes::Bytes;
 use network::{
-    crypto::signing::{Signed, Verifier},
+    crypto::signing::Signed,
     p2p::peer::{PeerReceiver, PeerSender},
-    trust::Trusted,
 };
 use serde_wrapper::{deserialize, serialize};
 use tokio::sync::mpsc;
@@ -92,10 +91,11 @@ fn reply_threshold(n: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
     use network::{
         crypto::{
-            keygen::{derive_private_public_keys, generate_key_pair, self_signed_cert},
-            signing::{CertificateDer, PrivateKey, PublicKey, Signed, Signer},
+            keygen::{derive_private_public_keys, generate_key_pair},
+            signing::PublicKey,
         },
         p2p::peer::*,
         trust::Trusted,
@@ -109,7 +109,7 @@ mod tests {
         client::{Client, config::ClientConfig},
         common::{NodeAddr, Sequence},
         request::Reply,
-        tests::common::{HOSTNAME, MockReceiver, MockSender},
+        tests::common::{MockReceiver, MockSender},
     };
 
     const RECV_TIMEOUT: Duration = Duration::from_millis(250);
@@ -119,12 +119,11 @@ mod tests {
     #[tokio::test]
     async fn receive_f_plus_1_replies_from_different_replicas() {
         const SEQ: Sequence = 1;
-        let (mut client, tx, replica_keys) = fixture(REPLICA_COUNT);
-        for (id, cert) in client.replicas.certs().iter().enumerate() {
+        let (mut client, tx) = fixture(REPLICA_COUNT);
+        for (id, addr) in client.config.replicas.addresses().iter().enumerate() {
             let reply = Reply::new(id, SEQ, TEST_RESULT.as_bytes().to_vec());
-            let signature = replica_keys[id].sign(&reply).unwrap();
-            let signed = serialize(&Signed::new(reply, signature)).unwrap();
-            tx.send(Message::new(signed, cert.clone())).await.unwrap();
+            let reply = Bytes::from(serialize(&reply).unwrap());
+            tx.send(Message::new(reply, *addr)).await.unwrap();
         }
         client.invoke(Vec::new()).unwrap();
         let (_, result) = timeout(RECV_TIMEOUT, client.recv_result()).await.unwrap().unwrap();
@@ -134,48 +133,33 @@ mod tests {
     #[tokio::test]
     async fn discard_late_replies_for_already_resolved_requests() {
         const SEQ: Sequence = 1;
-        let (mut client, tx, replica_keys) = fixture(REPLICA_COUNT);
+        let (mut client, tx) = fixture(REPLICA_COUNT);
         // r0 and r1 send their replies
-        for (id, cert) in client.replicas.certs().iter().take(2).enumerate() {
+        for (id, addr) in client.config.replicas.addresses().iter().take(2).enumerate() {
             let reply = Reply::new(id, SEQ, TEST_RESULT.as_bytes().to_vec());
-            let signed = Signed::from_signer(reply, &replica_keys[id]).unwrap();
-            tx.send(Message::new(serialize(&signed).unwrap(), cert.clone())).await.unwrap();
+            let reply = Bytes::from(serialize(&reply).unwrap());
+            tx.send(Message::new(reply, *addr)).await.unwrap();
         }
         client.invoke(Vec::new()).unwrap();
         let _ = timeout(RECV_TIMEOUT, client.recv_result()).await.unwrap().unwrap();
 
         // r2 and r3 send their replies too late
-        for (id, cert) in client.replicas.certs().iter().skip(2).enumerate() {
+        for (id, addr) in client.config.replicas.addresses().iter().skip(2).enumerate() {
             let reply = Reply::new(id, SEQ, TEST_RESULT.as_bytes().to_vec());
-            let signed = Signed::from_signer(reply, &replica_keys[id]).unwrap();
-            tx.send(Message::new(serialize(&signed).unwrap(), cert.clone())).await.unwrap();
+            let reply = Bytes::from(serialize(&reply).unwrap());
+            tx.send(Message::new(reply, *addr)).await.unwrap();
         }
-        assert!(timeout(RECV_TIMEOUT, client.recv_result()).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn discard_replies_with_invalid_signatures() {
-        const SEQ: Sequence = 1;
-        let (mut client, tx, replica_keys) = fixture(REPLICA_COUNT);
-        // Sign all replies with the same key
-        let key = &replica_keys[0];
-        for (id, cert) in client.replicas.certs().iter().enumerate() {
-            let reply = Reply::new(id, SEQ, TEST_RESULT.as_bytes().to_vec());
-            let signed = Signed::from_signer(reply, key).unwrap();
-            tx.send(Message::new(serialize(&signed).unwrap(), cert.clone())).await.unwrap();
-        }
-        client.invoke(Vec::new()).unwrap();
         assert!(timeout(RECV_TIMEOUT, client.recv_result()).await.is_err());
     }
 
     #[tokio::test]
     async fn discard_replies_with_unexpected_sequence() {
         const WRONG_SEQUENCE: Sequence = 10;
-        let (mut client, tx, replica_keys) = fixture(REPLICA_COUNT);
-        for (id, cert) in client.replicas.certs().iter().enumerate() {
+        let (mut client, tx) = fixture(REPLICA_COUNT);
+        for (id, addr) in client.config.replicas.addresses().iter().enumerate() {
             let reply = Reply::new(id, WRONG_SEQUENCE, TEST_RESULT.as_bytes().to_vec());
-            let signed = Signed::from_signer(reply, &replica_keys[id]).unwrap();
-            tx.send(Message::new(serialize(&signed).unwrap(), cert.clone())).await.unwrap();
+            let reply = Bytes::from(serialize(&reply).unwrap());
+            tx.send(Message::new(reply, *addr)).await.unwrap();
         }
         client.invoke(Vec::new()).unwrap();
         assert!(timeout(RECV_TIMEOUT, client.recv_result()).await.is_err());
@@ -184,13 +168,13 @@ mod tests {
     #[tokio::test]
     async fn discard_duplicate_replies() {
         const SEQ: Sequence = 1;
-        let (mut client, tx, replica_keys) = fixture(REPLICA_COUNT);
+        let (mut client, tx) = fixture(REPLICA_COUNT);
         let reply = Reply::new(0, SEQ, TEST_RESULT.as_bytes().to_vec());
-        let signed = serialize(&Signed::from_signer(reply, &replica_keys[0]).unwrap()).unwrap();
-        let source = client.replicas.cert(0).unwrap();
+        let reply = Bytes::from(serialize(&reply).unwrap());
+        let source = client.config.replicas.addr_by_id(0).unwrap();
 
         for _ in 0..REPLICA_COUNT {
-            tx.send(Message::new(signed.clone(), source.clone())).await.unwrap();
+            tx.send(Message::new(reply.clone(), source)).await.unwrap();
         }
         client.invoke(Vec::new()).unwrap();
         assert!(timeout(RECV_TIMEOUT, client.recv_result()).await.is_err());
@@ -198,10 +182,10 @@ mod tests {
 
     #[tokio::test]
     async fn discard_replies_if_they_cannot_be_deserialized() {
-        let (mut client, tx, _) = fixture(REPLICA_COUNT);
-        let wrong_format = TEST_RESULT.as_bytes().to_vec();
-        for cert in client.replicas.certs() {
-            tx.send(Message::new(wrong_format.clone(), cert.clone())).await.unwrap();
+        let (mut client, tx) = fixture(REPLICA_COUNT);
+        let wrong_format = Bytes::from(TEST_RESULT.as_bytes().to_vec());
+        for addr in client.config.replicas.addresses() {
+            tx.send(Message::new(wrong_format.clone(), *addr)).await.unwrap();
         }
         client.invoke(Vec::new()).unwrap();
         assert!(timeout(RECV_TIMEOUT, client.recv_result()).await.is_err());
@@ -209,18 +193,15 @@ mod tests {
 
     #[tokio::test]
     async fn do_not_return_any_results_if_no_replies_have_been_received() {
-        let (mut client, _, _) = fixture(REPLICA_COUNT);
+        let (mut client, _) = fixture(REPLICA_COUNT);
         client.invoke(Vec::new()).unwrap();
         assert!(timeout(RECV_TIMEOUT, client.recv_result()).await.is_err());
     }
 
-    fn fixture(
-        replica_count: usize,
-    ) -> (Client<MockSender>, mpsc::Sender<Message>, Vec<PrivateKey>) {
+    fn fixture(replica_count: usize) -> (Client<MockSender>, mpsc::Sender<Message>) {
         let _ = env_logger::builder().filter_level(log::LevelFilter::Info).is_test(true).try_init();
 
         let (mut sender, mut receiver) = (MockSender::new(), MockReceiver::new());
-        sender.expect_address().returning(|| "127.0.0.1:6000".parse().unwrap());
         sender.expect_send().returning(|_, _| tokio::spawn(async { Ok(()) }));
         sender.expect_broadcast().returning(|_, _| vec![]);
         let (tx, rx) = mpsc::channel(32);
@@ -230,14 +211,8 @@ mod tests {
         let replica_pairs: Vec<_> = (0..replica_count).map(|_| generate_key_pair()).collect();
         let replica_keys: Vec<_> = replica_pairs.iter().map(derive_private_public_keys).collect();
         // Supply fake addresses so that the client knows how many replies it has to wait for
-        let replicas_info: Vec<(NodeAddr, PublicKey, CertificateDer<'static>)> = (0..replica_count)
-            .map(|i| {
-                (
-                    format!("127.0.0.1:{}", 5000 + i).parse().unwrap(),
-                    replica_keys[i].1,
-                    self_signed_cert(&replica_pairs[i], HOSTNAME),
-                )
-            })
+        let replicas_info: Vec<(NodeAddr, PublicKey)> = (0..replica_count)
+            .map(|i| (format!("127.0.0.1:{}", 5000 + i).parse().unwrap(), replica_keys[i].1))
             .collect();
         let config = ClientConfig::builder()
             .id(0)

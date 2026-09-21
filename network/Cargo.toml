@@ -5,18 +5,18 @@ edition = "2024"
 publish = false
 
 [dependencies]
-quinn = "0.11.9"
-tokio = { version = "1.52.3", features = ["macros", "sync", "time"] }
-tokio-util = { version = "0.7.18", features = ["rt"] }
+tokio = { version = "1.52.3", features = ["macros", "net", "sync", "time"] }
+tokio-util = { version = "0.7.18", features = ["codec", "rt"] }
+futures = "0.3.34"
 serde = { version = "1.0.228", features = ["derive"] }
 bytes = "1.12.1"
 ed25519-dalek = { version = "2.2.0", features = ["pem", "pkcs8", "serde"] }
 rcgen = "0.14.8"
-# Need to keep aws-lc-rs disabled because it conflicts with quinn's own CryptoProvider
-rustls = { version = "0.23.41", default-features = false }
+rustls = "0.23.45"
 log = "0.4.29"
 
 [dev-dependencies]
+mockall = "0.15.0"
 env_logger = "0.11.10"
 
 [lints]

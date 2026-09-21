@@ -2,12 +2,7 @@ use std::{error::Error, fmt::Display, time::Duration};
 
 use network::{crypto::signing::PrivateKey, trust::Trusted};
 
-use crate::{common::NodeId, replica::logs::RequestsById, request::RequestId};
-
-/// Predicate used by replicas to select the next batch of requests when calling VP-Propose.
-/// The predicate must ensure that selected batches are non-empty.
-pub trait FairnessPredicate: FnMut(&RequestsById) -> Vec<RequestId> + Send {}
-impl<F> FairnessPredicate for F where F: Fn(&RequestsById) -> Vec<RequestId> + Send {}
+use crate::{common::NodeId, replica::fair::Fair};
 
 /// Contains data such as ID, private key and fairness predicate implementation.
 pub struct ReplicaConfig {
@@ -17,7 +12,7 @@ pub struct ReplicaConfig {
     pub clients: Trusted,
     pub request_timeout: Duration,
     pub timeout_buffer_size: usize,
-    pub fairness_predicate: Box<dyn FairnessPredicate>,
+    pub fairness_predicate: Box<dyn Fair>,
 }
 
 /// Builder for [`ReplicaConfig`].
@@ -29,7 +24,7 @@ pub struct ReplicaConfigBuilder {
     clients: Option<Trusted>,
     request_timeout: Duration,
     timeout_buffer_size: usize,
-    fairness_predicate: Option<Box<dyn FairnessPredicate>>,
+    fairness_predicate: Option<Box<dyn Fair>>,
 }
 
 #[derive(Debug)]
@@ -39,6 +34,12 @@ pub enum ReplicaConfigError {
     PredicateMissing,
     ReplicasMissing,
     ClientsMissing,
+}
+
+impl ReplicaConfig {
+    pub fn builder() -> ReplicaConfigBuilder {
+        ReplicaConfigBuilder::new()
+    }
 }
 
 impl ReplicaConfigBuilder {
@@ -109,9 +110,7 @@ impl ReplicaConfigBuilder {
 
     /// Sets the [`FairnessPredicate`] implementation.
     #[must_use]
-    pub fn fairness_predicate(
-        mut self, predicate: Box<dyn FairnessPredicate>,
-    ) -> ReplicaConfigBuilder {
+    pub fn fairness_predicate(mut self, predicate: Box<dyn Fair>) -> ReplicaConfigBuilder {
         self.fairness_predicate = Some(predicate);
         self
     }
@@ -120,8 +119,7 @@ impl ReplicaConfigBuilder {
     ///
     /// # Errors
     ///
-    /// This function will return an error if either the id, private key or fairness predicate are
-    /// not supplied manually.
+    /// This function will return an error if any of the mandatory parameters are missing.
     pub fn build(self) -> Result<ReplicaConfig, ReplicaConfigError> {
         let Some(id) = self.id else {
             return Err(ReplicaConfigError::IdMissing);

@@ -2,6 +2,7 @@
 //! Mod-SMaRT algorithm.
 
 pub mod config;
+pub mod fair;
 pub mod regency;
 pub mod vpconsensus;
 
@@ -36,7 +37,7 @@ use crate::{
         message::{Forwarded, Synchronization},
         regency::{Regency, RegencyError, StopQuorum, StopQuorumThreshold},
         timeout::TimeoutManager,
-        vpconsensus::{Decision, DecisionProof, VPConsensus, VPConsensusFactory},
+        vpconsensus::{Decision, DecisionProof, VPConsensus},
     },
     request::{Reply, Request, RequestId},
     state::State,
@@ -45,7 +46,13 @@ use crate::{
 /// Derives a [`ReplicaContext`] from the given `Replica`.
 macro_rules! ctx {
     ($self:ident) => {
-        ReplicaContext::new(&$self.regency, &mut $self.requests, &$self.state)
+        ReplicaContext::new(
+            &$self.regency,
+            &mut $self.requests,
+            &$self.state,
+            &$self.config,
+            &$self.sender,
+        )
     };
 }
 
@@ -90,22 +97,14 @@ where
     /// Creates a new [`Replica`].
     ///
     /// For the system to work correctly, all replicas must be provided with identical sets of
-    /// trusted replicas and clients via [`ReplicaConfig`] and identical [`VPConsensusFactory`] and
+    /// trusted replicas and clients via [`ReplicaConfig`] and identical [`VPConsensus`] and
     /// [`State`] implementations.
     /// `ReplicaConfig` also needs to carry a valid private key, which must belong to the same pair
     /// as this replica's public key in the replica trusted set. This key will be used to sign
     /// specific messages for which the "external validity" property described in the paper needs
     /// to hold.
-    pub fn new(
-        consensus_factory: impl VPConsensusFactory<C>, config: ReplicaConfig, state: S,
-        peer: (PS, PR),
-    ) -> Self {
+    pub fn new(consensus: C, config: ReplicaConfig, state: S, peer: (PS, PR)) -> Self {
         let regency = Regency::new(config.id, config.replicas.addresses().len());
-        let consensus = consensus_factory.create(
-            config.replicas.clone(),
-            config.clients.clone(),
-            config.private_key.clone(),
-        );
         let timer = TimeoutManager::new(config.timeout_buffer_size, config.request_timeout);
         let (sender, receiver) = peer;
         Self {
@@ -149,7 +148,7 @@ where
                         continue;
                     }
 
-                    let Some(id) = self.config.replicas.id_by_cert(&msg.source) else {
+                    let Some(id) = self.config.replicas.id_by_addr(msg.source) else {
                         continue;
                     };
 
@@ -188,7 +187,7 @@ where
             return;
         }
 
-        let batch = (self.config.fairness_predicate)(self.requests.to_order());
+        let batch = self.config.fairness_predicate.select_batch(self.requests.to_order());
         if batch.is_empty() {
             log::error!("Selected an empty batch while there are still pending requests");
             return;
@@ -221,7 +220,7 @@ where
                 log::error!("Decided request {request_id:?} not found in request log!");
                 continue;
             };
-            let Some(client_addr) = self.config.clients.addr(request.data().client()) else {
+            let Some(client_addr) = self.config.clients.addr_by_id(request.data().client()) else {
                 log::error!("Unknown client ID in decision!");
                 continue;
             };
@@ -314,7 +313,8 @@ where
                     .iter()
                     .filter(|&r| {
                         let req_data = r.1.data();
-                        let Some(key) = self.config.clients.public_key(req_data.client()) else {
+                        let Some(key) = self.config.clients.public_key_by_id(req_data.client())
+                        else {
                             return false;
                         };
                         key.verify(req_data, r.1.signature()).is_ok()
@@ -428,7 +428,7 @@ where
 
     /// Returns the address of the current leader.
     fn leader_addr(&self) -> NodeAddr {
-        self.config.replicas.addr(self.regency.leader_id()).unwrap()
+        self.config.replicas.addr_by_id(self.regency.leader_id()).unwrap()
     }
 }
 
@@ -455,10 +455,11 @@ impl<'a, P: DecisionProof> LargestLog<'a, P> {
 
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
     use network::{
         crypto::{
-            keygen::{derive_private_public_keys, generate_key_pair, self_signed_cert},
-            signing::{CertificateDer, PrivateKey, PublicKey, Signed},
+            keygen::{derive_private_public_keys, generate_key_pair},
+            signing::{PrivateKey, PublicKey, Signed},
         },
         p2p::peer::*,
         trust::Trusted,
@@ -468,7 +469,7 @@ mod tests {
     use serde_wrapper::{deserialize, deserialize_no_log, serialize};
     use std::{
         collections::HashMap,
-        net::{IpAddr, Ipv4Addr},
+        net::{IpAddr, Ipv4Addr, SocketAddr},
         time::Duration,
     };
     use tokio::{sync::mpsc, time::timeout};
@@ -477,19 +478,17 @@ mod tests {
         common::{NodeAddr, NodeId, RegencyNumber},
         replica::{
             Replica, Synchronization,
-            config::{ReplicaConfig, ReplicaConfigBuilder},
+            config::ReplicaConfig,
             logs::DecisionLog,
             message::Forwarded,
             vpconsensus::{
-                Decision, MockVPConsensus, VPConsensusFactory,
+                Decision, MockVPConsensus,
                 test::{MockProof, MockVPProtocol},
             },
         },
         request::{Reply, Request},
         state::MockState,
-        tests::common::{
-            HOSTNAME, MockReceiver, MockSender, assert_task_does_not_panic, mock_fair,
-        },
+        tests::common::{MockFair, MockReceiver, MockSender, assert_task_does_not_panic},
     };
 
     const REPLICA_ID_COUNT: usize = 4;
@@ -523,7 +522,7 @@ mod tests {
         let (priv_key, _) = derive_private_public_keys(&generate_key_pair());
         let req = Request::new(unknown_client, 1, vec![]);
         let req = Signed::from_signer(req, &priv_key).unwrap();
-        client_to_replica.send(serialize_message(req, fixture.client_cert)).await.unwrap();
+        client_to_replica.send(serialize_message(req, fixture.client_addr)).await.unwrap();
         assert_task_does_not_panic(task, DEFAULT_ASSERT_WAIT).await;
     }
 
@@ -547,8 +546,8 @@ mod tests {
         let req = Request::new(CLIENT_ID, 1, vec![]);
         let req = Signed::from_signer(req, &priv_key).unwrap();
         let forwarded = Forwarded(vec![req]);
-        let cert = fixture.replica_infos[1].2.clone();
-        replica_to_replica.send(serialize_message(forwarded, cert)).await.unwrap();
+        let addr = fixture.replica_infos[1].0;
+        replica_to_replica.send(serialize_message(forwarded, addr)).await.unwrap();
         assert_task_does_not_panic(task, DEFAULT_ASSERT_WAIT).await;
     }
 
@@ -575,25 +574,25 @@ mod tests {
 
         // Send 3 Stop messages to reach the 2f+1 quorum
         let n = REPLICA_ID_COUNT - 1;
-        for (_, _, cert) in &fixture.replica_infos[..n] {
+        for (addr, _) in &fixture.replica_infos[..n] {
             let stop = Synchronization::<MockProof>::Stop(next_regency, HashMap::default());
-            replica_to_replica.send(serialize_message(stop, cert.clone())).await.unwrap();
+            replica_to_replica.send(serialize_message(stop, *addr)).await.unwrap();
         }
         // Send 3 StopData messages to reach the n-f quorum
-        for (i, (_, _, cert)) in fixture.replica_infos.iter().take(n).enumerate() {
+        for (i, (addr, _)) in fixture.replica_infos.iter().take(n).enumerate() {
             let log = Signed::from_signer(DecisionLog::new(), &fixture.replica_signers[i]).unwrap();
             let stopdata = Synchronization::<MockProof>::StopData(next_regency, log);
-            replica_to_replica.send(serialize_message(stopdata, cert.clone())).await.unwrap();
+            replica_to_replica.send(serialize_message(stopdata, *addr)).await.unwrap();
         }
 
         let mut log = DecisionLog::new();
         log.insert((Decision::new(vec![], 1), MockProof::Valid));
         let signed_log = Signed::from_signer(log, &fixture.replica_signers[0]).unwrap();
-        for (_, _, _) in fixture.replica_infos.iter().take(n) {
+        for (_, _) in fixture.replica_infos.iter().take(n) {
             let mut logs = HashMap::new();
             logs.insert(MY_ID, signed_log.clone());
             let sync = Synchronization::Sync(next_regency, logs);
-            let leader_cert = fixture.replica_infos[MY_ID].2.clone();
+            let leader_cert = fixture.replica_infos[MY_ID].0;
             replica_to_replica.send(serialize_message(sync, leader_cert)).await.unwrap();
         }
 
@@ -621,9 +620,9 @@ mod tests {
         let _ = fixture.replica.regency.try_force_change();
         let next_regency = fixture.replica.regency.next();
         let send_sync = async |regency: RegencyNumber,
-                               leader: CertificateDer<'static>,
+                               leader: SocketAddr,
                                log: Signed<DecisionLog<MockProof>>| {
-            for (_, _, _) in fixture.replica_infos.iter().take(REPLICA_ID_COUNT - 1) {
+            for (_, _) in fixture.replica_infos.iter().take(REPLICA_ID_COUNT - 1) {
                 let mut logs = HashMap::new();
                 logs.insert(MY_ID, log.clone());
                 let sync = Synchronization::<MockProof>::Sync(regency, logs);
@@ -637,20 +636,20 @@ mod tests {
 
         // Send 3 Stop messages to reach the 2f+1 quorum
         let n = REPLICA_ID_COUNT - 1;
-        for (_, _, cert) in fixture.replica_infos.iter().take(REPLICA_ID_COUNT - 1) {
+        for (addr, _) in fixture.replica_infos.iter().take(REPLICA_ID_COUNT - 1) {
             let stop = Synchronization::<MockProof>::Stop(next_regency, HashMap::default());
-            replica_to_replica.send(serialize_message(stop, cert.clone())).await.unwrap();
+            replica_to_replica.send(serialize_message(stop, *addr)).await.unwrap();
         }
         // Send 3 StopData messages to reach the n-f quorum
-        for (i, (_, _, cert)) in fixture.replica_infos.iter().take(n).enumerate() {
+        for (i, (addr, _)) in fixture.replica_infos.iter().take(n).enumerate() {
             let signed_log =
                 Signed::from_signer(DecisionLog::new(), &fixture.replica_signers[i]).unwrap();
             let stopdata = Synchronization::<MockProof>::StopData(next_regency, signed_log);
-            replica_to_replica.send(serialize_message(stopdata, cert.clone())).await.unwrap();
+            replica_to_replica.send(serialize_message(stopdata, *addr)).await.unwrap();
         }
 
         // Wrong leader
-        let leader = fixture.replica_infos[0].2.clone();
+        let leader = fixture.replica_infos[0].0;
         let signed_log =
             Signed::from_signer(DecisionLog::new(), &fixture.replica_signers[0]).unwrap();
         send_sync(next_regency, leader, signed_log).await;
@@ -658,12 +657,12 @@ mod tests {
         let wrong_reg = 0;
         let signed_log =
             Signed::from_signer(DecisionLog::new(), &fixture.replica_signers[MY_ID]).unwrap();
-        send_sync(wrong_reg, fixture.replica_infos[MY_ID].2.clone(), signed_log.clone()).await;
+        send_sync(wrong_reg, fixture.replica_infos[MY_ID].0, signed_log.clone()).await;
         // Malformed log with a missing sequence number
         let mut log = DecisionLog::new();
         log.insert((Decision::new(vec![], 1), MockProof::Valid));
         log.insert((Decision::new(vec![], 3), MockProof::Valid));
-        send_sync(next_regency, fixture.replica_infos[MY_ID].2.clone(), signed_log).await;
+        send_sync(next_regency, fixture.replica_infos[MY_ID].0, signed_log).await;
 
         tokio::task::yield_now().await;
         assert_task_does_not_panic(task, DEFAULT_ASSERT_WAIT).await;
@@ -689,13 +688,13 @@ mod tests {
         let send_stopdata = async |log: DecisionLog<MockProof>| {
             // Send 3 StopData messages to ensure that the malformed logs are not counted
             // towards the StopData quorum
-            for (i, (_, _, cert)) in
+            for (i, (addr, _)) in
                 fixture.replica_infos.iter().take(REPLICA_ID_COUNT - 1).enumerate()
             {
                 let signed_log =
                     Signed::from_signer(log.clone(), &fixture.replica_signers[i]).unwrap();
                 let stopdata = Synchronization::<MockProof>::StopData(next_regency, signed_log);
-                replica_to_replica.send(serialize_message(stopdata, cert.clone())).await.unwrap();
+                replica_to_replica.send(serialize_message(stopdata, *addr)).await.unwrap();
             }
         };
 
@@ -704,9 +703,9 @@ mod tests {
         });
 
         // Send 3 Stop messages to reach the 2f+1 quorum
-        for (_, _, cert) in fixture.replica_infos.iter().take(REPLICA_ID_COUNT - 1) {
+        for (addr, _) in fixture.replica_infos.iter().take(REPLICA_ID_COUNT - 1) {
             let stop = Synchronization::<MockProof>::Stop(next_regency, HashMap::default());
-            replica_to_replica.send(serialize_message(stop, cert.clone())).await.unwrap();
+            replica_to_replica.send(serialize_message(stop, *addr)).await.unwrap();
         }
         // Send 3 logs missing a consensus instance
         let mut log = DecisionLog::new();
@@ -745,20 +744,20 @@ mod tests {
         });
 
         // Send 3 Stop messages to reach the 2f+1 quorum
-        for (_, _, cert) in fixture.replica_infos.iter().take(REPLICA_ID_COUNT - 1) {
+        for (addr, _) in fixture.replica_infos.iter().take(REPLICA_ID_COUNT - 1) {
             let stop = Synchronization::<MockProof>::Stop(next_regency, HashMap::default());
-            replica_to_replica.send(serialize_message(stop, cert.clone())).await.unwrap();
+            replica_to_replica.send(serialize_message(stop, *addr)).await.unwrap();
         }
         // Correct leader, but wrong regency number.
         // Send 3 StopData messages to ensure that the malformed messages are not counted
         // towards the StopData quorum
         let n = REPLICA_ID_COUNT - 1;
         let wrong_regency = 0;
-        for (i, (_, _, cert)) in fixture.replica_infos.iter().take(n).enumerate() {
+        for (i, (addr, _)) in fixture.replica_infos.iter().take(n).enumerate() {
             let signed_log =
                 Signed::from_signer(DecisionLog::new(), &fixture.replica_signers[i]).unwrap();
             let stopdata = Synchronization::<MockProof>::StopData(wrong_regency, signed_log);
-            replica_to_replica.send(serialize_message(stopdata, cert.clone())).await.unwrap();
+            replica_to_replica.send(serialize_message(stopdata, *addr)).await.unwrap();
         }
         tokio::task::yield_now().await;
         assert_task_does_not_panic(task, DEFAULT_ASSERT_WAIT).await;
@@ -772,7 +771,7 @@ mod tests {
         let config = default_config(MY_ID, private_key);
         let mut fixture =
             Fixture::new(REPLICA_ID_COUNT, config, public_key).with_default_consensus();
-        let my_cert = fixture.replica_infos[MY_ID].2.clone();
+        let my_addr = fixture.replica_infos[MY_ID].0;
 
         let (replica_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
         fixture.replica.receiver.expect_rx().return_var(rx);
@@ -791,15 +790,15 @@ mod tests {
 
         // Send 3 Stop messages to reach the 2f+1 quorum
         let n = REPLICA_ID_COUNT - 1;
-        for (_, _, cert) in fixture.replica_infos.iter().take(n) {
+        for (addr, _) in fixture.replica_infos.iter().take(n) {
             let stop = Synchronization::<MockProof>::Stop(next_regency, HashMap::default());
-            replica_to_replica.send(serialize_message(stop, cert.clone())).await.unwrap();
+            replica_to_replica.send(serialize_message(stop, *addr)).await.unwrap();
         }
         // Send StopData to the wrong leader
         let signed_log =
             Signed::from_signer(DecisionLog::new(), &fixture.replica_signers[0]).unwrap();
         let stopdata = Synchronization::<MockProof>::StopData(next_regency, signed_log);
-        replica_to_replica.send(serialize_message(stopdata, my_cert)).await.unwrap();
+        replica_to_replica.send(serialize_message(stopdata, my_addr)).await.unwrap();
         tokio::task::yield_now().await;
         assert_task_does_not_panic(task, DEFAULT_ASSERT_WAIT).await;
     }
@@ -837,9 +836,9 @@ mod tests {
 
         // Send 3 Stop messages to reach the 2f+1 quorum
         let n = REPLICA_ID_COUNT - 1;
-        for (_, _, cert) in fixture.replica_infos.iter().take(n) {
+        for (addr, _) in fixture.replica_infos.iter().take(n) {
             let stop = Synchronization::<MockProof>::Stop(next_regency, HashMap::default());
-            replica_to_replica.send(serialize_message(stop, cert.clone())).await.unwrap();
+            replica_to_replica.send(serialize_message(stop, *addr)).await.unwrap();
         }
         tokio::task::yield_now().await;
         assert_task_does_not_panic(task, DEFAULT_ASSERT_WAIT).await;
@@ -865,10 +864,10 @@ mod tests {
         });
 
         // Send 3 Stop messages with the same replica as the source
-        let cert = fixture.replica_infos[1].2.clone();
+        let addr = fixture.replica_infos[1].0.clone();
         for _ in 0..REPLICA_ID_COUNT - 1 {
             let stop = Synchronization::<MockProof>::Stop(next_reg, HashMap::default());
-            replica_to_replica.send(serialize_message(stop, cert.clone())).await.unwrap();
+            replica_to_replica.send(serialize_message(stop, addr)).await.unwrap();
         }
         tokio::task::yield_now().await;
         assert_task_does_not_panic(task, DEFAULT_ASSERT_WAIT).await;
@@ -896,7 +895,7 @@ mod tests {
 
         let request = Request::new(CLIENT_ID, 1, vec![]);
         let request = Signed::from_signer(request, &fixture.client_signer).unwrap();
-        client_to_replica.send(serialize_message(request, fixture.client_cert)).await.unwrap();
+        client_to_replica.send(serialize_message(request, fixture.client_addr)).await.unwrap();
         assert_task_does_not_panic(task, DEFAULT_ASSERT_WAIT).await;
     }
 
@@ -905,15 +904,8 @@ mod tests {
         const REQUEST_TIMEOUT: Duration = Duration::from_millis(10);
         const ASSERT_WAIT: Duration = Duration::from_millis(100);
         let (private_key, public_key) = derive_private_public_keys(&generate_key_pair());
-        let config = ReplicaConfigBuilder::new()
-            .id(0)
-            .private_key(private_key)
-            .request_timeout(REQUEST_TIMEOUT)
-            .fairness_predicate(mock_fair(DEFAULT_FAIRNESS_BUF_SIZE))
-            .trusted_replicas(Trusted::new(vec![]))
-            .trusted_clients(Trusted::new(vec![]))
-            .build()
-            .unwrap();
+        let mut config = default_config(0, private_key);
+        config.request_timeout = REQUEST_TIMEOUT;
         let mut fixture =
             Fixture::new(REPLICA_ID_COUNT, config, public_key).with_default_consensus();
 
@@ -945,7 +937,7 @@ mod tests {
 
         let request = Request::new(CLIENT_ID, 1, vec![]);
         let request = Signed::from_signer(request, &fixture.client_signer).unwrap();
-        client_to_replica.send(serialize_message(request, fixture.client_cert)).await.unwrap();
+        client_to_replica.send(serialize_message(request, fixture.client_addr)).await.unwrap();
         assert_task_does_not_panic(task, ASSERT_WAIT).await;
     }
 
@@ -955,15 +947,8 @@ mod tests {
         const REQUEST_TIMEOUT: Duration = Duration::from_millis(500);
         const ASSERT_WAIT: Duration = Duration::from_millis(50);
         let (private_key, public_key) = derive_private_public_keys(&generate_key_pair());
-        let config = ReplicaConfigBuilder::new()
-            .id(0)
-            .private_key(private_key)
-            .request_timeout(REQUEST_TIMEOUT)
-            .fairness_predicate(mock_fair(DEFAULT_FAIRNESS_BUF_SIZE))
-            .trusted_replicas(Trusted::new(vec![]))
-            .trusted_clients(Trusted::new(vec![]))
-            .build()
-            .unwrap();
+        let mut config = default_config(0, private_key);
+        config.request_timeout = REQUEST_TIMEOUT;
         let mut fixture =
             Fixture::new(REPLICA_ID_COUNT, config, public_key).with_default_consensus();
 
@@ -983,7 +968,7 @@ mod tests {
         let req = Request::new(CLIENT_ID, 1, vec![]);
         let req = Signed::from_signer(req, &fixture.client_signer).unwrap();
         let forwarded = Forwarded(vec![req]);
-        let source = fixture.replica_infos[1].2.clone();
+        let source = fixture.replica_infos[1].0;
         replica_to_replica.send(serialize_message(forwarded, source)).await.unwrap();
         assert_task_does_not_panic(task, ASSERT_WAIT).await;
     }
@@ -1013,7 +998,7 @@ mod tests {
 
         let request = Request::new(CLIENT_ID, 1, vec![]);
         let request = Signed::from_signer(request, &fixture.client_signer).unwrap();
-        client_to_replica.send(serialize_message(request, fixture.client_cert)).await.unwrap();
+        client_to_replica.send(serialize_message(request, fixture.client_addr)).await.unwrap();
         assert_task_does_not_panic(task, assert_wait).await;
     }
 
@@ -1024,15 +1009,8 @@ mod tests {
         const EXPECTED_ANSWER: u32 = START_VALUE + 1;
         const REQUEST_TIMEOUT: Duration = Duration::from_millis(500);
         let (private_key, public_key) = derive_private_public_keys(&generate_key_pair());
-        let config = ReplicaConfigBuilder::new()
-            .id(0)
-            .private_key(private_key)
-            .request_timeout(REQUEST_TIMEOUT)
-            .fairness_predicate(mock_fair(DEFAULT_FAIRNESS_BUF_SIZE))
-            .trusted_replicas(Trusted::new(vec![]))
-            .trusted_clients(Trusted::new(vec![]))
-            .build()
-            .unwrap();
+        let mut config = default_config(0, private_key);
+        config.request_timeout = REQUEST_TIMEOUT;
         let mut fixture = Fixture::new(REPLICA_ID_COUNT, config, public_key);
         let (net_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
         fixture.replica.receiver.expect_rx().return_var(rx);
@@ -1041,14 +1019,14 @@ mod tests {
         let mut seq = mockall::Sequence::new();
 
         let net_to_replica_ = net_to_replica.clone();
-        let own_cert = fixture.replica_infos[0].2.clone();
+        let own_addr = fixture.replica_infos[0].0;
         fixture.replica.consensus.expect_is_deciding().in_sequence(&mut seq).return_const(false);
         fixture.replica.consensus.expect_propose().in_sequence(&mut seq).return_once(
             move |_, batch, _| {
                 log::info!("Replica proposes batch to VP-Consensus");
                 let proto = MockVPProtocol(batch);
                 tokio::spawn(async move {
-                    let _ = net_to_replica_.send(serialize_message(&proto, own_cert)).await;
+                    let _ = net_to_replica_.send(serialize_message(&proto, own_addr)).await;
                 });
             },
         );
@@ -1058,9 +1036,11 @@ mod tests {
                 Some((Decision::new(batch.0, 1), MockProof::Valid))
             },
         );
-        fixture.replica.consensus.expect_verify_proof().in_sequence(&mut seq).returning(|_, p| {
-            if matches!(p, MockProof::Valid) { Ok(()) } else { Err("Not valid".into()) }
-        });
+        fixture.replica.consensus.expect_verify_proof().in_sequence(&mut seq).returning(
+            |_, p, _| {
+                if matches!(p, MockProof::Valid) { Ok(()) } else { Err("Not valid".into()) }
+            },
+        );
         fixture.replica.state.expect_execute().in_sequence(&mut seq).return_once(|n| {
             log::info!("Replica executes the command");
             let number = deserialize::<u32>(n).unwrap();
@@ -1084,7 +1064,7 @@ mod tests {
         let n = serialize(&START_VALUE).unwrap();
         let request = Request::new(CLIENT_ID, 1, n);
         let request = Signed::from_signer(request, &fixture.client_signer).unwrap();
-        net_to_replica.send(serialize_message(request, fixture.client_cert)).await.unwrap();
+        net_to_replica.send(serialize_message(request, fixture.client_addr)).await.unwrap();
         tokio::task::yield_now().await;
 
         let answer = timeout(REQUEST_TIMEOUT, rx_answer.recv()).await;
@@ -1096,13 +1076,13 @@ mod tests {
     #[tokio::test]
     async fn discard_empty_batch() {
         let (private_key, public_key) = derive_private_public_keys(&generate_key_pair());
-        // max_batch = 0
-        let config = ReplicaConfigBuilder::new()
+        let config = ReplicaConfig::builder()
             .id(0)
             .private_key(private_key)
-            .fairness_predicate(mock_fair(0))
-            .trusted_replicas(Trusted::new(vec![]))
-            .trusted_clients(Trusted::new(vec![]))
+            // Always select an empty batch
+            .fairness_predicate(Box::new(MockFair { max_per_batch: 0 }))
+            .trusted_replicas(make_temp_trusted())
+            .trusted_clients(make_temp_trusted())
             .build()
             .unwrap();
         let mut fixture =
@@ -1119,7 +1099,7 @@ mod tests {
 
         let request = Request::new(CLIENT_ID, 1, vec![]);
         let request = Signed::from_signer(request, &fixture.client_signer).unwrap();
-        client_to_replica.send(serialize_message(request, fixture.client_cert)).await.unwrap();
+        client_to_replica.send(serialize_message(request, fixture.client_addr)).await.unwrap();
         assert_task_does_not_panic(task, DEFAULT_ASSERT_WAIT).await;
     }
 
@@ -1129,15 +1109,8 @@ mod tests {
         const REQUEST_TIMEOUT: Duration = Duration::from_millis(500);
         const ASSERT_WAIT: Duration = Duration::from_millis(250);
         let (private_key, public_key) = derive_private_public_keys(&generate_key_pair());
-        let config = ReplicaConfigBuilder::new()
-            .id(0)
-            .private_key(private_key)
-            .request_timeout(REQUEST_TIMEOUT)
-            .fairness_predicate(mock_fair(DEFAULT_FAIRNESS_BUF_SIZE))
-            .trusted_replicas(Trusted::new(vec![]))
-            .trusted_clients(Trusted::new(vec![]))
-            .build()
-            .unwrap();
+        let mut config = default_config(0, private_key);
+        config.request_timeout = REQUEST_TIMEOUT;
         let mut fixture =
             Fixture::new(REPLICA_ID_COUNT, config, public_key).with_default_consensus();
 
@@ -1156,7 +1129,7 @@ mod tests {
 
         let request = Request::new(CLIENT_ID, 1, vec![]);
         let request = Signed::from_signer(request, &fixture.client_signer).unwrap();
-        client_to_replica.send(serialize_message(request, fixture.client_cert)).await.unwrap();
+        client_to_replica.send(serialize_message(request, fixture.client_addr)).await.unwrap();
         assert_task_does_not_panic(task, ASSERT_WAIT).await;
     }
 
@@ -1180,7 +1153,7 @@ mod tests {
         let wrong_seq = 10;
         let request = Request::new(CLIENT_ID, wrong_seq, vec![]);
         let request = Signed::from_signer(request, &fixture.client_signer).unwrap();
-        client_to_replica.send(serialize_message(request, fixture.client_cert)).await.unwrap();
+        client_to_replica.send(serialize_message(request, fixture.client_addr)).await.unwrap();
         assert_task_does_not_panic(task, DEFAULT_ASSERT_WAIT).await;
     }
 
@@ -1201,15 +1174,15 @@ mod tests {
         });
 
         let invalid = Vec::<u8>::new();
-        client_to_replica.send(serialize_message(invalid, fixture.client_cert)).await.unwrap();
+        client_to_replica.send(serialize_message(invalid, fixture.client_addr)).await.unwrap();
         assert_task_does_not_panic(task, DEFAULT_ASSERT_WAIT).await;
     }
 
     struct Fixture {
         replica: Replica<MockState, MockSender, MockReceiver, MockVPConsensus>,
-        replica_infos: Vec<(NodeAddr, PublicKey, CertificateDer<'static>)>,
+        replica_infos: Vec<(NodeAddr, PublicKey)>,
         replica_signers: Vec<PrivateKey>,
-        client_cert: CertificateDer<'static>,
+        client_addr: SocketAddr,
         client_signer: PrivateKey,
     }
 
@@ -1220,43 +1193,35 @@ mod tests {
 
             let keypairs: Vec<_> = (0..replica_count).map(|_| generate_key_pair()).collect();
             let mut keys = generate_private_public_keys(&keypairs);
-            let certs = generate_certs(&keypairs);
             keys[config.id] = (config.private_key.clone(), public_key);
             let replica_infos: Vec<_> = (0..replica_count)
-                .map(|i| {
-                    (
-                        format!("127.0.0.1:{}", 5000 + i).parse().unwrap(),
-                        keys[i].1,
-                        certs[i].clone(),
-                    )
-                })
+                .map(|i| (format!("127.0.0.1:{}", 5000 + i).parse().unwrap(), keys[i].1))
                 .collect();
             let client_keypair = [generate_key_pair()];
             let client_keys = generate_private_public_keys(&client_keypair).remove(0);
-            let client_cert = self_signed_cert(&client_keypair[0], HOSTNAME);
 
             let trusted_replicas = Trusted::new(replica_infos.clone());
-            let client_info = vec![(CLIENT_ADDR, client_keys.1, client_cert.clone())];
+            let client_info = vec![(CLIENT_ADDR, client_keys.1)];
             config.replicas = trusted_replicas;
             config.clients = Trusted::new(client_info);
 
             Fixture {
                 replica: Replica::new(
-                    MockConsensusFactory {},
+                    MockVPConsensus::new(),
                     config,
                     MockState::new(),
                     (MockSender::new(), MockReceiver::new()),
                 ),
                 replica_infos,
                 replica_signers: keys.into_iter().map(|k| k.0).collect(),
-                client_cert,
+                client_addr: CLIENT_ADDR,
                 client_signer: client_keys.0,
             }
         }
 
         fn with_default_consensus(mut self) -> Self {
             self.replica.consensus.expect_handle_message().return_const(None);
-            self.replica.consensus.expect_verify_proof().returning(|_, p| {
+            self.replica.consensus.expect_verify_proof().returning(|_, p, _| {
                 if matches!(p, MockProof::Valid) { Ok(()) } else { Err("Not valid".into()) }
             });
             self.replica.consensus.expect_is_deciding().return_const(false);
@@ -1264,37 +1229,33 @@ mod tests {
         }
     }
 
-    struct MockConsensusFactory {}
-
-    impl VPConsensusFactory<MockVPConsensus> for MockConsensusFactory {
-        fn create(self, _: Trusted, _: Trusted, _: PrivateKey) -> MockVPConsensus {
-            MockVPConsensus::new()
-        }
-    }
-
     fn default_config(id: NodeId, key: PrivateKey) -> ReplicaConfig {
-        ReplicaConfigBuilder::new()
+        ReplicaConfig::builder()
             .id(id)
             .private_key(key)
             .request_timeout(DEFAULT_REQUEST_TIMEOUT)
             .timeout_buffer_size(DEFAULT_TIMEOUT_BUFFER_SIZE)
-            .fairness_predicate(mock_fair(DEFAULT_FAIRNESS_BUF_SIZE))
+            .fairness_predicate(Box::new(MockFair { max_per_batch: DEFAULT_FAIRNESS_BUF_SIZE }))
             // Will be overwritten in FixtureReplica's constructor
-            .trusted_replicas(Trusted::new(vec![]))
-            .trusted_clients(Trusted::new(vec![]))
+            .trusted_replicas(make_temp_trusted())
+            .trusted_clients(make_temp_trusted())
             .build()
             .unwrap()
     }
 
-    fn serialize_message<T: Serialize>(kind: T, source: CertificateDer<'static>) -> Message {
-        Message::new(serialize(&kind).unwrap(), source)
+    fn make_temp_trusted() -> Trusted {
+        Trusted::new(
+            std::iter::once("127.0.0.1:1".parse::<SocketAddr>().unwrap())
+                .zip(std::iter::once(derive_private_public_keys(&generate_key_pair()).1))
+                .collect(),
+        )
+    }
+
+    fn serialize_message<T: Serialize>(kind: T, source: SocketAddr) -> Message {
+        Message::new(Bytes::from(serialize(&kind).unwrap()), source)
     }
 
     fn generate_private_public_keys(keypairs: &[KeyPair]) -> Vec<(PrivateKey, PublicKey)> {
         keypairs.iter().map(derive_private_public_keys).collect()
-    }
-
-    fn generate_certs(keypairs: &[KeyPair]) -> Vec<CertificateDer<'static>> {
-        keypairs.iter().map(|p| self_signed_cert(p, HOSTNAME)).collect()
     }
 }

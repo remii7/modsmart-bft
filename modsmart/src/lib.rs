@@ -7,11 +7,10 @@ pub mod state;
 
 mod buffer;
 
+pub use network::{crypto::signing, p2p, trust};
+
 #[cfg(feature = "keygen")]
 pub use network::crypto::keygen;
-#[cfg(feature = "quic")]
-pub use network::p2p::quic;
-pub use network::{crypto::signing, p2p::peer, trust};
 
 #[cfg(test)]
 mod tests;

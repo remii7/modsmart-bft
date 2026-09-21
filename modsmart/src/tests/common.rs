@@ -8,16 +8,13 @@ use network::p2p::peer::{
     BroadcastResultHandle, Message, PeerReceiver, PeerSender, SendResultHandle,
 };
 
-use crate::replica::config::FairnessPredicate;
-
-pub(crate) const HOSTNAME: &str = "localhost";
+use crate::replica::{fair::Fair, logs::RequestsById};
 
 mock! {
     pub Sender {}
     impl PeerSender for Sender {
         fn send(&self, to: SocketAddr, data: Bytes) -> SendResultHandle;
         fn broadcast(&self, peers: &[SocketAddr], data: Bytes) -> BroadcastResultHandle;
-        fn address(&self) -> SocketAddr;
     }
 }
 mock! {
@@ -27,8 +24,14 @@ mock! {
     }
 }
 
-pub(crate) fn mock_fair(max_batch: usize) -> Box<dyn FairnessPredicate> {
-    Box::new(move |to_order| to_order.keys().take(max_batch).copied().collect())
+pub(crate) struct MockFair {
+    pub(crate) max_per_batch: usize,
+}
+
+impl Fair for MockFair {
+    fn select_batch(&mut self, requests: &RequestsById) -> Vec<crate::request::RequestId> {
+        requests.keys().take(self.max_per_batch).copied().collect()
+    }
 }
 
 pub(crate) async fn assert_task_does_not_panic(task: tokio::task::JoinHandle<()>, wait: Duration) {

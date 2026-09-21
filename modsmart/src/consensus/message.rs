@@ -2,12 +2,12 @@ use std::error::Error;
 
 use crate::{
     common::{ConsensusInstance, NodeId, RegencyNumber},
-    consensus::{CommitProof, ConsensusContext, digest::BatchDigest},
+    consensus::{CommitProof, digest::BatchDigest},
     replica::{context::ReplicaContext, logs::BatchUpdate, vpconsensus::ProtocolMessage},
     request::Request,
     signing::Signed,
 };
-use network::{crypto::signing::Verifier, p2p::peer::PeerSender};
+use network::crypto::signing::Verifier;
 use serde::{Deserialize, Serialize};
 
 /// Represents a message from the consensus sub-protocol.
@@ -69,9 +69,8 @@ impl ConsensusMessage {
         &self.kind
     }
 
-    pub(crate) fn is_valid_preprepare<S: PeerSender>(
+    pub(crate) fn is_valid_preprepare(
         &self, from: NodeId, ctx: &mut ReplicaContext<'_, CommitProof>,
-        shared: &ConsensusContext<'_, S>,
     ) -> Result<BatchUpdate, Box<dyn Error + Send + Sync>> {
         let ConsensusMessageKind::PrePrepare(batch) = self.kind() else {
             return Err("Not a PrePrepare message".into());
@@ -79,17 +78,17 @@ impl ConsensusMessage {
         if self.regency() != ctx.regency.current() || from != ctx.regency.leader_id() {
             return Err("Invalid regency or leader".into());
         }
-        ctx.requests.validate_batch(batch, ctx.state, shared.trusted_clients)
+        ctx.requests.validate_batch(batch, ctx.state, &ctx.config.clients)
     }
 
-    pub(crate) fn is_valid_prepare<S: PeerSender>(
+    pub(crate) fn is_valid_prepare(
         &self, from: NodeId, current_digest: Option<BatchDigest>,
-        ctx: &mut ReplicaContext<'_, CommitProof>, shared: &ConsensusContext<'_, S>,
+        ctx: &mut ReplicaContext<'_, CommitProof>,
     ) -> bool {
         let ConsensusMessageKind::Prepare(signed_digest) = self.kind() else {
             return false;
         };
-        let Some(key) = shared.trusted_replicas.public_key(from) else {
+        let Some(key) = ctx.config.replicas.public_key_by_id(from) else {
             return false;
         };
         self.regency() == ctx.regency.current()
@@ -97,14 +96,14 @@ impl ConsensusMessage {
             && key.verify(signed_digest.data(), signed_digest.signature()).is_ok()
     }
 
-    pub(crate) fn is_valid_commit<S: PeerSender>(
+    pub(crate) fn is_valid_commit(
         &self, from: NodeId, current_digest: Option<BatchDigest>,
-        ctx: &mut ReplicaContext<'_, CommitProof>, shared: &ConsensusContext<'_, S>,
+        ctx: &mut ReplicaContext<'_, CommitProof>,
     ) -> bool {
         let ConsensusMessageKind::Commit(signed_digest) = self.kind() else {
             return false;
         };
-        let Some(key) = shared.trusted_replicas.public_key(from) else {
+        let Some(key) = ctx.config.replicas.public_key_by_id(from) else {
             return false;
         };
         self.regency() == ctx.regency.current()

@@ -4,7 +4,7 @@ use std::{error::Error, net::SocketAddr};
 use bytes::Bytes;
 use tokio::{sync::mpsc, task::JoinHandle};
 
-use crate::crypto::signing::CertificateDer;
+use crate::common::DynError;
 
 /// Network node that can send messages over the network.
 pub trait PeerSender {
@@ -22,9 +22,6 @@ pub trait PeerSender {
     /// message.
     /// Returns a list of [`JoinHandle`]s that can optionally be awaited to check for errors.
     fn broadcast(&self, peers: &[SocketAddr], data: Bytes) -> BroadcastResultHandle;
-
-    /// Returns the local address this peer's endpoint is bound to.
-    fn address(&self) -> SocketAddr;
 }
 
 /// Network node that can receive messages from the network.
@@ -34,36 +31,39 @@ pub trait PeerReceiver {
 }
 
 /// Message received from a peer. Its contents are in a serialized format established by the
-/// application. The certificate uniquely identifies the sender.
+/// application and also carry a digital signature. The address uniquely identifies the sender.
 #[derive(Clone)]
 pub struct Message {
-    pub data: Vec<u8>,
-    pub source: CertificateDer<'static>,
+    pub data: Bytes,
+    pub source: SocketAddr,
 }
 
-pub type SendResultHandle = JoinHandle<Result<(), TaskError>>;
+/// Cancellable handle for a send operation.
+pub type SendResultHandle = JoinHandle<Result<(), DynError>>;
+/// Sequence of cancellable handles for each send operation invoked by a broadcast.
 pub type BroadcastResultHandle = Vec<SendResultHandle>;
-pub type TaskError = Box<dyn Error + Send + Sync>;
 
 impl Message {
     #[must_use]
-    pub fn new(data: Vec<u8>, source: CertificateDer<'static>) -> Self {
+    pub fn new(data: Bytes, source: SocketAddr) -> Self {
         Self { data, source }
     }
 }
 
 #[derive(Debug)]
-pub enum TaskErrorType {
+pub enum PeerError {
     UnknownPeer(SocketAddr),
     ConnectionFailed(SocketAddr),
+    ReceiveFailed(String),
 }
 
-impl Error for TaskErrorType {}
-impl fmt::Display for TaskErrorType {
+impl Error for PeerError {}
+impl fmt::Display for PeerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            TaskErrorType::UnknownPeer(addr) => write!(f, "Unknown address: {addr}"),
-            TaskErrorType::ConnectionFailed(addr) => write!(f, "Failed to connect to {addr}"),
+            PeerError::UnknownPeer(addr) => write!(f, "Unknown address: {addr}"),
+            PeerError::ConnectionFailed(addr) => write!(f, "Failed to connect to {addr}"),
+            PeerError::ReceiveFailed(e) => write!(f, "Failed to receive message: {e}"),
         }
     }
 }

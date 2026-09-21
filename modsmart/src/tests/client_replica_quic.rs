@@ -90,46 +90,41 @@ fn setup_correct_replicas_for_echo(correct: usize) -> (Fixture, JoinSet<()>) {
 }
 
 mod fixture {
-    use std::{collections::HashMap, error::Error, mem, net::SocketAddr, time::Duration};
+    use std::{error::Error, mem, net::SocketAddr, sync::Arc, time::Duration};
 
     use bytes::Bytes;
     use network::{
         crypto::{
-            keygen::{derive_private_public_keys, generate_key_pair, self_signed_cert},
-            signing::{CertificateDer, PrivateKey, PublicKey, Signable},
+            keygen::{derive_private_public_keys, generate_key_pair},
+            signing::{PrivateKey, PublicKey, Signable},
         },
         p2p::{
-            peer::PeerSender,
-            quic::{QuicPeer, QuicSender, SimpleReceiver},
+            auth_impl::StandardAuth,
+            tcp::{TcpPeer, TcpReceiver, TcpSender},
         },
         trust::Trusted,
     };
-    use rcgen::KeyPair;
     use serde::{Deserialize, Serialize};
     use serde_wrapper::serialize;
 
     use crate::{
-        client::{Client, config::ClientConfigBuilder},
+        client::{Client, config::ClientConfig},
         common::{ConsensusInstance, NodeAddr, NodeId},
         replica::{
             Replica,
-            config::{ReplicaConfig, ReplicaConfigBuilder},
+            config::ReplicaConfig,
             context::ReplicaContext,
-            vpconsensus::{
-                Decision, ProtocolMessage, VPConsensus, VPConsensusFactory, test::MockProof,
-            },
+            vpconsensus::{Decision, ProtocolMessage, VPConsensus, test::MockProof},
         },
         request::RequestId,
         state::MockState,
-        tests::common::mock_fair,
+        tests::common::MockFair,
     };
 
     pub(crate) const DEFAULT_REPLICA_COUNT: usize = 4;
     const REPLICA_BASE_PORT: usize = 5000;
 
     const CLIENT_PORT: u16 = 6000;
-
-    const HOSTNAME: &str = "localhost";
 
     const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_millis(500);
     const DEFAULT_TIMEOUT_BUFFER_SIZE: usize = 256;
@@ -143,9 +138,8 @@ mod fixture {
         RegencyChangeCorrectReplica,
     }
 
-    pub(crate) struct MockConsensus<S: PeerSender> {
+    pub(crate) struct MockConsensus {
         role: RoleType,
-        sender: S,
         own_address: NodeAddr,
         // Used in the regency change test by RegencyChangeCorrectReplica
         pending: Vec<RequestId>,
@@ -153,19 +147,19 @@ mod fixture {
         instance: ConsensusInstance,
     }
 
-    impl<S: PeerSender> MockConsensus<S> {
-        pub(crate) fn new(role: RoleType, sender: S, own_address: NodeAddr) -> Self {
-            Self { role, sender, own_address, pending: Vec::new(), deciding: false, instance: 1 }
+    impl MockConsensus {
+        pub(crate) fn new(role: RoleType, own_address: NodeAddr) -> Self {
+            Self { role, own_address, pending: Vec::new(), deciding: false, instance: 1 }
         }
     }
 
-    impl<S: PeerSender> VPConsensus for MockConsensus<S> {
+    impl VPConsensus for MockConsensus {
         // Dirty shortcut so that decisions can be created in propose() and timeout()
         type Protocol = FakeProtocol;
         type Proof = MockProof;
 
         fn verify_proof(
-            &self, _: &Decision, proof: &Self::Proof,
+            &self, _: &Decision, proof: &Self::Proof, _: &Trusted,
         ) -> Result<(), Box<dyn Error + Send + Sync>> {
             match proof {
                 MockProof::Valid => Ok(()),
@@ -183,14 +177,14 @@ mod fixture {
 
         fn propose(
             &mut self, _: ConsensusInstance, mut batch: Vec<RequestId>,
-            _: ReplicaContext<'_, Self::Proof>,
+            ctx: ReplicaContext<'_, Self::Proof>,
         ) {
             self.deciding = true;
             match self.role {
                 RoleType::Echo => {
                     let decision = Decision::new(batch, self.instance);
                     let proto = FakeProtocol((decision, MockProof::Valid));
-                    self.sender.send(self.own_address, Bytes::from(serialize(&proto).unwrap()));
+                    ctx.sender.send(self.own_address, Bytes::from(serialize(&proto).unwrap()));
                 }
                 RoleType::RegencyChangeFaultyLeader => {
                     log::error!("Faulty leader: ignoring propose");
@@ -201,7 +195,7 @@ mod fixture {
             }
         }
 
-        fn timeout(&mut self, instance: ConsensusInstance, _: ReplicaContext<'_, Self::Proof>) {
+        fn timeout(&mut self, instance: ConsensusInstance, ctx: ReplicaContext<'_, Self::Proof>) {
             match self.role {
                 RoleType::Echo => {}
                 RoleType::RegencyChangeFaultyLeader => {
@@ -211,7 +205,7 @@ mod fixture {
                     let ids = mem::take(&mut self.pending);
                     let decision = Decision::new(ids, instance);
                     let proto = FakeProtocol((decision, MockProof::Valid));
-                    self.sender.send(self.own_address, Bytes::from(serialize(&proto).unwrap()));
+                    ctx.sender.send(self.own_address, Bytes::from(serialize(&proto).unwrap()));
                 }
             }
         }
@@ -231,15 +225,11 @@ mod fixture {
     }
 
     pub(crate) struct Fixture {
-        pub client: Client<QuicSender>,
+        pub client: Client<TcpSender<StandardAuth>>,
         replica_keys: Vec<(PrivateKey, PublicKey)>,
-        replica_certs: Vec<CertificateDer<'static>>,
-        client_pair: KeyPair,
         client_keys: (PrivateKey, PublicKey),
-        client_cert: CertificateDer<'static>,
         replica_addresses: Vec<NodeAddr>,
         client_address: NodeAddr,
-        hostname_map: HashMap<NodeAddr, String>,
         last_replica_id: usize,
     }
 
@@ -257,39 +247,21 @@ mod fixture {
             let replica_pairs: Vec<_> = (0..replica_count).map(|_| generate_key_pair()).collect();
             let replica_keys: Vec<_> =
                 replica_pairs.iter().map(&derive_private_public_keys).collect();
-            let replica_certs: Vec<_> =
-                replica_pairs.iter().map(|p| self_signed_cert(p, HOSTNAME)).collect();
-            let replica_info: Vec<_> = replica_addresses
-                .iter()
-                .copied()
-                .zip(replica_keys.iter().map(|k| k.1))
-                .zip(replica_certs.iter().cloned())
-                .map(|it| (it.0.0, it.0.1, it.1))
-                .collect();
+            let replica_info: Vec<_> =
+                replica_addresses.iter().copied().zip(replica_keys.iter().map(|k| k.1)).collect();
+            let trusted_replicas = Trusted::new(replica_info);
 
             let client_pair = generate_key_pair();
             let client_keys = derive_private_public_keys(&client_pair);
-            let client_cert = self_signed_cert(&client_pair, HOSTNAME);
-
-            let client_plus_replica_certs: Vec<_> =
-                std::iter::once(client_cert.clone()).chain(replica_certs.clone()).collect();
             let client_address: SocketAddr = format!("127.0.0.1:{CLIENT_PORT}").parse().unwrap();
-            let hostname_map: HashMap<_, _> = std::iter::once(&client_address)
-                .chain(replica_addresses.iter())
-                .map(|addr| (*addr, HOSTNAME.to_owned()))
-                .collect();
-            let peer = local_peer(
-                client_address,
-                &client_plus_replica_certs,
-                std::slice::from_ref(&client_keys),
-                0,
-                hostname_map.clone(),
-            )
-            .unwrap();
-            let client_config = ClientConfigBuilder::new()
+
+            let auth = StandardAuth::new(client_keys.0.clone(), vec![trusted_replicas.clone()]);
+            let peer = TcpPeer::new(client_address, Arc::new(auth)).unwrap();
+
+            let client_config = ClientConfig::builder()
                 .id(0)
                 .private_key(client_keys.0.clone())
-                .trusted_replicas(Trusted::new(replica_info))
+                .trusted_replicas(trusted_replicas)
                 .build()
                 .unwrap();
             let client = Client::new(peer.into(), client_config);
@@ -297,13 +269,9 @@ mod fixture {
             Fixture {
                 client,
                 replica_keys,
-                replica_certs,
-                client_pair,
                 client_keys,
-                client_cert,
                 replica_addresses,
                 client_address,
-                hostname_map,
                 last_replica_id: 0,
             }
         }
@@ -320,52 +288,29 @@ mod fixture {
     }
 
     pub(crate) struct FixtureReplica(
-        pub Replica<MockState, QuicSender, SimpleReceiver, MockConsensus<QuicSender>>,
+        pub Replica<MockState, TcpSender<StandardAuth>, TcpReceiver, MockConsensus>,
     );
 
     impl FixtureReplica {
         fn new(id: usize, state: MockState, role: RoleType, fixture: &Fixture) -> Self {
-            // Replica certs + client cert for QuicPeer
-            let replica_certs_plus_client: Vec<_> = fixture
-                .replica_certs
-                .iter()
-                .cloned()
-                .chain(std::iter::once(self_signed_cert(&fixture.client_pair, HOSTNAME)))
-                .collect();
-            let replica_keys_plus_client: Vec<_> = fixture
-                .replica_keys
-                .iter()
-                .cloned()
-                .chain(std::iter::once(fixture.client_keys.clone()))
-                .collect();
-
-            let peer = local_peer(
-                fixture.replica_addresses[id],
-                &replica_certs_plus_client,
-                &replica_keys_plus_client,
-                id,
-                fixture.hostname_map.clone(),
-            )
-            .unwrap();
             let replicas_info: Vec<_> = fixture
                 .replica_addresses
                 .iter()
                 .copied()
                 .zip(fixture.replica_keys.iter().map(|p| p.1))
-                .zip(fixture.replica_certs.iter().cloned())
-                .map(|it| (it.0.0, it.0.1, it.1))
                 .collect();
+            let consensus = MockConsensus::new(role, fixture.replica_addresses[id]);
 
             let trusted_replicas = Trusted::new(replicas_info);
-            let trusted_client = Trusted::new(vec![(
-                fixture.client_address,
-                fixture.client_keys.1,
-                fixture.client_cert.clone(),
-            )]);
+            let trusted_client =
+                Trusted::new(vec![(fixture.client_address, fixture.client_keys.1)]);
 
-            let (sender, receiver) = peer.into();
-            let cloned = sender.clone();
-            let consensus = MockConsensusFactory::new(role, cloned, fixture.replica_addresses[id]);
+            let auth = StandardAuth::new(
+                fixture.replica_keys[id].0.clone(),
+                vec![trusted_replicas.clone(), trusted_client.clone()],
+            );
+            let peer = TcpPeer::new(fixture.replica_addresses[id], Arc::new(auth)).unwrap();
+
             let config = default_replica_config(
                 id,
                 fixture.replica_keys[id].0.clone(),
@@ -373,48 +318,22 @@ mod fixture {
                 trusted_client,
             );
 
-            FixtureReplica(Replica::new(consensus, config, state, (sender, receiver)))
-        }
-    }
-
-    struct MockConsensusFactory<S: PeerSender> {
-        role: RoleType,
-        sender: S,
-        own_address: NodeAddr,
-    }
-
-    impl<S: PeerSender> MockConsensusFactory<S> {
-        fn new(role: RoleType, sender: S, own_address: NodeAddr) -> Self {
-            Self { role, sender, own_address }
-        }
-    }
-
-    impl<S: PeerSender> VPConsensusFactory<MockConsensus<S>> for MockConsensusFactory<S> {
-        fn create(self, _: Trusted, _: Trusted, _: PrivateKey) -> MockConsensus<S> {
-            MockConsensus::new(self.role, self.sender, self.own_address)
+            FixtureReplica(Replica::new(consensus, config, state, peer.into()))
         }
     }
 
     fn default_replica_config(
         id: NodeId, private_key: PrivateKey, replicas: Trusted, clients: Trusted,
     ) -> ReplicaConfig {
-        ReplicaConfigBuilder::new()
+        ReplicaConfig::builder()
             .id(id)
             .private_key(private_key)
             .trusted_replicas(replicas)
             .trusted_clients(clients)
             .request_timeout(DEFAULT_REQUEST_TIMEOUT)
             .timeout_buffer_size(DEFAULT_TIMEOUT_BUFFER_SIZE)
-            .fairness_predicate(mock_fair(DEFAULT_FAIRNESS_BUF_SIZE))
+            .fairness_predicate(Box::new(MockFair { max_per_batch: DEFAULT_FAIRNESS_BUF_SIZE }))
             .build()
             .unwrap()
-    }
-
-    fn local_peer(
-        addr: NodeAddr, certs: &[CertificateDer<'static>], keys: &[(PrivateKey, PublicKey)],
-        idx: usize, hostname_map: HashMap<NodeAddr, String>,
-    ) -> Result<QuicPeer, Box<dyn Error>> {
-        let (my_cert, my_key) = (&certs[idx], &keys[idx].0);
-        QuicPeer::with_single_cert_configs(addr, certs, hostname_map, my_key, my_cert)
     }
 }

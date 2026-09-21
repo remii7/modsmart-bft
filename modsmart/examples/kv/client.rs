@@ -1,4 +1,4 @@
-use std::{error::Error, time::Duration};
+use std::{error::Error, sync::Arc, time::Duration};
 
 use modsmart::{
     client::{Client, config::ClientConfig},
@@ -6,7 +6,10 @@ use modsmart::{
     state::CommandResult,
 };
 
-use network::p2p::quic::{QuicPeer, QuicSender};
+use network::p2p::{
+    auth_impl::StandardAuth,
+    tcp::{TcpPeer, TcpSender},
+};
 use serde_wrapper::{deserialize, serialize};
 use tokio::time::timeout;
 
@@ -18,7 +21,7 @@ use crate::{
 const RECV_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub struct KVClient {
-    stub: Client<QuicSender>,
+    stub: Client<TcpSender<StandardAuth>>,
 }
 
 impl KVClient {
@@ -26,20 +29,10 @@ impl KVClient {
     pub fn new(params: SetupParams, id: usize) -> Self {
         assert!(id < params.trusted_clients.len());
 
-        let (bind_addr, my_cert) =
-            (params.trusted_clients.addr(id).unwrap(), params.trusted_clients.cert(id).unwrap());
-        let client_plus_replica_certs: Vec<_> = std::iter::once(())
-            .map(|()| my_cert.clone())
-            .chain(params.trusted_replicas.certs().iter().cloned())
-            .collect();
-        let peer = QuicPeer::with_single_cert_configs(
-            bind_addr,
-            &client_plus_replica_certs,
-            params.hostname_map,
-            &params.private_key,
-            my_cert,
-        )
-        .expect("Failed to create peer");
+        let bind_addr = params.trusted_clients.addr_by_id(id).unwrap();
+        let auth =
+            StandardAuth::new(params.private_key.clone(), vec![params.trusted_replicas.clone()]);
+        let peer = TcpPeer::new(bind_addr, Arc::new(auth)).expect("Failed to create peer");
 
         let client_config = ClientConfig::builder()
             .id(id)
@@ -52,9 +45,10 @@ impl KVClient {
         Self { stub }
     }
 
-    async fn try_recv(
-        &mut self,
+    async fn try_send_and_receive(
+        &mut self, command: KVCommand,
     ) -> Result<(Sequence, CommandResult), Box<dyn Error + Send + Sync>> {
+        let _ = self.stub.invoke(serialize(&command)?);
         match timeout(RECV_TIMEOUT, self.stub.recv_result()).await {
             Ok(Some(v)) => Ok(v),
             Ok(None) => Err("Closed".into()),
@@ -65,9 +59,8 @@ impl KVClient {
     pub async fn put(
         &mut self, key: &str, value: &str,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let req = serialize(&KVCommand::Put { key: key.to_string(), value: value.to_string() })?;
-        let _ = self.stub.invoke(req);
-        let (_, result) = self.try_recv().await?;
+        let command = KVCommand::Put { key: key.to_string(), value: value.to_string() };
+        let (_, result) = self.try_send_and_receive(command).await?;
         match deserialize(&result)? {
             KVResult::Ok => Ok(()),
             KVResult::Err(e) => Err(e.into()),
@@ -76,9 +69,8 @@ impl KVClient {
     }
 
     pub async fn get(&mut self, key: &str) -> Result<String, Box<dyn Error + Send + Sync>> {
-        let req = serialize(&KVCommand::Get { key: key.to_string() })?;
-        let _ = self.stub.invoke(req);
-        let (_, result) = self.try_recv().await?;
+        let command = KVCommand::Get { key: key.to_string() };
+        let (_, result) = self.try_send_and_receive(command).await?;
         match deserialize(&result)? {
             KVResult::Value(v) => Ok(v),
             KVResult::Err(e) => Err(e.into()),
@@ -87,9 +79,8 @@ impl KVClient {
     }
 
     pub async fn del(&mut self, key: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let req = serialize(&KVCommand::Del { key: key.to_string() })?;
-        let _ = self.stub.invoke(req);
-        let (_, result) = self.try_recv().await?;
+        let command = KVCommand::Del { key: key.to_string() };
+        let (_, result) = self.try_send_and_receive(command).await?;
         match deserialize(&result)? {
             KVResult::Ok => Ok(()),
             KVResult::Err(e) => Err(e.into()),

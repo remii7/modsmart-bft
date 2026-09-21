@@ -1,22 +1,22 @@
+use std::sync::Arc;
 use std::time::Duration;
 
-use itertools::Itertools;
-use modsmart::consensus::ConsensusManager;
-use modsmart::consensus::factory::ConsensusFactory;
-use modsmart::replica::{
-    Replica,
-    config::{FairnessPredicate, ReplicaConfigBuilder},
+use modsmart::{
+    consensus::ConsensusManager,
+    replica::{Replica, config::ReplicaConfig, fair::Uniform},
 };
 
-use crate::faulty::FaultyReplica;
-use crate::{config::SetupParams, model::StateWrapper};
-use network::p2p::quic::{QuicPeer, QuicSender, SimpleReceiver};
+use crate::{config::SetupParams, faulty::FaultyReplica, model::StateWrapper};
+use network::p2p::{
+    auth_impl::StandardAuth,
+    tcp::{TcpPeer, TcpReceiver, TcpSender},
+};
 
 const MAX_BATCH: usize = 10;
 
 enum ReplicaType {
-    Correct(Replica<StateWrapper, QuicSender, SimpleReceiver, ConsensusManager<QuicSender>>),
-    Faulty(FaultyReplica<QuicSender, SimpleReceiver, ConsensusManager<QuicSender>>),
+    Correct(Replica<StateWrapper, TcpSender<StandardAuth>, TcpReceiver, ConsensusManager>),
+    Faulty(FaultyReplica<TcpSender<StandardAuth>, TcpReceiver, ConsensusManager>),
 }
 
 pub struct KVBackend {
@@ -27,45 +27,32 @@ impl KVBackend {
     #[must_use]
     pub fn new(params: SetupParams, id: usize, replica_type: &str) -> Self {
         assert!(id < params.trusted_replicas.len());
-        let (bind_addr, my_cert) =
-            (params.trusted_replicas.addr(id).unwrap(), params.trusted_replicas.cert(id).unwrap());
-        let certs: Vec<_> = params
-            .trusted_replicas
-            .certs()
-            .iter()
-            .cloned()
-            .chain(params.trusted_clients.certs().iter().cloned())
-            .collect();
-        let peer = QuicPeer::with_single_cert_configs(
-            bind_addr,
-            &certs,
-            params.hostname_map,
-            &params.private_key,
-            my_cert,
-        )
-        .expect("Failed to create peer");
 
-        let config = ReplicaConfigBuilder::new()
+        let bind_addr = params.trusted_replicas.addr_by_id(id).unwrap();
+        let auth = StandardAuth::new(
+            params.private_key.clone(),
+            vec![params.trusted_clients.clone(), params.trusted_replicas.clone()],
+        );
+        let peer = TcpPeer::new(bind_addr, Arc::new(auth)).expect("Failed to create peer");
+
+        let config = ReplicaConfig::builder()
             .id(id)
             .private_key(params.private_key)
             .trusted_replicas(params.trusted_replicas)
             .trusted_clients(params.trusted_clients)
-            .fairness_predicate(uniform(MAX_BATCH))
+            .fairness_predicate(Box::new(Uniform::new(MAX_BATCH)))
             .request_timeout(Duration::from_millis(600))
             .build()
             .unwrap();
 
-        let (sender, receiver) = peer.into();
-        let consensus_factory = ConsensusFactory::new(sender.clone());
-
         let stub = match replica_type {
             "replica" => ReplicaType::Correct(Replica::new(
-                consensus_factory,
+                ConsensusManager::new(),
                 config,
                 StateWrapper::new(),
-                (sender, receiver),
+                peer.into(),
             )),
-            "faulty-replica" => ReplicaType::Faulty(FaultyReplica::new(config, (sender, receiver))),
+            "faulty-replica" => ReplicaType::Faulty(FaultyReplica::new(config, peer.into())),
             _ => panic!("Unexpected replica type"),
         };
 
@@ -78,17 +65,4 @@ impl KVBackend {
             ReplicaType::Faulty(mut faulty_replica) => faulty_replica.listen().await,
         }
     }
-}
-
-fn uniform(max_batch: usize) -> Box<dyn FairnessPredicate> {
-    assert!(max_batch > 0);
-    Box::new(move |to_order| {
-        let by_client = to_order.keys().copied().into_group_map_by(|id| id.0);
-        let max_per_client = (max_batch / by_client.len()).max(1);
-        by_client
-            .into_values()
-            .flat_map(|v| v.into_iter().take(max_per_client))
-            .take(max_batch)
-            .collect()
-    })
 }

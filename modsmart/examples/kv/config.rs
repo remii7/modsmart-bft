@@ -1,11 +1,10 @@
-use std::{collections::HashMap, error::Error, fs, path::Path};
+use std::{error::Error, fs, path::Path};
 
 use modsmart::{
     common::NodeAddr,
-    signing::{CertificateDer, PrivateKey, PublicKey},
+    signing::{PrivateKey, PublicKey},
     trust::Trusted,
 };
-use rustls::pki_types::pem::PemObject;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 const REPLICA_CONFIG_FILE: &str = "replicas.toml";
@@ -30,13 +29,10 @@ pub(crate) struct SetupParams {
     pub private_key: PrivateKey,
     pub trusted_replicas: Trusted,
     pub trusted_clients: Trusted,
-    pub hostname_map: HashMap<NodeAddr, String>,
 }
 
 struct IntermediateData {
     trusted: Trusted,
-    units: ConfigVec<ConfigFileUnit>,
-    addrs: Vec<NodeAddr>,
 }
 
 impl IntermediateData {
@@ -44,11 +40,10 @@ impl IntermediateData {
         config_path: &Path, public_dir: &str, config_file: &str,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
         let pubkeys = read_all(&config_path.join(public_dir), read_public_key)?;
-        let certs = read_all(&config_path.join(public_dir), read_certificate)?;
 
         let units: ConfigVec<ConfigFileUnit> =
             toml::from_str(&fs::read_to_string(config_path.join(config_file))?)?;
-        if units.list.len() != certs.len() || units.list.len() != pubkeys.len() {
+        if units.list.len() != pubkeys.len() {
             let e = format!(
                 "# of nodes declared in config file {config_file} != # of available certs/keys"
             );
@@ -60,40 +55,22 @@ impl IntermediateData {
             .iter()
             .map(|r| format!("{}:{}", r.address, r.port).parse().unwrap())
             .collect();
+        let merged = addrs.into_iter().zip(pubkeys.into_iter()).collect();
+        let trusted = Trusted::new(merged);
 
-        let trusted = Trusted::from_split(addrs.clone(), pubkeys, certs);
-        Ok(Self { trusted, units, addrs })
+        Ok(Self { trusted })
     }
 }
 
 impl SetupParams {
     pub fn read(config_path: &Path, privkey: &Path) -> Result<Self, Box<dyn Error + Send + Sync>> {
         let private_key = read_private_key(privkey)?;
-
         let replicas = IntermediateData::get(config_path, REPLICA_PUBLIC_DIR, REPLICA_CONFIG_FILE)?;
         let clients = IntermediateData::get(config_path, CLIENT_PUBLIC_DIR, CLIENT_CONFIG_FILE)?;
-
-        let hostname_map: HashMap<NodeAddr, String> = replicas
-            .units
-            .list
-            .iter()
-            .enumerate()
-            .map(|(idx, r)| (replicas.addrs[idx], r.hostname.clone()))
-            .chain(
-                clients
-                    .units
-                    .list
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, c)| (clients.addrs[idx], c.hostname.clone())),
-            )
-            .collect();
-
         Ok(Self {
             private_key,
             trusted_replicas: replicas.trusted,
             trusted_clients: clients.trusted,
-            hostname_map,
         })
     }
 }
@@ -108,13 +85,6 @@ fn read_public_key(path: &Path) -> Result<PublicKey, Box<dyn Error + Send + Sync
 fn read_private_key(path: &Path) -> Result<PrivateKey, Box<dyn Error + Send + Sync>> {
     match path.extension() {
         Some(extension) if extension == "key" => Ok(PrivateKey::from_pkcs8_pem(path)?),
-        _ => Err("Incorrect extension".into()),
-    }
-}
-
-fn read_certificate(path: &Path) -> Result<CertificateDer<'static>, Box<dyn Error + Send + Sync>> {
-    match path.extension() {
-        Some(extension) if extension == "crt" => Ok(CertificateDer::from_pem_file(path)?),
         _ => Err("Incorrect extension".into()),
     }
 }

@@ -1,6 +1,6 @@
 use modsmart::{
     common::RegencyNumber,
-    peer::{Message, PeerReceiver, PeerSender},
+    p2p::peer::{Message, PeerReceiver, PeerSender},
     replica::{
         config::ReplicaConfig,
         logs::{DecisionLog, RequestsById},
@@ -75,7 +75,7 @@ where
                         self.forge_reply(request);
                         continue;
                     }
-                    if let Some(id) = self.config.replicas.id_by_cert(&msg.source)
+                    if let Some(id) = self.config.replicas.id_by_addr(msg.source)
                         && id != self.config.id
                     {
                         self.store_last_regency_number(&msg);
@@ -120,9 +120,10 @@ where
 
     fn forge_reply(&mut self, request: Signed<Request>) {
         let reply = Reply::new(self.config.id, request.data().sequence(), CommandResult::default());
-        let signed = Signed::from_signer(reply, &self.config.private_key).unwrap();
-        if let Ok(msg) = serialize(&signed) {
-            let Some(client) = self.config.clients.addr(request.data().client()) else { return };
+        if let Ok(msg) = serialize(&reply) {
+            let Some(client) = self.config.clients.addr_by_id(request.data().client()) else {
+                return;
+            };
             log::info!("Forging reply for request {:?}", request.data().id());
             self.sender.send(client, Bytes::from(msg));
         }

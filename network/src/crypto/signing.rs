@@ -1,6 +1,8 @@
 use std::{error::Error, path::Path};
 
-use ed25519_dalek::pkcs8::{DecodePrivateKey, DecodePublicKey};
+use ed25519_dalek::pkcs8::{
+    DecodePrivateKey, DecodePublicKey, EncodePublicKey, spki::der::pem::LineEnding,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone)]
@@ -14,7 +16,6 @@ pub(crate) type PrivKeyInner = ed25519_dalek::SigningKey;
 pub(crate) type PubKeyInner = ed25519_dalek::VerifyingKey;
 pub(crate) type SignatureInner = ed25519_dalek::Signature;
 
-pub type CertificateDer<'a> = rustls::pki_types::CertificateDer<'a>;
 pub type PrivatePkcs8KeyDer<'a> = rustls::pki_types::PrivatePkcs8KeyDer<'a>;
 
 /// Wrapper over any type a cryptographic signature may be produced for.
@@ -24,9 +25,9 @@ pub struct Signed<T> {
     signature: Signature,
 }
 
-/// Type that can be converted to a format suitable for cryptographic signing.
+/// Type that can be converted to a sequence of bytes for cryptographic signing.
 pub trait Signable {
-    /// Converts this value to a format suitable for cryptographic signing.
+    /// Converts this value to a sequence of bytes.
     ///
     /// # Errors
     ///
@@ -35,24 +36,40 @@ pub trait Signable {
 }
 
 /// Type that can generate cryptographic signatures for any `Signable` type.
-pub trait Signer<T: Signable> {
+pub trait Signer {
     /// Produces a cryptographic signature for a `Signable` value.
     ///
     /// # Errors
     ///
     /// Returns an error if a cryptographic signature could not be generated.
-    fn sign(&self, signable: &T) -> Result<Signature, Box<dyn Error + Send + Sync>>;
+    fn sign(&self, signable: &impl Signable) -> Result<Signature, Box<dyn Error + Send + Sync>>;
+
+    /// Produces a cryptographic signature for a sequence of bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a cryptographic signature could not be generated.
+    fn sign_bytes(&self, bytes: &[u8]) -> Result<Signature, Box<dyn Error + Send + Sync>>;
 }
 
 /// Type that can verify cryptographic signatures of any `Signable` type.
-pub trait Verifier<T: Signable> {
+pub trait Verifier {
     /// Verifies the validity of the given signature with respect to the given `Signable` value.
     ///
     /// # Errors
     ///
     /// Returns an error if signature verification against this verifier fails.
     fn verify(
-        &self, signable: &T, signature: &Signature,
+        &self, signable: &impl Signable, signature: &Signature,
+    ) -> Result<(), Box<dyn Error + Send + Sync>>;
+
+    /// Verifies the validity of the given signature with respect to the given sequence of bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if signature verification against this verifier fails.
+    fn verify_bytes(
+        &self, bytes: &[u8], signature: &Signature,
     ) -> Result<(), Box<dyn Error + Send + Sync>>;
 }
 
@@ -64,7 +81,7 @@ impl<T: Signable> Signed<T> {
     ///
     /// Returns an error if a cryptographic signature could not be generated.
     pub fn from_signer(
-        data: T, signer: &impl Signer<T>,
+        data: T, signer: &impl Signer,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
         let signature = signer.sign(&data)?;
         Ok(Self::new(data, signature))
@@ -94,19 +111,29 @@ impl<T> From<Signed<T>> for (T, Signature) {
     }
 }
 
-impl<T: Signable> Signer<T> for PrivateKey {
-    fn sign(&self, signable: &T) -> Result<Signature, Box<dyn Error + Send + Sync>> {
+impl Signer for PrivateKey {
+    fn sign(&self, signable: &impl Signable) -> Result<Signature, Box<dyn Error + Send + Sync>> {
         let bytes = signable.to_bytes()?;
-        Ok(Signature(ed25519_dalek::Signer::sign(&self.0, &bytes)))
+        self.sign_bytes(&bytes)
+    }
+
+    fn sign_bytes(&self, bytes: &[u8]) -> Result<Signature, Box<dyn Error + Send + Sync>> {
+        Ok(Signature(ed25519_dalek::Signer::sign(&self.0, bytes)))
     }
 }
 
-impl<T: Signable> Verifier<T> for PublicKey {
+impl Verifier for PublicKey {
     fn verify(
-        &self, signable: &T, signature: &Signature,
+        &self, signable: &impl Signable, signature: &Signature,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let bytes = signable.to_bytes()?;
-        Ok(ed25519_dalek::Verifier::verify(&self.0, &bytes, &signature.0)?)
+        self.verify_bytes(&bytes, signature)
+    }
+
+    fn verify_bytes(
+        &self, bytes: &[u8], signature: &Signature,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        Ok(ed25519_dalek::Verifier::verify(&self.0, bytes, &signature.0)?)
     }
 }
 
@@ -131,5 +158,11 @@ impl PrivateKey {
     pub fn from_pkcs8_pem(path: &Path) -> Result<Self, Box<dyn Error + Send + Sync>> {
         let pkcs8 = std::fs::read_to_string(path)?;
         Ok(PrivateKey(ed25519_dalek::SigningKey::from_pkcs8_pem(&pkcs8)?))
+    }
+}
+
+impl std::fmt::Display for PublicKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0.to_public_key_pem(LineEnding::LF).unwrap())
     }
 }

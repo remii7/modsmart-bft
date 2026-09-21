@@ -1,7 +1,7 @@
 use std::error::Error;
 
 use network::{
-    crypto::signing::{PrivateKey, Signable, Signed},
+    crypto::signing::{Signable, Signed},
     trust::Trusted,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -50,8 +50,8 @@ pub trait VPConsensus {
     /// # Errors
     ///
     /// Returns an error if the proof is invalid.
-    fn verify_proof(
-        &self, decision: &Decision, proof: &Self::Proof,
+    fn verify_proof<'a>(
+        &self, decision: &Decision, proof: &Self::Proof, replicas: &Trusted,
     ) -> Result<(), Box<dyn Error + Send + Sync>>;
 
     /// Returns `true` if a consensus instance is running and has not yet produced a decision,
@@ -64,15 +64,6 @@ pub trait VPConsensus {
 pub struct Decision {
     value: Vec<RequestId>,
     instance: ConsensusInstance,
-}
-
-/// Factory for a specific [`VPConsensus`] implementation. Used by [`Replica`] to make sure that
-/// both itself and the consensus module share the same sets of trusted replicas and clients and
-/// the same private key for external validation.
-pub trait VPConsensusFactory<C: VPConsensus> {
-    /// Creates a new consensus module of type `C` with the given sets of trusted replicas and
-    /// clients and the given private key.
-    fn create(self, trusted_replicas: Trusted, trusted_clients: Trusted, key: PrivateKey) -> C;
 }
 
 impl Decision {

@@ -72,7 +72,7 @@ impl RequestLog {
     ) -> Result<ValidationResult, Box<dyn Error + Send + Sync>> {
         let id = *request.data().id();
         let client = request.data().client();
-        let Some(client_pub_key) = trusted_clients.public_key(client) else {
+        let Some(client_pub_key) = trusted_clients.public_key_by_id(client) else {
             return Err(format!("Unknown client (c{client})").into());
         };
         if let Err(e) = client_pub_key.verify(request.data(), request.signature()) {
