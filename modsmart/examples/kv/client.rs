@@ -1,7 +1,7 @@
 use std::{error::Error, time::Duration};
 
 use modsmart::{
-    client::{Client, config::ClientConfigBuilder},
+    client::{Client, config::ClientConfig},
     common::Sequence,
     state::CommandResult,
 };
@@ -41,12 +41,13 @@ impl KVClient {
         )
         .expect("Failed to create peer");
 
-        let client_config = ClientConfigBuilder::new()
+        let client_config = ClientConfig::builder()
             .id(id)
             .private_key(params.private_key)
+            .trusted_replicas(params.trusted_replicas)
             .build()
             .expect("Failed to create client config");
-        let stub = Client::new(params.trusted_replicas, peer.into(), client_config);
+        let stub = Client::new(peer.into(), client_config);
 
         Self { stub }
     }

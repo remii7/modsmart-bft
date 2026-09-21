@@ -23,7 +23,6 @@ use crate::{
 /// Models a client as described in the Mod-SMaRt paper. Can be used to send a command to all known
 /// replicas via [`Client<S>::invoke`]. Results can be received via [`Client<S>::recv_result`].
 pub struct Client<S: PeerSender> {
-    replicas: Arc<Trusted>,
     next_sequence: Sequence,
     sender: S,
     config: ClientConfig,
@@ -35,24 +34,21 @@ impl<S: PeerSender> Client<S> {
     /// Creates a new [`Client`].
     ///
     /// For the system to work correctly, all clients must be provided with an identical set of
-    /// trusted replicas. The given [`ClientConfig`] must carry a valid private key, which must
-    /// belong to the same pair as this client's public key found in the trusted client set passed
-    /// to all replicas.
-    pub fn new(
-        replicas: Trusted, peer: (S, impl PeerReceiver + Send + 'static), config: ClientConfig,
-    ) -> Self {
-        let reply_threshold = reply_threshold(replicas.addresses().len());
+    /// trusted replicas via [`ClientConfig`], which must also carry a valid private key belonging
+    /// to the same pair as this client's public key from the trusted client set passed to all
+    /// replicas.
+    pub fn new(peer: (S, impl PeerReceiver + Send + 'static), config: ClientConfig) -> Self {
+        let reply_threshold = reply_threshold(config.replicas.addresses().len());
         let (sender, receiver) = peer;
         let (tx_reply, rx_reply) = mpsc::unbounded_channel();
         let aggregator = Arc::new(Aggregator::new(reply_threshold, tx_reply));
-        let replicas = Arc::new(replicas);
 
         let aggregator_ = aggregator.clone();
         tokio::spawn(async move {
             Self::listen(receiver, aggregator_).await;
         });
 
-        Client { replicas, next_sequence: 0, sender, config, aggregator, rx_reply }
+        Client { next_sequence: 0, sender, config, aggregator, rx_reply }
     }
 
     /// Sends the given serialized command to all trusted replicas. A background task will gather
@@ -66,8 +62,8 @@ impl<S: PeerSender> Client<S> {
         self.next_sequence += 1;
         let request = Request::new(self.config.id, self.next_sequence, cmd);
         let request = Signed::<Request>::from_signer(request, &self.config.private_key)?;
-        log::info!("Broadcasting to {} replicas", self.replicas.addresses().len());
-        self.sender.broadcast(self.replicas.addresses(), Bytes::from(serialize(&request)?));
+        log::info!("Broadcasting to {} replicas", self.config.replicas.addresses().len());
+        self.sender.broadcast(self.config.replicas.addresses(), Bytes::from(serialize(&request)?));
         self.aggregator.track(self.next_sequence);
         Ok(())
     }
@@ -110,7 +106,7 @@ mod tests {
     use std::time::Duration;
 
     use crate::{
-        client::{Client, config::ClientConfigBuilder},
+        client::{Client, config::ClientConfig},
         common::{NodeAddr, Sequence},
         request::Reply,
         tests::common::{HOSTNAME, MockReceiver, MockSender},
@@ -243,8 +239,13 @@ mod tests {
                 )
             })
             .collect();
-        let config = ClientConfigBuilder::new().id(0).private_key(client_privkey).build().unwrap();
-        let client = Client::new(Trusted::new(replicas_info), (sender, receiver), config);
-        (client, tx, replica_keys.into_iter().map(|p| p.0).collect())
+        let config = ClientConfig::builder()
+            .id(0)
+            .private_key(client_privkey)
+            .trusted_replicas(Trusted::new(replicas_info))
+            .build()
+            .unwrap();
+        let client = Client::new((sender, receiver), config);
+        (client, tx)
     }
 }

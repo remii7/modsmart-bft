@@ -289,10 +289,10 @@ mod fixture {
             let client_config = ClientConfigBuilder::new()
                 .id(0)
                 .private_key(client_keys.0.clone())
+                .trusted_replicas(Trusted::new(replica_info))
                 .build()
                 .unwrap();
-
-            let client = Client::new(Trusted::new(replica_info), peer.into(), client_config);
+            let client = Client::new(peer.into(), client_config);
 
             Fixture {
                 client,
