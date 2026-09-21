@@ -48,9 +48,8 @@ impl<S: PeerSender> Client<S> {
         let replicas = Arc::new(replicas);
 
         let aggregator_ = aggregator.clone();
-        let replicas_ = replicas.clone();
         tokio::spawn(async move {
-            Self::listen(receiver, replicas_, aggregator_).await;
+            Self::listen(receiver, aggregator_).await;
         });
 
         Client { replicas, next_sequence: 0, sender, config, aggregator, rx_reply }
@@ -73,26 +72,12 @@ impl<S: PeerSender> Client<S> {
         Ok(())
     }
 
-    /// Listens for replies from the set of trusted replicas and, if their signature is valid, lets
-    /// [`Aggregator`] process and potentially count them towards the reply quorum of the request
-    /// that shares their sequence number.
-    async fn listen(
-        mut receiver: impl PeerReceiver, replicas: Arc<Trusted>, aggregator: Arc<Aggregator>,
-    ) {
+    /// Listens for replies from the set of trusted replicas and lets [`Aggregator`] process and
+    /// potentially count them towards the reply quorum of the request that shares their sequence
+    /// number.
+    async fn listen(mut receiver: impl PeerReceiver, aggregator: Arc<Aggregator>) {
         while let Some(msg) = receiver.rx().recv().await {
-            if let Ok(reply) = deserialize::<Signed<Reply>>(&msg.data) {
-                let (reply, signature) = reply.into();
-                let (replica_id, sequence) = *reply.id();
-                let Some(replica_key) = replicas.public_key(replica_id) else {
-                    log::debug!(
-                        "Discarded reply from unknown replica r{replica_id} (seq {sequence})"
-                    );
-                    continue;
-                };
-                if replica_key.verify(&reply, &signature).is_err() {
-                    log::debug!("Invalid reply signature from r{replica_id} (seq {sequence})");
-                    continue;
-                }
+            if let Ok(reply) = deserialize::<Reply>(&msg.data) {
                 aggregator.process(reply);
             }
         }

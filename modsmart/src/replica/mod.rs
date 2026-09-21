@@ -219,10 +219,6 @@ where
             };
             let result = self.state.execute(request.data().command());
             let reply = Reply::new(self.config.id, request.data().sequence(), result);
-            let Ok(reply) = Signed::from_signer(reply, &self.config.private_key) else {
-                log::error!("Failed to sign reply to request {:?}!", request.data().id());
-                continue;
-            };
             if let Ok(reply) = serialize(&reply) {
                 self.sender.send(client_addr, Bytes::from(reply));
             }
@@ -1065,8 +1061,7 @@ mod tests {
         let (tx_answer, mut rx_answer) = mpsc::channel(CHANNEL_SIZE);
         fixture.replica.sender.expect_send().in_sequence(&mut seq).return_once(move |_, msg| {
             log::info!("Client receives a reply from the replica");
-            let signed = deserialize::<Signed<Reply>>(&msg).unwrap();
-            let (reply, _signature) = signed.into();
+            let reply = deserialize::<Reply>(&msg).unwrap();
             let res = deserialize::<u32>(&reply.into_result()).unwrap();
             tokio::spawn(async move {
                 let _ = tx_answer.send(res).await;
