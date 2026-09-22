@@ -8,7 +8,6 @@ use crate::{
 
 use std::{
     collections::HashMap,
-    error::Error,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::Arc,
     time::Duration,
@@ -82,6 +81,7 @@ pub struct TcpPeer<A: Authenticator> {
 impl<A: Authenticator> TcpPeer<A> {
     /// Creates a new [`TcpPeer`] instance whose listening socket will be bound to `bind_addr`. It
     /// will use the given [`Authenticator`] to validate incoming and outgoing connections.
+    /// Needs to be called inside a Tokio runtime.
     ///
     /// Two async tasks will be spawned: a receiver task that listens for incoming connections
     /// and routes received messages to `to_handle`, and a sender task for transmitting messages
@@ -90,14 +90,19 @@ impl<A: Authenticator> TcpPeer<A> {
     /// # Errors
     ///
     /// This function will return an error if the socket configuration fails.
-    pub fn new(bind_addr: SocketAddr, auth_model: Arc<A>) -> Result<Self, Box<dyn Error>> {
+    pub fn new(bind_addr: SocketAddr, auth_model: Arc<A>) -> Result<Self, DynError> {
         let (tx_handle, rx_handle) = mpsc::channel(PEER_CHANNEL_BUFFER);
         let (tx_sender, rx_sender) = mpsc::channel(PEER_CHANNEL_BUFFER);
+
+        // From the TcpListener::from_std example.
+        let std_listener = std::net::TcpListener::bind(bind_addr)?;
+        std_listener.set_nonblocking(true)?;
+        let listener = TcpListener::from_std(std_listener)?;
         let auth = auth_model.clone();
         tokio::spawn(async move {
-            let listener = TcpListener::bind(bind_addr).await.expect("Failed to bind");
             ReceiverActor::new().run(listener, auth, tx_handle).await;
         });
+
         tokio::spawn(async move {
             SenderActor::new(rx_sender).run().await;
         });
@@ -330,7 +335,7 @@ fn remove_address(message: &Bytes) -> Result<Bytes, DynError> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{net::SocketAddr, time::Duration};
 
     use tokio::time::timeout;
     use tokio_util::bytes::Bytes;
@@ -344,6 +349,13 @@ mod tests {
     };
 
     const TEST_STRING: &str = "test";
+
+    #[tokio::test]
+    async fn constructor_fails_if_socket_cannot_be_bound_to_given_address() {
+        let ip: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        let _ = make_peer(ip, MockAuthenticator::new());
+        assert!(make_peer(ip, MockAuthenticator::new()).is_err());
+    }
 
     #[tokio::test]
     async fn send_fails_if_peer_is_trusted_but_unavailable() {
@@ -489,8 +501,9 @@ mod tests {
     }
 
     mod helpers {
-        use std::{error::Error, net::SocketAddr, sync::Arc};
+        use std::{net::SocketAddr, sync::Arc};
 
+        use crate::common::DynError;
         use crate::crypto::auth::Authenticator;
 
         use crate::p2p::{
@@ -504,7 +517,7 @@ mod tests {
 
         pub(crate) fn make_peer(
             addr: SocketAddr, auth: impl Authenticator,
-        ) -> Result<impl PeerSender + PeerReceiver, Box<dyn Error>> {
+        ) -> Result<impl PeerSender + PeerReceiver, DynError> {
             let _ =
                 env_logger::builder().filter_level(log::LevelFilter::Info).is_test(true).try_init();
             TcpPeer::new(addr, Arc::new(auth))
