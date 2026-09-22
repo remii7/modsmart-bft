@@ -488,8 +488,8 @@ mod tests {
     const DEFAULT_ID: NodeId = 0;
     const REPLICA_COUNT: usize = 4;
 
-    #[tokio::test]
-    async fn buffer_all_early_messages_if_propose_has_not_been_called_yet() {
+    #[test]
+    fn buffer_all_early_messages_if_propose_has_not_been_called_yet() {
         const INSTANCE: ConsensusInstance = 1;
         let mut fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
         let mut manager = ConsensusManager::new();
@@ -510,8 +510,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn report_deciding_only_while_in_init_and_postcommitting_phases() {
+    #[test]
+    fn report_deciding_only_while_in_init_and_postcommitting_phases() {
         let mut fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
         let mut manager = ConsensusManager::new();
         assert!(!manager.is_deciding());
@@ -528,17 +528,17 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[test]
     #[should_panic(expected = "Batch for consensus instance 1 is empty")]
-    async fn proposal_fails_if_batch_is_empty() {
+    fn proposal_fails_if_batch_is_empty() {
         let mut fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
         let ctx = fixture.ctx();
         let mut manager = ConsensusManager::new();
         manager.propose(1, Vec::default(), ctx);
     }
 
-    #[tokio::test]
-    async fn ignore_timeout_command_if_instance_is_not_current() {
+    #[test]
+    fn ignore_timeout_command_if_instance_is_not_current() {
         let mut fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
         let mut manager = ConsensusManager::new();
         manager.propose(2, vec![(0, 1)], fixture.ctx());
@@ -550,8 +550,8 @@ mod tests {
         assert!(matches!(manager.instances[&2].phase, ProtoPhase::PrePreparing));
     }
 
-    #[tokio::test]
-    async fn transition_from_prepreparing_to_preparing_upon_receiving_a_valid_preprepare_message() {
+    #[test]
+    fn transition_from_prepreparing_to_preparing_upon_receiving_a_valid_preprepare_message() {
         const INSTANCE: ConsensusInstance = 1;
         const NON_LEADER_ID: NodeId = (DEFAULT_ID + 1) % REPLICA_COUNT;
         const CLIENT_ID: NodeId = 0;
@@ -586,8 +586,8 @@ mod tests {
         assert!(matches!(consensus.phase, ProtoPhase::Preparing));
     }
 
-    #[tokio::test]
-    async fn transition_from_preparing_to_committing_only_upon_reaching_the_prepare_quorum() {
+    #[test]
+    fn transition_from_preparing_to_committing_only_upon_reaching_the_prepare_quorum() {
         const INSTANCE: ConsensusInstance = 1;
         let mut fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
         fixture.state.expect_is_command_valid().return_const(true);
@@ -621,8 +621,8 @@ mod tests {
         assert!(matches!(consensus.phase, ProtoPhase::Committing));
     }
 
-    #[tokio::test]
-    async fn ignore_duplicate_commit_votes() {
+    #[test]
+    fn ignore_duplicate_commit_votes() {
         const INSTANCE: ConsensusInstance = 1;
         let mut fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
         let mut manager = ConsensusManager::new();
@@ -653,8 +653,8 @@ mod tests {
         assert_eq!(consensus.commits.len(), 1);
     }
 
-    #[tokio::test]
-    async fn ignore_commit_votes_carrying_unexpected_digests() {
+    #[test]
+    fn ignore_commit_votes_carrying_unexpected_digests() {
         const INSTANCE: ConsensusInstance = 1;
         let mut fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
         let mut manager = ConsensusManager::new();
@@ -681,8 +681,8 @@ mod tests {
         assert!(consensus.commits.is_empty());
     }
 
-    #[tokio::test]
-    async fn ignore_preprepare_and_prepare_messages_during_commit() {
+    #[test]
+    fn ignore_preprepare_and_prepare_messages_during_commit() {
         const INSTANCE: ConsensusInstance = 1;
         let mut fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
         let mut manager = ConsensusManager::new();
@@ -713,8 +713,8 @@ mod tests {
         assert!(manager.buffer.is_empty());
     }
 
-    #[tokio::test]
-    async fn transition_from_committing_to_postcommitting_upon_reaching_the_commit_quorum() {
+    #[test]
+    fn transition_from_committing_to_postcommitting_upon_reaching_the_commit_quorum() {
         const INSTANCE: ConsensusInstance = 1;
         let mut fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
         let digest = empty_digest(INSTANCE);
@@ -810,8 +810,8 @@ mod tests {
         assert!(matches!(consensus.phase, ProtoPhase::PostCommitting));
     }
 
-    #[tokio::test]
-    async fn proof_with_insufficient_commits_is_invalid() {
+    #[test]
+    fn proof_with_insufficient_commits_is_invalid() {
         let fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
         let batch: Vec<RequestId> = Vec::default();
         let decision = Decision::new(batch, 1);
@@ -824,8 +824,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn proof_with_unknown_replica_is_invalid() {
+    #[test]
+    fn proof_with_unknown_replica_is_invalid() {
         let fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
         let instance: ConsensusInstance = 1;
         let batch: Vec<RequestId> = Vec::default();
@@ -852,8 +852,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn proof_with_wrong_digest_is_invalid() {
+    #[test]
+    fn proof_with_wrong_digest_is_invalid() {
         let fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
         let instance: ConsensusInstance = 1;
         let decision = Decision::new(Vec::<RequestId>::default(), instance);
@@ -873,8 +873,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn correct_proof_is_identified_as_valid() {
+    #[test]
+    fn correct_proof_is_identified_as_valid() {
         let fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
         let instance: ConsensusInstance = 1;
         let batch: Vec<RequestId> = Vec::default();

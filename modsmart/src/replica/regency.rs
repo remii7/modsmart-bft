@@ -403,14 +403,14 @@ mod tests {
     const FUTURE_LEADER_ID: NodeId = 1;
     const DEFAULT_N: usize = 4;
 
-    #[tokio::test]
-    async fn initial_state_should_be_stable() {
+    #[test]
+    fn initial_state_should_be_stable() {
         let regency = Regency::<MockProof>::new(DEFAULT_ID, DEFAULT_N);
         assert!(matches!(regency.state, State::Stable(_)));
     }
 
-    #[tokio::test]
-    async fn stable_to_send_recv_stop_with_events() {
+    #[test]
+    fn stable_to_send_recv_stop_with_events() {
         let mut regency = Regency::<MockProof>::new(DEFAULT_ID, DEFAULT_N);
         // Unexpected events should not trigger transitions
         for unexpected in
@@ -423,8 +423,8 @@ mod tests {
         assert!(matches!(regency.state, State::SendRecvStop(_)));
     }
 
-    #[tokio::test]
-    async fn send_recv_stop_to_recv_stopdata_with_events() {
+    #[test]
+    fn send_recv_stop_to_recv_stopdata_with_events() {
         // ID 1 so that it becomes the new leader upon transitioning from SendRecvStop
         let mut regency = Regency::<MockProof>::new(FUTURE_LEADER_ID, DEFAULT_N);
         regency.advance_to_next_state(Event::StopQuorumGtF);
@@ -438,8 +438,8 @@ mod tests {
         assert!(matches!(regency.state, State::RecvStopdata(_)));
     }
 
-    #[tokio::test]
-    async fn send_recv_stop_to_recv_sync_with_events() {
+    #[test]
+    fn send_recv_stop_to_recv_sync_with_events() {
         let mut regency = Regency::<MockProof>::new(DEFAULT_ID, DEFAULT_N);
         regency.advance_to_next_state(Event::StopQuorumGtF);
         for unexpected in
@@ -452,8 +452,8 @@ mod tests {
         assert!(matches!(regency.state, State::RecvSync));
     }
 
-    #[tokio::test]
-    async fn recv_stopdata_to_recv_sync_with_events() {
+    #[test]
+    fn recv_stopdata_to_recv_sync_with_events() {
         let mut regency = Regency::<MockProof>::new(FUTURE_LEADER_ID, DEFAULT_N);
         regency.advance_to_next_state(Event::StopQuorumGtF);
         regency.advance_to_next_state(Event::StopQuorumGt2F);
@@ -467,8 +467,8 @@ mod tests {
         assert!(matches!(regency.state, State::RecvSync));
     }
 
-    #[tokio::test]
-    async fn report_whether_synchronization_is_occurring() {
+    #[test]
+    fn report_whether_synchronization_is_occurring() {
         let mut regency = Regency::<MockProof>::new(FUTURE_LEADER_ID, DEFAULT_N);
         assert!(!regency.is_changing());
         for event in [Event::StopQuorumGtF, Event::StopQuorumGt2F, Event::StopDataQuorum] {
@@ -481,8 +481,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn forcibly_start_or_restart_the_synchronization_process() {
+    #[test]
+    fn forcibly_start_or_restart_the_synchronization_process() {
         let mut regency = Regency::<MockProof>::new(DEFAULT_ID, DEFAULT_N);
         assert!(regency.try_force_change().is_ok());
         assert!(matches!(regency.state, State::SendRecvStop(_)));
@@ -495,8 +495,8 @@ mod tests {
         assert!(matches!(regency.state, State::SendRecvStop(_)));
     }
 
-    #[tokio::test]
-    async fn ignore_or_buffer_stop_messages() {
+    #[test]
+    fn ignore_or_buffer_stop_messages() {
         // Stable
         ignore_or_buffer_stop(Regency::<MockProof>::new(DEFAULT_ID, DEFAULT_N));
         // SendRecvStop
@@ -534,8 +534,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn ignore_or_buffer_stopdata_messages() {
+    #[test]
+    fn ignore_or_buffer_stopdata_messages() {
         let mut regency = Regency::<MockProof>::new(FUTURE_LEADER_ID, DEFAULT_N);
         regency.advance_to_next_state(Event::StopQuorumGtF);
         regency.advance_to_next_state(Event::StopQuorumGt2F);
@@ -559,8 +559,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn ignore_or_buffer_sync_messages() {
+    #[test]
+    fn ignore_or_buffer_sync_messages() {
         let mut regency = Regency::<MockProof>::new(DEFAULT_ID, DEFAULT_N);
         regency.advance_to_next_state(Event::StopQuorumGtF);
         regency.advance_to_next_state(Event::StopQuorumGt2F);
@@ -586,8 +586,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn erase_old_buffered_messages_upon_completing_sync() {
+    #[test]
+    fn erase_old_buffered_messages_upon_completing_sync() {
         const CURRENT: RegencyNumber = 5;
         const OLD: RegencyNumber = 3;
         let mut regency = Regency::<MockProof>::new(DEFAULT_ID, DEFAULT_N);
