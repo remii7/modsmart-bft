@@ -20,7 +20,7 @@ use std::collections::{HashMap, HashSet, hash_map};
 use std::error::Error;
 
 use crate::{
-    buffer::{ByNode, Lane, MessageBuffer},
+    buffer::{MessageBuffer, WithId},
     common::{ConsensusInstance, NodeId},
     consensus::{
         digest::BatchDigest,
@@ -43,7 +43,7 @@ const PAST_INSTANCES_TO_RETAIN: u64 = 1;
 
 /// Repreents the current phase of the consensus protocol.
 #[derive(Clone, Copy, Eq, PartialEq, Hash)]
-enum ProtoPhase {
+pub(crate) enum ProtoPhase {
     /// Start of a new consensus instance.
     Init,
     /// Running the `PRE-PREPARE` phase.
@@ -77,7 +77,7 @@ pub struct CommitProof(HashMap<NodeId, Signed<BatchDigest>>);
 pub struct ConsensusManager {
     instances: HashMap<ConsensusInstance, BafometConsensus>,
     current: ConsensusInstance,
-    buffer: Buffer,
+    buffer: MessageBuffer<ConsensusInstance, ConsensusMessage>,
 }
 
 /// Contains the state of an active consensus instance.
@@ -94,22 +94,11 @@ struct BafometConsensus {
     cached_commit: Option<ConsensusMessage>,
 }
 
-/// Stores early consensus messages belonging to one specific kind and grouped by instance number.
-#[derive(Default)]
-struct ConsensusLane {
-    map: HashMap<ConsensusInstance, ByNode<ConsensusMessage>>,
-}
-
-/// Buffer for early consensus messages grouped by phase.
-struct Buffer {
-    lanes: HashMap<ProtoPhase, ConsensusLane>,
-}
-
 impl ConsensusManager {
     /// Creates a new [`ConsensusManager`].
     #[must_use]
     pub fn new() -> Self {
-        Self { instances: HashMap::default(), current: 0, buffer: Buffer::new() }
+        Self { instances: HashMap::default(), current: 0, buffer: MessageBuffer::new() }
     }
 
     /// Erases all instances older than `current - 1`.
@@ -146,7 +135,7 @@ impl VPConsensus for ConsensusManager {
         self.current = instance;
         self.erase_old_instances();
         let mut cons = BafometConsensus::new(batch, instance);
-        let buffered_preprepares = self.buffer.remove(instance, ProtoPhase::PrePreparing);
+        let buffered_preprepares = self.buffer.remove(&instance, &ProtoPhase::PrePreparing);
         cons.propose(buffered_preprepares, ctx);
         self.instances.insert(instance, cons);
     }
@@ -162,7 +151,7 @@ impl VPConsensus for ConsensusManager {
         };
         let batch = entry.remove().batch;
         let mut new_cons = BafometConsensus::new(batch, instance);
-        let buffered_preprepares = self.buffer.remove(instance, ProtoPhase::PrePreparing);
+        let buffered_preprepares = self.buffer.remove(&instance, &ProtoPhase::PrePreparing);
         new_cons.propose(buffered_preprepares, ctx);
         self.instances.insert(instance, new_cons);
         log::info!("Resuming instance {instance}");
@@ -190,10 +179,10 @@ impl VPConsensus for ConsensusManager {
                 ProtoPhase::PostCommitting => {
                     [ProtoPhase::PrePreparing, ProtoPhase::Preparing, ProtoPhase::Committing]
                         .into_iter()
-                        .filter_map(|p| self.buffer.remove(*instance, p))
+                        .filter_map(|p| self.buffer.remove(instance, &p))
                         .collect()
                 }
-                p => self.buffer.remove(*instance, p).map_or(vec![], |buffered| vec![buffered]),
+                p => self.buffer.remove(instance, &p).map_or(vec![], |buffered| vec![buffered]),
             } {
                 // Keep processing messages even if a decision is made early
                 if let d @ Some(_) = consensus.process(messages, &mut ctx) {
@@ -451,40 +440,21 @@ fn commit_quorum(n: usize) -> usize {
 
 impl DecisionProof for CommitProof {}
 
-impl Buffer {
-    pub(crate) fn new() -> Self {
-        Self { lanes: HashMap::default() }
-    }
-}
+impl WithId for ConsensusMessage {
+    type Identifier = ProtoPhase;
 
-impl MessageBuffer<ConsensusLane> for Buffer {
-    fn lanes(&mut self) -> &mut HashMap<<ConsensusLane as Lane>::Kind, ConsensusLane> {
-        &mut self.lanes
-    }
-}
-
-impl Lane for ConsensusLane {
-    type Message = ConsensusMessage;
-    type Seq = ConsensusInstance;
-    type Kind = ProtoPhase;
-
-    fn of(message: &Self::Message) -> Self::Kind {
-        match message.kind() {
-            ConsensusMessageKind::PrePrepare(_) => Self::Kind::PrePreparing,
-            ConsensusMessageKind::Prepare(_) => Self::Kind::Preparing,
-            ConsensusMessageKind::Commit(_) => Self::Kind::Committing,
+    fn type_id(&self) -> Self::Identifier {
+        match self.kind() {
+            ConsensusMessageKind::PrePrepare(_) => Self::Identifier::PrePreparing,
+            ConsensusMessageKind::Prepare(_) => Self::Identifier::Preparing,
+            ConsensusMessageKind::Commit(_) => Self::Identifier::Committing,
         }
-    }
-
-    fn get(&mut self) -> &mut HashMap<Self::Seq, ByNode<Self::Message>> {
-        &mut self.map
     }
 }
 
 #[cfg(test)]
 mod tests {
     use crate::{
-        buffer::MessageBuffer,
         common::{ConsensusInstance, NodeId},
         consensus::{
             BafometConsensus, CommitProof, ConsensusManager, ConsensusStatus, ProtoPhase,
@@ -519,12 +489,6 @@ mod tests {
     const REPLICA_COUNT: usize = 4;
 
     #[tokio::test]
-    async fn buffer_should_be_empty_on_instantiation() {
-        let manager = ConsensusManager::new();
-        assert!(manager.buffer.lanes.is_empty());
-    }
-
-    #[tokio::test]
     async fn buffer_all_early_messages_if_propose_has_not_been_called_yet() {
         const INSTANCE: ConsensusInstance = 1;
         let mut fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
@@ -541,7 +505,7 @@ mod tests {
             let _ = manager.handle_message(1, message, ctx);
         }
         for phase in [ProtoPhase::PrePreparing, ProtoPhase::Preparing, ProtoPhase::Committing] {
-            let buffered = manager.buffer.remove(INSTANCE, phase).unwrap();
+            let buffered = manager.buffer.remove(&INSTANCE, &phase).unwrap();
             assert_eq!(buffered.len(), 1);
         }
     }
@@ -746,7 +710,7 @@ mod tests {
         );
         let _ = consensus.handle_committing(1, &message, &mut ctx);
         assert!(consensus.commits.is_empty());
-        assert!(manager.buffer.lanes.is_empty());
+        assert!(manager.buffer.is_empty());
     }
 
     #[tokio::test]

@@ -3,45 +3,161 @@ use std::{collections::HashMap, hash::Hash};
 use crate::common::NodeId;
 
 /// Shorthand for messages grouped by replica ID.
-pub type ByNode<M> = HashMap<NodeId, M>;
+pub(crate) type ByNode<M> = HashMap<NodeId, M>;
 
-/// Collection of buffered messages that all refer to a given kind [`Self::Kind`] and are grouped
-/// by a given sequence type [`Self::Seq`].
-pub trait Lane: Default {
-    type Message;
-    type Seq: Eq + Hash + PartialOrd;
-    type Kind: Eq + Hash;
+/// Gives the ability to assign custom type identifiers to a type.
+pub(crate) trait WithId {
+    type Identifier: Eq + Hash;
 
-    /// Returns the specific kind the given message belongs to.
-    fn of(message: &Self::Message) -> Self::Kind;
-
-    /// Returns the underlying collection of buffered messages.
-    fn get(&mut self) -> &mut HashMap<Self::Seq, ByNode<Self::Message>>;
+    /// Returns the type identifier associated with this value.
+    fn type_id(&self) -> Self::Identifier;
 }
 
-pub trait MessageBuffer<L: Lane> {
-    /// Stores the given message under the given sequence and the appropriate lane, depending on the
-    /// kind the message is associated to as defined in the [`Lane`] implementation this buffer is
-    /// using.
-    fn insert(&mut self, seq: L::Seq, message: L::Message, sender: NodeId) {
-        let lane = self.lanes().entry(L::of(&message)).or_default();
-        let by_replica = lane.get().entry(seq).or_default();
+/// Buffer for out-of-sync messages received by nodes.
+/// Messages are grouped first by their type identifier (see [`WithId`]) and then by their sequence
+/// value (e.g. a number). Only one message per sender can be stored under the same type and
+/// sequence.
+pub(crate) struct MessageBuffer<S: Eq + Hash + PartialOrd, M: WithId> {
+    lanes: HashMap<M::Identifier, HashMap<S, ByNode<M>>>,
+}
+
+impl<S: Eq + Hash + PartialOrd, M: WithId> MessageBuffer<S, M> {
+    /// Creates a new `Buffer`.
+    pub(crate) fn new() -> Self {
+        Self { lanes: HashMap::default() }
+    }
+
+    /// Stores the given message under its type identifier and the given sequence value.
+    pub(crate) fn insert(&mut self, seq: S, message: M, sender: NodeId) {
+        let lane = self.lanes.entry(message.type_id()).or_default();
+        let by_replica = lane.entry(seq).or_default();
         by_replica.insert(sender, message);
     }
 
-    /// Returns all messages buffered under the given sequence and kind if there are any, `None`
+    /// Returns all messages buffered under the given sequence and type id if there are any, `None`
     /// otherwise. Returned messages are removed from this buffer.
-    fn remove(&mut self, seq: L::Seq, kind: L::Kind) -> Option<HashMap<NodeId, L::Message>> {
-        if let Some(lane) = self.lanes().get_mut(&kind) { lane.get().remove(&seq) } else { None }
+    pub(crate) fn remove(&mut self, seq: &S, kind: &M::Identifier) -> Option<HashMap<NodeId, M>> {
+        if let Some(lane) = self.lanes.get_mut(kind) { lane.remove(seq) } else { None }
     }
 
     /// Deletes all messages whose seq number is lower than the given one.
-    fn erase_until(&mut self, until_exclusive: L::Seq) {
-        for lane in self.lanes().values_mut() {
-            lane.get().retain(|seq, _| seq >= &until_exclusive);
+    pub(crate) fn erase_until(&mut self, until_exclusive: &S) {
+        for lane in self.lanes.values_mut() {
+            lane.retain(|seq, _| seq >= until_exclusive);
         }
     }
 
-    /// Returns a mutable reference to all lanes handled by this buffer.
-    fn lanes(&mut self) -> &mut HashMap<L::Kind, L>;
+    /// Returns `true` if this buffer is empty, `false` otherwise.
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.lanes.is_empty() || self.lanes.values().all(HashMap::is_empty)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        buffer::{MessageBuffer, WithId},
+        common::{NodeId, Sequence},
+    };
+
+    #[test]
+    fn buffer_should_be_empty_on_instantiation() {
+        let buf = MessageBuffer::<Sequence, MockMessage>::new();
+        assert!(buf.lanes.is_empty());
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn correctly_insert_one_message() {
+        const NODE: NodeId = 1;
+        const SEQ: Sequence = 1;
+        let mut buf = MessageBuffer::<Sequence, MockMessage>::new();
+
+        buf.insert(SEQ, MockMessage::Val("test".into()), NODE);
+        assert!(!buf.is_empty());
+        assert_eq!(buf.lanes.len(), 1);
+        assert_eq!(buf.lanes[&MockId::Val].len(), 1);
+        assert_eq!(buf.lanes[&MockId::Val][&SEQ].len(), 1);
+        let MockMessage::Val(ref v) = buf.lanes[&MockId::Val][&SEQ][&NODE] else {
+            panic!();
+        };
+        assert_eq!(v, "test");
+    }
+
+    #[test]
+    fn return_none_if_attempting_to_remove_a_message_from_an_empty_buffer() {
+        const SEQ: Sequence = 1;
+        let mut buf = MessageBuffer::<Sequence, MockMessage>::new();
+        assert!(buf.remove(&SEQ, &MockId::Empty).is_none());
+    }
+
+    #[test]
+    fn correctly_remove_message_belonging_to_a_certain_seq_and_type_id() {
+        const NODE: NodeId = 1;
+        const SEQ: Sequence = 1;
+        let mut buf = MessageBuffer::<Sequence, MockMessage>::new();
+
+        buf.insert(SEQ, MockMessage::Empty, NODE);
+        assert!(buf.remove(&SEQ, &MockId::Empty).is_some());
+        assert!(buf.remove(&SEQ, &MockId::Empty).is_none());
+    }
+
+    #[test]
+    fn messages_of_a_kind_cannot_be_removed_by_passing_a_different_type_id() {
+        const NODE: NodeId = 1;
+        const SEQ: Sequence = 1;
+        let mut buf = MessageBuffer::<Sequence, MockMessage>::new();
+
+        buf.insert(SEQ, MockMessage::Empty, NODE);
+        assert!(buf.remove(&SEQ, &MockId::Val).is_none());
+        assert!(buf.remove(&SEQ, &MockId::Empty).is_some());
+    }
+
+    #[test]
+    fn messages_of_a_seq_cannot_be_removed_by_passing_a_different_seq() {
+        const NODE: NodeId = 1;
+        const SEQ1: Sequence = 1;
+        const SEQ2: Sequence = 2;
+        let mut buf = MessageBuffer::<Sequence, MockMessage>::new();
+
+        buf.insert(SEQ1, MockMessage::Empty, NODE);
+        assert!(buf.remove(&SEQ2, &MockId::Empty).is_none());
+        assert!(buf.remove(&SEQ1, &MockId::Empty).is_some());
+    }
+
+    #[test]
+    fn erase_until_only_removes_messages_with_seq_lower_than_threshold() {
+        const NODE: NodeId = 1;
+        let mut buf = MessageBuffer::<Sequence, MockMessage>::new();
+
+        (1..=3).for_each(|seq| buf.insert(seq, MockMessage::Empty, NODE));
+        buf.erase_until(&2);
+
+        assert!(buf.remove(&1, &MockId::Empty).is_none());
+        assert!(buf.remove(&2, &MockId::Empty).is_some());
+        assert!(buf.remove(&3, &MockId::Empty).is_some());
+    }
+
+    enum MockMessage {
+        Val(String),
+        Empty,
+    }
+
+    #[derive(PartialEq, Eq, Hash)]
+    enum MockId {
+        Val,
+        Empty,
+    }
+
+    impl WithId for MockMessage {
+        type Identifier = MockId;
+
+        fn type_id(&self) -> Self::Identifier {
+            match self {
+                MockMessage::Val(_) => MockId::Val,
+                MockMessage::Empty => MockId::Empty,
+            }
+        }
+    }
 }

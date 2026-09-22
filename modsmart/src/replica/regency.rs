@@ -4,7 +4,7 @@ use network::crypto::signing::Signed;
 use tokio::sync::mpsc;
 
 use crate::{
-    buffer::{ByNode, Lane, MessageBuffer},
+    buffer::{ByNode, MessageBuffer, WithId},
     common::{NodeId, RegencyNumber, derive_f},
     replica::{
         logs::{DecisionLog, RequestsById},
@@ -24,7 +24,7 @@ pub struct Regency<TProof: DecisionProof> {
     next: RegencyNumber,    // nreg
     state: State<TProof>,
     tmp: RequestsById,
-    buffer: Buffer<TProof>,
+    buffer: MessageBuffer<RegencyNumber, Synchronization<TProof>>,
     tx_buffered: mpsc::UnboundedSender<ByNode<Synchronization<TProof>>>,
     rx_buffered: mpsc::UnboundedReceiver<ByNode<Synchronization<TProof>>>,
 }
@@ -48,23 +48,12 @@ pub(crate) enum Event {
     SyncQuorum,
 }
 
-/// Buffer for storing early synchronization messages.
-pub(crate) struct Buffer<P: DecisionProof> {
-    lanes: HashMap<LaneType, RegLane<P>>,
-}
-
 /// Distinguishes between types of message sub-buffers.
 #[derive(Clone, Copy, Eq, PartialEq, Hash)]
-enum LaneType {
+pub(crate) enum BufferLane {
     Stop,
     StopData,
     Sync,
-}
-
-/// Message sub-buffer.
-#[derive(Default)]
-struct RegLane<P: DecisionProof> {
-    map: HashMap<RegencyNumber, ByNode<Synchronization<P>>>,
 }
 
 pub(crate) enum StopQuorumThreshold {
@@ -120,7 +109,7 @@ impl<TProof: DecisionProof> Regency<TProof> {
             next: 0,
             state: State::Stable(HashSet::default()),
             tmp: HashMap::default(),
-            buffer: Buffer::new(),
+            buffer: MessageBuffer::new(),
             tx_buffered,
             rx_buffered,
         }
@@ -202,7 +191,7 @@ impl<TProof: DecisionProof> Regency<TProof> {
             State::RecvStopdata(_) if matches!(event, Event::StopDataQuorum) => State::RecvSync,
             State::RecvSync if matches!(event, Event::SyncQuorum) => {
                 self.tmp.clear();
-                self.buffer.erase_until(self.current());
+                self.buffer.erase_until(&self.current());
                 State::Stable(HashSet::default())
             }
             _ => return,
@@ -214,10 +203,10 @@ impl<TProof: DecisionProof> Regency<TProof> {
     /// replica.
     fn consume_buffered_messages(&mut self) {
         let consumed = match self.state {
-            State::Stable(_) => self.buffer.remove(self.current() + 1, LaneType::Stop),
+            State::Stable(_) => self.buffer.remove(&(self.current() + 1), &BufferLane::Stop),
             State::SendRecvStop(_) => None,
-            State::RecvStopdata(_) => self.buffer.remove(self.current(), LaneType::StopData),
-            State::RecvSync => self.buffer.remove(self.current(), LaneType::Sync),
+            State::RecvStopdata(_) => self.buffer.remove(&self.current(), &BufferLane::StopData),
+            State::RecvSync => self.buffer.remove(&self.current(), &BufferLane::Sync),
         };
         if let Some(messages) = consumed {
             let _ = self.tx_buffered.send(messages);
@@ -382,33 +371,15 @@ impl<TProof: DecisionProof> Regency<TProof> {
 /// Wrapper for a Result type that also contains a state transition event.
 pub(crate) type StateResult<V> = Result<(V, Event), RegencyError>;
 
-impl<P: DecisionProof> Lane for RegLane<P> {
-    type Message = Synchronization<P>;
-    type Seq = RegencyNumber;
-    type Kind = LaneType;
+impl<P: DecisionProof> WithId for Synchronization<P> {
+    type Identifier = BufferLane;
 
-    fn of(message: &Self::Message) -> Self::Kind {
-        match message {
-            Synchronization::Stop(_, _) => Self::Kind::Stop,
-            Synchronization::StopData(_, _) => Self::Kind::StopData,
-            Synchronization::Sync(_, _) => Self::Kind::Sync,
+    fn type_id(&self) -> Self::Identifier {
+        match self {
+            Synchronization::Stop(_, _) => Self::Identifier::Stop,
+            Synchronization::StopData(_, _) => Self::Identifier::StopData,
+            Synchronization::Sync(_, _) => Self::Identifier::Sync,
         }
-    }
-
-    fn get(&mut self) -> &mut HashMap<Self::Seq, ByNode<Self::Message>> {
-        &mut self.map
-    }
-}
-
-impl<P: DecisionProof> Buffer<P> {
-    pub(crate) fn new() -> Self {
-        Self { lanes: HashMap::default() }
-    }
-}
-
-impl<P: DecisionProof> MessageBuffer<RegLane<P>> for Buffer<P> {
-    fn lanes(&mut self) -> &mut HashMap<<RegLane<P> as Lane>::Kind, RegLane<P>> {
-        &mut self.lanes
     }
 }
 
@@ -419,12 +390,11 @@ mod tests {
     use network::crypto::{keygen, signing::Signed};
 
     use crate::{
-        buffer::{Lane, MessageBuffer},
         common::{NodeId, RegencyNumber},
         replica::{
             logs::{DecisionLog, RequestsById},
             message::Synchronization,
-            regency::{Event, LaneType, Regency, RegencyError, State},
+            regency::{BufferLane, Event, Regency, RegencyError, State},
             vpconsensus::test::MockProof,
         },
     };
@@ -437,12 +407,6 @@ mod tests {
     async fn initial_state_should_be_stable() {
         let regency = Regency::<MockProof>::new(DEFAULT_ID, DEFAULT_N);
         assert!(matches!(regency.state, State::Stable(_)));
-    }
-
-    #[tokio::test]
-    async fn buffer_should_be_empty_on_instantiation() {
-        let regency = Regency::<MockProof>::new(DEFAULT_ID, DEFAULT_N);
-        assert!(regency.buffer.lanes.is_empty());
     }
 
     #[tokio::test]
@@ -556,13 +520,13 @@ mod tests {
         let late_stop = Synchronization::<MockProof>::Stop(0, RequestsById::default());
         let res = regency.try_gather_stop(late_stop, FUTURE_LEADER_ID);
         assert!(matches!(res, Err(RegencyError::OutOfSync(_, _))));
-        assert!(regency.buffer.remove(seq, LaneType::Stop).is_none());
+        assert!(regency.buffer.remove(&seq, &BufferLane::Stop).is_none());
 
         let seq = 2;
         let early_stop = Synchronization::<MockProof>::Stop(seq, RequestsById::default());
         let res = regency.try_gather_stop(early_stop, FUTURE_LEADER_ID);
         assert!(matches!(res, Err(RegencyError::OutOfSync(_, _))));
-        match regency.buffer.remove(seq, LaneType::Stop) {
+        match regency.buffer.remove(&seq, &BufferLane::Stop) {
             Some(by_replica) => {
                 assert!(matches!(by_replica[&FUTURE_LEADER_ID], Synchronization::Stop(_, _)));
             }
@@ -581,13 +545,13 @@ mod tests {
         let late_stopdata = Synchronization::<MockProof>::StopData(seq, signed_log.clone());
         let res = regency.try_gather_stopdata(late_stopdata, DEFAULT_ID, |_| true);
         assert!(matches!(res, Err(RegencyError::OutOfSync(_, _))));
-        assert!(regency.buffer.remove(seq, LaneType::StopData).is_none());
+        assert!(regency.buffer.remove(&seq, &BufferLane::StopData).is_none());
 
         let seq = 2;
         let early_stopdata = Synchronization::<MockProof>::StopData(seq, signed_log);
         let res = regency.try_gather_stopdata(early_stopdata, DEFAULT_ID, |_| true);
         assert!(matches!(res, Err(RegencyError::OutOfSync(_, _))));
-        match regency.buffer.remove(seq, LaneType::StopData) {
+        match regency.buffer.remove(&seq, &BufferLane::StopData) {
             Some(by_replica) => {
                 assert!(matches!(by_replica[&DEFAULT_ID], Synchronization::StopData(_, _)));
             }
@@ -608,13 +572,13 @@ mod tests {
         let late_sync = Synchronization::<MockProof>::Sync(seq, logs.clone());
         let res = regency.try_gather_sync(late_sync, FUTURE_LEADER_ID, |_| true);
         assert!(matches!(res, Err(RegencyError::OutOfSync(_, _))));
-        assert!(regency.buffer.remove(seq, LaneType::Sync).is_none());
+        assert!(regency.buffer.remove(&seq, &BufferLane::Sync).is_none());
 
         let seq = 2;
         let early_sync = Synchronization::<MockProof>::Sync(seq, logs);
         let res = regency.try_gather_sync(early_sync, FUTURE_LEADER_ID, |_| true);
         assert!(matches!(res, Err(RegencyError::OutOfSync(_, _))));
-        match regency.buffer.remove(seq, LaneType::Sync) {
+        match regency.buffer.remove(&seq, &BufferLane::Sync) {
             Some(by_replica) => {
                 assert!(matches!(by_replica[&FUTURE_LEADER_ID], Synchronization::Sync(_, _)));
             }
@@ -637,10 +601,8 @@ mod tests {
 
         regency.advance_to_next_state(Event::StopQuorumGtF);
         regency.advance_to_next_state(Event::StopQuorumGt2F);
-        assert!(!regency.buffer.lanes().is_empty());
-        assert_eq!(regency.buffer.lanes().get_mut(&LaneType::Stop).unwrap().get().len(), 1);
-
+        assert!(!regency.buffer.is_empty());
         regency.advance_to_next_state(Event::SyncQuorum);
-        assert!(regency.buffer.lanes().get_mut(&LaneType::Stop).unwrap().get().is_empty());
+        assert!(regency.buffer.is_empty());
     }
 }
