@@ -13,6 +13,12 @@ pub struct Uniform {
 }
 
 impl Uniform {
+    /// Creates a new [`Uniform`] predicate with the given maximum number of requests per batch.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `max_per_batch` is zero.
+    #[must_use]
     pub fn new(max_per_batch: usize) -> Self {
         assert!(max_per_batch > 0);
         Self { max_per_batch }

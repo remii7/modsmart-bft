@@ -37,6 +37,8 @@ pub enum ReplicaConfigError {
 }
 
 impl ReplicaConfig {
+    /// Creates a new builder for constructing a `ReplicaConfig` value.
+    #[must_use]
     pub fn builder() -> ReplicaConfigBuilder {
         ReplicaConfigBuilder::new()
     }

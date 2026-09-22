@@ -50,7 +50,7 @@ pub trait VPConsensus {
     /// # Errors
     ///
     /// Returns an error if the proof is invalid.
-    fn verify_proof<'a>(
+    fn verify_proof(
         &self, decision: &Decision, proof: &Self::Proof, replicas: &Trusted,
     ) -> Result<(), Box<dyn Error + Send + Sync>>;
 

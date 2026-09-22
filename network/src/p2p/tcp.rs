@@ -297,12 +297,12 @@ async fn on_connection<A: Authenticator>(
             }
             match auth.verify_message(data, source) {
                 Ok(data_without_signature) => {
-                    let data = remove_address(&data_without_signature)?;
-                    let _ =
+                    let data = remove_address(&data_without_signature);
+                    let () =
                         tx_handle.send(Message { data, source }).await.map_err(DynError::from)?;
                 }
                 Err(e) => return Err(DynError::from(e)),
-            };
+            }
         }
         Ok(())
     }
@@ -327,10 +327,10 @@ fn extract_address(message: &Bytes, signature_bytes: usize) -> Result<SocketAddr
     Ok(addr)
 }
 
-fn remove_address(message: &Bytes) -> Result<Bytes, DynError> {
+fn remove_address(message: &Bytes) -> Bytes {
     // Assume the message signature has already been removed.
     let ip_start = message.len() - IP_BYTES - PORT_BYTES;
-    Ok(message.slice(0..ip_start))
+    message.slice(0..ip_start)
 }
 
 #[cfg(test)]
@@ -399,8 +399,8 @@ mod tests {
             .map(|_| {
                 let mut auth = MockAuthenticator::new();
                 auth.expect_is_trusted().return_const(true);
-                auth.expect_signature_bytes().return_const(0 as usize);
-                auth.expect_sign_message().returning(|msg| Ok(msg));
+                auth.expect_signature_bytes().return_const(0_usize);
+                auth.expect_sign_message().returning(Ok);
                 auth.expect_verify_message().returning(|msg, _| Ok(msg));
                 auth
             })
@@ -464,8 +464,8 @@ mod tests {
             .map(|_| {
                 let mut auth = MockAuthenticator::new();
                 auth.expect_is_trusted().return_const(true);
-                auth.expect_signature_bytes().return_const(0 as usize);
-                auth.expect_sign_message().returning(|msg| Ok(msg));
+                auth.expect_signature_bytes().return_const(0_usize);
+                auth.expect_sign_message().returning(Ok);
                 auth.expect_verify_message().returning(|msg, _| Ok(msg));
                 auth
             })

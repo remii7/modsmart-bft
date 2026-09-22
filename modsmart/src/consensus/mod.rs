@@ -107,6 +107,7 @@ struct Buffer {
 
 impl ConsensusManager {
     /// Creates a new [`ConsensusManager`].
+    #[must_use]
     pub fn new() -> Self {
         Self { instances: HashMap::default(), current: 0, buffer: Buffer::new() }
     }
@@ -114,6 +115,12 @@ impl ConsensusManager {
     /// Erases all instances older than `current - 1`.
     fn erase_old_instances(&mut self) {
         self.instances.retain(|i, _| *i >= self.current - PAST_INSTANCES_TO_RETAIN);
+    }
+}
+
+impl Default for ConsensusManager {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -1002,7 +1009,7 @@ mod tests {
     fn create_trusted(addresses: Vec<SocketAddr>, keypairs: &[KeyPair]) -> Trusted {
         let keys: Vec<_> = keypairs.iter().map(derive_private_public_keys).collect();
         let public_keys: Vec<_> = keys.into_iter().map(|p| p.1).collect();
-        let merged: Vec<_> = addresses.into_iter().zip(public_keys.into_iter()).collect();
+        let merged: Vec<_> = addresses.into_iter().zip(public_keys).collect();
         Trusted::new(merged)
     }
 

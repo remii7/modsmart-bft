@@ -38,6 +38,11 @@ impl Trusted {
         self.addresses.len()
     }
 
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// Returns all known addresses.
     #[must_use]
     pub fn addresses(&self) -> &[SocketAddr] {

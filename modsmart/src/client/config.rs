@@ -27,6 +27,8 @@ pub enum ClientConfigError {
 }
 
 impl ClientConfig {
+    /// Creates a new builder for constructing a `ReplicaConfig` value.
+    #[must_use]
     pub fn builder() -> ClientConfigBuilder {
         ClientConfigBuilder::new()
     }

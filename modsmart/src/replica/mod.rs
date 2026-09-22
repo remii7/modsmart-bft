@@ -300,7 +300,7 @@ where
 
     /// Processes a Stop message sent by a replica.
     /// As soon as [`Regency::try_gather_stop`] signals that the final Stop quorum has been
-    /// reached, this replica will build the M' set of requests and then send a StopData message.
+    /// reached, this replica will build the M' set of requests and then send a `StopData` message.
     fn handle_stop(&mut self, stop: Synchronization<C::Proof>, sender: NodeId) {
         match self.regency.try_gather_stop(stop, sender) {
             Err(RegencyError::OutOfSync(expected, got)) => {
@@ -354,7 +354,7 @@ where
     }
 
     /// Processes a `StopData` message sent by a replica.
-    /// As soon as [`Regency::try_gather_stopdata`] signals that the StopData quorum has been
+    /// As soon as [`Regency::try_gather_stopdata`] signals that the `StopData` quorum has been
     /// reached, this replica will broadcast its Sync message to the others.
     fn handle_stopdata(&mut self, stopdata: Synchronization<C::Proof>, sender: NodeId) {
         let predicate = |l: &DecisionLog<C::Proof>| are_log_proofs_valid!(self, l);
@@ -626,7 +626,7 @@ mod tests {
                 let mut logs = HashMap::new();
                 logs.insert(MY_ID, log.clone());
                 let sync = Synchronization::<MockProof>::Sync(regency, logs);
-                replica_to_replica.send(serialize_message(sync, leader.clone())).await.unwrap();
+                replica_to_replica.send(serialize_message(sync, leader)).await.unwrap();
             }
         };
 
@@ -864,7 +864,7 @@ mod tests {
         });
 
         // Send 3 Stop messages with the same replica as the source
-        let addr = fixture.replica_infos[1].0.clone();
+        let addr = fixture.replica_infos[1].0;
         for _ in 0..REPLICA_ID_COUNT - 1 {
             let stop = Synchronization::<MockProof>::Stop(next_reg, HashMap::default());
             replica_to_replica.send(serialize_message(stop, addr)).await.unwrap();

@@ -23,7 +23,9 @@ impl StandardAuth {
     ///
     /// # Panics
     ///
-    /// Will panic if any of the trusted sets share any addresses and/or public keys.
+    /// Will panic if any of the trusted sets shares any addresses and/or public keys with the
+    /// others.
+    #[must_use]
     pub fn new(private_key: PrivateKey, trusted: Vec<Trusted>) -> Self {
         let mut seen_addrs = HashSet::new();
         let mut seen_keys = HashSet::new();
@@ -117,34 +119,26 @@ mod tests {
     #[test]
     fn constructor_accepts_unique_trusted_sets() {
         let trusted1 = Trusted::new(
-            ips(&["127.0.0.1:5000", "127.0.0.1:5001"])
-                .into_iter()
-                .zip(keys(2).into_iter())
-                .collect(),
+            ips(&["127.0.0.1:5000", "127.0.0.1:5001"]).into_iter().zip(keys(2)).collect(),
         );
         let trusted2 = Trusted::new(
-            ips(&["127.0.0.1:6000", "127.0.0.1:6001"])
-                .into_iter()
-                .zip(keys(2).into_iter())
-                .collect(),
+            ips(&["127.0.0.1:6000", "127.0.0.1:6001"]).into_iter().zip(keys(2)).collect(),
         );
         let private_key = derive_private_public_keys(&generate_key_pair()).0;
-        StandardAuth::new(private_key, vec![trusted1, trusted2]);
+        let _ = StandardAuth::new(private_key, vec![trusted1, trusted2]);
     }
 
     #[test]
     fn constructor_panics_on_duplicate_addresses() {
         const DUPLICATE: &str = "127.0.0.1:5000";
-        let trusted1 = Trusted::new(
-            ips(&[DUPLICATE, "127.0.0.1:5001"]).into_iter().zip(keys(2).into_iter()).collect(),
-        );
-        let trusted2 = Trusted::new(
-            ips(&[DUPLICATE, "127.0.0.1:6001"]).into_iter().zip(keys(2).into_iter()).collect(),
-        );
+        let trusted1 =
+            Trusted::new(ips(&[DUPLICATE, "127.0.0.1:5001"]).into_iter().zip(keys(2)).collect());
+        let trusted2 =
+            Trusted::new(ips(&[DUPLICATE, "127.0.0.1:6001"]).into_iter().zip(keys(2)).collect());
         let private_key = derive_private_public_keys(&generate_key_pair()).0;
         assert_eq!(
             std::panic::catch_unwind(move || {
-                StandardAuth::new(private_key, vec![trusted1, trusted2]);
+                let _ = StandardAuth::new(private_key, vec![trusted1, trusted2]);
             })
             .err()
             .and_then(|a| a.downcast_ref::<String>().map(|s| { s.contains(DUPLICATE) })),
@@ -166,7 +160,7 @@ mod tests {
         let private_key = derive_private_public_keys(&generate_key_pair()).0;
         assert_eq!(
             std::panic::catch_unwind(move || {
-                StandardAuth::new(private_key, vec![trusted1, trusted2]);
+                let _ = StandardAuth::new(private_key, vec![trusted1, trusted2]);
             })
             .err()
             .and_then(|a| a.downcast_ref::<String>().map(|s| { s.contains(PEM) })),
@@ -176,8 +170,7 @@ mod tests {
 
     #[test]
     fn is_trusted_returns_true_only_for_addresses_in_the_trusted_sets() {
-        let trusted =
-            Trusted::new(ips(&["127.0.0.1:5000"]).into_iter().zip(keys(1).into_iter()).collect());
+        let trusted = Trusted::new(ips(&["127.0.0.1:5000"]).into_iter().zip(keys(1)).collect());
         let private_key = derive_private_public_keys(&generate_key_pair()).0;
         let auth = StandardAuth::new(private_key, vec![trusted]);
         assert!(auth.is_trusted("127.0.0.1:5000".parse().unwrap()));

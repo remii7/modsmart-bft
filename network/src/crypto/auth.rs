@@ -15,12 +15,22 @@ pub trait Authenticator: Send + Sync + 'static {
 
     /// Signs the given message with this authenticator's private key, then returns a new sequence
     /// of bytes containing the same message alongside its signature.
+    ///
+    /// # Errors
+    ///
+    /// Will return an error if signature creation fails.
     fn sign_message(&self, data: Bytes) -> Result<Bytes, AuthError>;
 
     /// Verifies the signature of the given message against the given sender, then returns the same
     /// message but without its signature.
+    ///
+    /// # Errors
+    ///
+    /// Will return an error if the given message does not include a valid signature or if the
+    /// given address is not trusted.
     fn verify_message(&self, data: Bytes, from: SocketAddr) -> Result<Bytes, AuthError>;
 
+    /// Returns the size in bytes of signatures created with this authenticator.
     fn signature_bytes(&self) -> usize;
 }
 
