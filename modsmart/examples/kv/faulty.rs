@@ -106,7 +106,7 @@ where
         let message = match self.rand.random_range(..3u32) {
             0 => Synchronization::<C::Proof>::Stop(self.last_regency, RequestsById::default()),
             1 => {
-                let declog = Signed::from_signer(DecisionLog::default(), &self.config.private_key);
+                let declog = Signed::with_signer(DecisionLog::default(), &self.config.private_key);
                 Synchronization::<C::Proof>::StopData(self.last_regency, declog.unwrap())
             }
             2 => Synchronization::<C::Proof>::Sync(self.last_regency, HashMap::default()),

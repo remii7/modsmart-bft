@@ -346,7 +346,7 @@ where
 
                 let key = &self.config.private_key;
                 let reg = self.regency.current();
-                let Ok(signed_log) = Signed::from_signer(self.decision_log.clone(), key) else {
+                let Ok(signed_log) = Signed::with_signer(self.decision_log.clone(), key) else {
                     log::error!("Failed to sign log to be included in StopData!");
                     return;
                 };
@@ -525,7 +525,7 @@ mod tests {
         let unknown_client: NodeId = 10;
         let (priv_key, _) = derive_private_public_keys(&generate_key_pair());
         let req = Request::new(unknown_client, 1, vec![]);
-        let req = Signed::from_signer(req, &priv_key).unwrap();
+        let req = Signed::with_signer(req, &priv_key).unwrap();
         client_to_replica.send(serialize_message(req, fixture.client_addr)).await.unwrap();
         assert_task_does_not_panic(task, DEFAULT_ASSERT_WAIT).await;
     }
@@ -548,7 +548,7 @@ mod tests {
         // A faulty replica signs the request, then wraps it in a FORWARDED message
         let (priv_key, _) = derive_private_public_keys(&generate_key_pair());
         let req = Request::new(CLIENT_ID, 1, vec![]);
-        let req = Signed::from_signer(req, &priv_key).unwrap();
+        let req = Signed::with_signer(req, &priv_key).unwrap();
         let forwarded = Forwarded(vec![req]);
         let addr = fixture.replica_infos[1].0;
         replica_to_replica.send(serialize_message(forwarded, addr)).await.unwrap();
@@ -584,14 +584,14 @@ mod tests {
         }
         // Send 3 StopData messages to reach the n-f quorum
         for (i, (addr, _)) in fixture.replica_infos.iter().take(n).enumerate() {
-            let log = Signed::from_signer(DecisionLog::new(), &fixture.replica_signers[i]).unwrap();
+            let log = Signed::with_signer(DecisionLog::new(), &fixture.replica_signers[i]).unwrap();
             let stopdata = Synchronization::<MockProof>::StopData(next_regency, log);
             replica_to_replica.send(serialize_message(stopdata, *addr)).await.unwrap();
         }
 
         let mut log = DecisionLog::new();
         log.insert((Decision::new(vec![], 1), MockProof::Valid));
-        let signed_log = Signed::from_signer(log, &fixture.replica_signers[0]).unwrap();
+        let signed_log = Signed::with_signer(log, &fixture.replica_signers[0]).unwrap();
         for (_, _) in fixture.replica_infos.iter().take(n) {
             let mut logs = HashMap::new();
             logs.insert(MY_ID, signed_log.clone());
@@ -647,7 +647,7 @@ mod tests {
         // Send 3 StopData messages to reach the n-f quorum
         for (i, (addr, _)) in fixture.replica_infos.iter().take(n).enumerate() {
             let signed_log =
-                Signed::from_signer(DecisionLog::new(), &fixture.replica_signers[i]).unwrap();
+                Signed::with_signer(DecisionLog::new(), &fixture.replica_signers[i]).unwrap();
             let stopdata = Synchronization::<MockProof>::StopData(next_regency, signed_log);
             replica_to_replica.send(serialize_message(stopdata, *addr)).await.unwrap();
         }
@@ -655,12 +655,12 @@ mod tests {
         // Wrong leader
         let leader = fixture.replica_infos[0].0;
         let signed_log =
-            Signed::from_signer(DecisionLog::new(), &fixture.replica_signers[0]).unwrap();
+            Signed::with_signer(DecisionLog::new(), &fixture.replica_signers[0]).unwrap();
         send_sync(next_regency, leader, signed_log).await;
         // Wrong regency number
         let wrong_reg = 0;
         let signed_log =
-            Signed::from_signer(DecisionLog::new(), &fixture.replica_signers[MY_ID]).unwrap();
+            Signed::with_signer(DecisionLog::new(), &fixture.replica_signers[MY_ID]).unwrap();
         send_sync(wrong_reg, fixture.replica_infos[MY_ID].0, signed_log.clone()).await;
         // Malformed log with a missing sequence number
         let mut log = DecisionLog::new();
@@ -696,7 +696,7 @@ mod tests {
                 fixture.replica_infos.iter().take(REPLICA_ID_COUNT - 1).enumerate()
             {
                 let signed_log =
-                    Signed::from_signer(log.clone(), &fixture.replica_signers[i]).unwrap();
+                    Signed::with_signer(log.clone(), &fixture.replica_signers[i]).unwrap();
                 let stopdata = Synchronization::<MockProof>::StopData(next_regency, signed_log);
                 replica_to_replica.send(serialize_message(stopdata, *addr)).await.unwrap();
             }
@@ -759,7 +759,7 @@ mod tests {
         let wrong_regency = 0;
         for (i, (addr, _)) in fixture.replica_infos.iter().take(n).enumerate() {
             let signed_log =
-                Signed::from_signer(DecisionLog::new(), &fixture.replica_signers[i]).unwrap();
+                Signed::with_signer(DecisionLog::new(), &fixture.replica_signers[i]).unwrap();
             let stopdata = Synchronization::<MockProof>::StopData(wrong_regency, signed_log);
             replica_to_replica.send(serialize_message(stopdata, *addr)).await.unwrap();
         }
@@ -800,7 +800,7 @@ mod tests {
         }
         // Send StopData to the wrong leader
         let signed_log =
-            Signed::from_signer(DecisionLog::new(), &fixture.replica_signers[0]).unwrap();
+            Signed::with_signer(DecisionLog::new(), &fixture.replica_signers[0]).unwrap();
         let stopdata = Synchronization::<MockProof>::StopData(next_regency, signed_log);
         replica_to_replica.send(serialize_message(stopdata, my_addr)).await.unwrap();
         tokio::task::yield_now().await;
@@ -898,7 +898,7 @@ mod tests {
         });
 
         let request = Request::new(CLIENT_ID, 1, vec![]);
-        let request = Signed::from_signer(request, &fixture.client_signer).unwrap();
+        let request = Signed::with_signer(request, &fixture.client_signer).unwrap();
         client_to_replica.send(serialize_message(request, fixture.client_addr)).await.unwrap();
         assert_task_does_not_panic(task, DEFAULT_ASSERT_WAIT).await;
     }
@@ -940,7 +940,7 @@ mod tests {
         });
 
         let request = Request::new(CLIENT_ID, 1, vec![]);
-        let request = Signed::from_signer(request, &fixture.client_signer).unwrap();
+        let request = Signed::with_signer(request, &fixture.client_signer).unwrap();
         client_to_replica.send(serialize_message(request, fixture.client_addr)).await.unwrap();
         assert_task_does_not_panic(task, ASSERT_WAIT).await;
     }
@@ -970,7 +970,7 @@ mod tests {
         });
 
         let req = Request::new(CLIENT_ID, 1, vec![]);
-        let req = Signed::from_signer(req, &fixture.client_signer).unwrap();
+        let req = Signed::with_signer(req, &fixture.client_signer).unwrap();
         let forwarded = Forwarded(vec![req]);
         let source = fixture.replica_infos[1].0;
         replica_to_replica.send(serialize_message(forwarded, source)).await.unwrap();
@@ -1001,7 +1001,7 @@ mod tests {
         });
 
         let request = Request::new(CLIENT_ID, 1, vec![]);
-        let request = Signed::from_signer(request, &fixture.client_signer).unwrap();
+        let request = Signed::with_signer(request, &fixture.client_signer).unwrap();
         client_to_replica.send(serialize_message(request, fixture.client_addr)).await.unwrap();
         assert_task_does_not_panic(task, assert_wait).await;
     }
@@ -1067,7 +1067,7 @@ mod tests {
 
         let n = serialize(&START_VALUE).unwrap();
         let request = Request::new(CLIENT_ID, 1, n);
-        let request = Signed::from_signer(request, &fixture.client_signer).unwrap();
+        let request = Signed::with_signer(request, &fixture.client_signer).unwrap();
         net_to_replica.send(serialize_message(request, fixture.client_addr)).await.unwrap();
         tokio::task::yield_now().await;
 
@@ -1102,7 +1102,7 @@ mod tests {
         });
 
         let request = Request::new(CLIENT_ID, 1, vec![]);
-        let request = Signed::from_signer(request, &fixture.client_signer).unwrap();
+        let request = Signed::with_signer(request, &fixture.client_signer).unwrap();
         client_to_replica.send(serialize_message(request, fixture.client_addr)).await.unwrap();
         assert_task_does_not_panic(task, DEFAULT_ASSERT_WAIT).await;
     }
@@ -1132,7 +1132,7 @@ mod tests {
         });
 
         let request = Request::new(CLIENT_ID, 1, vec![]);
-        let request = Signed::from_signer(request, &fixture.client_signer).unwrap();
+        let request = Signed::with_signer(request, &fixture.client_signer).unwrap();
         client_to_replica.send(serialize_message(request, fixture.client_addr)).await.unwrap();
         assert_task_does_not_panic(task, ASSERT_WAIT).await;
     }
@@ -1156,7 +1156,7 @@ mod tests {
 
         let wrong_seq = 10;
         let request = Request::new(CLIENT_ID, wrong_seq, vec![]);
-        let request = Signed::from_signer(request, &fixture.client_signer).unwrap();
+        let request = Signed::with_signer(request, &fixture.client_signer).unwrap();
         client_to_replica.send(serialize_message(request, fixture.client_addr)).await.unwrap();
         assert_task_does_not_panic(task, DEFAULT_ASSERT_WAIT).await;
     }

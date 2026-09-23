@@ -78,7 +78,7 @@ impl<T: Signable> Signed<T> {
     /// # Errors
     ///
     /// Returns an error if a cryptographic signature could not be generated.
-    pub fn from_signer(
+    pub fn with_signer(
         data: T, signer: &impl Signer,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
         let signature = signer.sign(&data)?;

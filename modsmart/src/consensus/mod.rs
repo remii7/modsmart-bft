@@ -315,7 +315,7 @@ impl BafometConsensus {
         self.batch_digest = Some(digest);
         // leader can't vote for a PREPARE
         if ctx.regency.my_id() != ctx.regency.leader_id() {
-            let signed_digest = Signed::from_signer(digest, &ctx.config.private_key).unwrap();
+            let signed_digest = Signed::with_signer(digest, &ctx.config.private_key).unwrap();
             let prepare = ConsensusMessage::new(
                 self.instance,
                 ctx.regency.current(),
@@ -341,7 +341,7 @@ impl BafometConsensus {
         self.prepares.insert(from);
         if self.prepares.len() >= prepare_quorum(ctx.config.replicas.len()) {
             let digest = self.batch_digest.expect("To Committing without a batch digest");
-            let signed_digest = Signed::from_signer(digest, &ctx.config.private_key).unwrap();
+            let signed_digest = Signed::with_signer(digest, &ctx.config.private_key).unwrap();
 
             let commit = ConsensusMessage::new(
                 self.instance,
@@ -572,7 +572,7 @@ mod tests {
         };
 
         let correct_request = Request::new(CLIENT_ID, 1, vec![]);
-        let signed = Signed::from_signer(correct_request, &client_signer).unwrap();
+        let signed = Signed::with_signer(correct_request, &client_signer).unwrap();
         let consensus = manager.instances.get_mut(&INSTANCE).unwrap();
 
         send_preprepare(vec![signed.clone()], NON_LEADER_ID, current_regency, consensus);
@@ -603,7 +603,7 @@ mod tests {
         let replica_signers = fixture.replica_signers.clone();
         let mut send_prepare = |id, cons: &mut BafometConsensus| {
             let mut ctx = fixture.ctx();
-            let signed = Signed::from_signer(digest, &replica_signers[id]).unwrap();
+            let signed = Signed::with_signer(digest, &replica_signers[id]).unwrap();
             let message = ConsensusMessage::new(
                 INSTANCE,
                 ctx.regency.current(),
@@ -636,7 +636,7 @@ mod tests {
 
         let mut ctx = fixture.ctx();
         let other: NodeId = 1;
-        let signed = Signed::from_signer(digest, &replica_signers[other]).unwrap();
+        let signed = Signed::with_signer(digest, &replica_signers[other]).unwrap();
         let message = ConsensusMessage::new(
             INSTANCE,
             ctx.regency.current(),
@@ -668,7 +668,7 @@ mod tests {
         let mut ctx = fixture.ctx();
         let other: NodeId = 1;
         let wrong_digest =
-            Signed::from_signer(empty_digest(INSTANCE + 1), &replica_signers[other]).unwrap();
+            Signed::with_signer(empty_digest(INSTANCE + 1), &replica_signers[other]).unwrap();
         let message = ConsensusMessage::new(
             INSTANCE,
             ctx.regency.current(),
@@ -694,7 +694,7 @@ mod tests {
         let replica_signers = fixture.replica_signers.clone();
         let mut ctx = fixture.ctx();
         let other: NodeId = 1;
-        let signed = Signed::from_signer(empty_digest(INSTANCE), &replica_signers[other]).unwrap();
+        let signed = Signed::with_signer(empty_digest(INSTANCE), &replica_signers[other]).unwrap();
 
         let message = ConsensusMessage::new(
             INSTANCE,
@@ -729,7 +729,7 @@ mod tests {
         let replica_signers = fixture.replica_signers.clone();
         let mut send_commit = |id, cons: &mut BafometConsensus| {
             let mut ctx = fixture.ctx();
-            let signed = Signed::from_signer(digest, &replica_signers[id]).unwrap();
+            let signed = Signed::with_signer(digest, &replica_signers[id]).unwrap();
             let message = ConsensusMessage::new(
                 INSTANCE,
                 ctx.regency.current(),
@@ -776,11 +776,11 @@ mod tests {
         let replica_signers = fixture.replica_signers.clone();
         let mut ctx = fixture.ctx();
         let signed_digest =
-            Signed::from_signer(empty_digest(INSTANCE), &replica_signers[OTHER]).unwrap();
+            Signed::with_signer(empty_digest(INSTANCE), &replica_signers[OTHER]).unwrap();
         let reg = ctx.regency.current();
 
         let correct_request = Request::new(CLIENT_ID, 1, vec![]);
-        let signed_request = Signed::from_signer(correct_request, &client_signer).unwrap();
+        let signed_request = Signed::with_signer(correct_request, &client_signer).unwrap();
 
         let preprepare = ConsensusMessage::new(
             INSTANCE,
@@ -836,13 +836,13 @@ mod tests {
         for id in 0..quorum {
             map.insert(
                 id as NodeId,
-                Signed::from_signer(digest, &fixture.replica_signers[id]).unwrap(),
+                Signed::with_signer(digest, &fixture.replica_signers[id]).unwrap(),
             );
         }
         map.remove(&0);
         map.insert(
             REPLICA_COUNT,
-            Signed::from_signer(digest, &fixture.replica_signers[0]).unwrap(),
+            Signed::with_signer(digest, &fixture.replica_signers[0]).unwrap(),
         );
 
         let manager = ConsensusManager::new();
@@ -862,7 +862,7 @@ mod tests {
         for id in 0..commit_quorum(fixture.config.replicas.len()) {
             map.insert(
                 id as NodeId,
-                Signed::from_signer(wrong_digest, &fixture.replica_signers[id]).unwrap(),
+                Signed::with_signer(wrong_digest, &fixture.replica_signers[id]).unwrap(),
             );
         }
 
@@ -884,7 +884,7 @@ mod tests {
         for id in 0..commit_quorum(fixture.config.replicas.len()) {
             map.insert(
                 id as NodeId,
-                Signed::from_signer(digest, &fixture.replica_signers[id]).unwrap(),
+                Signed::with_signer(digest, &fixture.replica_signers[id]).unwrap(),
             );
         }
 

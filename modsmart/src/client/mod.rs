@@ -60,7 +60,7 @@ impl<S: PeerSender> Client<S> {
     pub fn invoke(&mut self, cmd: Command) -> Result<(), Box<dyn Error + Send + Sync>> {
         self.next_sequence += 1;
         let request = Request::new(self.config.id, self.next_sequence, cmd);
-        let request = Signed::<Request>::from_signer(request, &self.config.private_key)?;
+        let request = Signed::<Request>::with_signer(request, &self.config.private_key)?;
         log::info!("Broadcasting to {} replicas", self.config.replicas.addresses().len());
         self.sender.broadcast(self.config.replicas.addresses(), Bytes::from(serialize(&request)?));
         self.aggregator.track(self.next_sequence);
