@@ -46,14 +46,12 @@ impl Aggregator {
     /// Starts keeping track of a request identified by the given sequence number. Tracking will
     /// stop once f+1 identical replies have been gathered.
     pub(crate) fn track(&self, sequence: Sequence) {
-        let tx = self.tx_command.clone();
-        let _ = tx.send(AggregatorProtocol::Track(sequence));
+        let _ = self.tx_command.send(AggregatorProtocol::Track(sequence));
     }
 
     /// Processes the given reply
     pub(crate) fn process(&self, reply: Reply) {
-        let tx = self.tx_command.clone();
-        let _ = tx.send(AggregatorProtocol::Process(reply));
+        let _ = self.tx_command.send(AggregatorProtocol::Process(reply));
     }
 }
 
@@ -105,15 +103,15 @@ impl AggregatorActor {
 
         let result = reply.into_result();
         let replies = self.replies.get_mut(&sequence).unwrap();
-        if let Some(v) = replies.get(&result) {
-            if v + 1 == self.threshold {
-                self.stop_tracking(sequence);
-                let _ = self.tx_reply.send((sequence, result));
-            } else {
-                replies.insert(result, v + 1);
-            }
-        } else {
+        let Some(v) = replies.get(&result) else {
             replies.insert(result, 1);
+            return;
+        };
+        if v + 1 == self.threshold {
+            self.stop_tracking(sequence);
+            let _ = self.tx_reply.send((sequence, result));
+        } else {
+            replies.insert(result, v + 1);
         }
     }
 
