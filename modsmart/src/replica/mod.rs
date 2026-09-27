@@ -56,11 +56,29 @@ macro_rules! ctx {
     };
 }
 
-/// Checks if all proofs in the given log are valid. Doing this in a regular method would make the
-/// borrow checker complain about `self` being borrowed multiple times.
+/// Checks if all proofs in the given log are valid.
 macro_rules! are_log_proofs_valid {
     ($self:ident, $log:ident) => {
         $log.all(|(_, (d, p))| $self.consensus.verify_proof(d, p, &$self.config.replicas).is_ok())
+    };
+}
+
+/// Returns a map corresponding to what the paper describes as the M' set, which contains valid
+/// requests whose sequence number is strictly higher than the last one seen for the clients that
+/// sent them.
+macro_rules! make_m_prime {
+    ($self:ident, $tmp:ident) => {
+        $tmp.iter()
+            .filter(|&r| {
+                let req_data = r.1.data();
+                let Some(key) = $self.config.clients.public_key_by_id(req_data.client()) else {
+                    return false;
+                };
+                key.verify(req_data, r.1.signature()).is_ok()
+                    && req_data.sequence() > $self.requests.last_sequence(req_data.client())
+            })
+            .map(|r| (*r.0, r.1.clone()))
+            .collect()
     };
 }
 
@@ -308,21 +326,7 @@ where
             }
             Err(RegencyError::UnexpectedVariant | _) | Ok((StopQuorum::NotReached, _)) => (),
             Ok((StopQuorum::Reached(threshold, tmp), event)) => {
-                // TODO Extract into a function without borrowing self
-                let m_prime: RequestsById = tmp
-                    .iter()
-                    .filter(|&r| {
-                        let req_data = r.1.data();
-                        let Some(key) = self.config.clients.public_key_by_id(req_data.client())
-                        else {
-                            return false;
-                        };
-                        key.verify(req_data, r.1.signature()).is_ok()
-                            && req_data.sequence() > self.requests.last_sequence(req_data.client())
-                    })
-                    .map(|r| (*r.0, r.1.clone()))
-                    .collect();
-
+                let m_prime: RequestsById = make_m_prime!(self, tmp);
                 match threshold {
                     StopQuorumThreshold::GreaterThanF => {
                         self.try_start_regency_change(m_prime.clone());
