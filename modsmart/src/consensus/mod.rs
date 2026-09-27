@@ -227,9 +227,11 @@ impl VPConsensus for ConsensusManager {
 }
 
 impl BafometConsensus {
-    /// Starts a new consensus protocol tracker.
+    /// Starts a new consensus protocol tracker with the given instance number.
+    /// The given batch will be proposed to other replicas if this replica is the leader, or on
+    /// timeout() if this replica becomes the new leader after synchronization.
     #[must_use]
-    pub fn new(batch: Vec<RequestId>, instance: ConsensusInstance) -> Self {
+    fn new(batch: Vec<RequestId>, instance: ConsensusInstance) -> Self {
         Self {
             phase: ProtoPhase::Init,
             batch_digest: None,
@@ -253,8 +255,6 @@ impl BafometConsensus {
             _ => return,
         }
 
-        // Save the batch here so that, if synchronization occurs and this replica becomes the new
-        // leader, it will be able to propose the same batch when timeout() is called
         if ctx.regency.my_id() == ctx.regency.leader_id() {
             let message = ConsensusMessage::new(
                 self.instance,
@@ -264,8 +264,7 @@ impl BafometConsensus {
             if let Ok(message) = serialize(&message) {
                 ctx.sender.broadcast(ctx.config.replicas.addresses(), Bytes::from(message));
             }
-        // Case where propose() is called after the leader has already sent its PrePrepare
-        // message
+        // Case where propose() is called after the leader has already sent its PrePrepare message
         } else if let Some(messages) = buffered_preprepares {
             for (from, message) in messages {
                 let _ = self.handle_prepreparing(from, &message, &mut ctx);
