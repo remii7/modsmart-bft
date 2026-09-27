@@ -12,7 +12,6 @@ serde = { version = "1.0.228", features = ["derive"] }
 bytes = "1.12.1"
 ed25519-dalek = { version = "2.2.0", features = ["pem", "pkcs8", "serde"] }
 rcgen = "0.14.8"
-rustls = "0.23.45"
 log = "0.4.29"
 
 [dev-dependencies]

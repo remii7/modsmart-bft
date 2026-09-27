@@ -16,8 +16,6 @@ pub(crate) type PrivKeyInner = ed25519_dalek::SigningKey;
 pub(crate) type PubKeyInner = ed25519_dalek::VerifyingKey;
 pub(crate) type SignatureInner = ed25519_dalek::Signature;
 
-pub type PrivatePkcs8KeyDer<'a> = rustls::pki_types::PrivatePkcs8KeyDer<'a>;
-
 /// Wrapper over any type a cryptographic signature may be produced for.
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Signed<T> {
