@@ -229,7 +229,7 @@ impl VPConsensus for ConsensusManager {
 impl BafometConsensus {
     /// Starts a new consensus protocol tracker with the given instance number.
     /// The given batch will be proposed to other replicas if this replica is the leader, or on
-    /// timeout() if this replica becomes the new leader after synchronization.
+    /// `timeout()` if this replica becomes the new leader after synchronization.
     #[must_use]
     fn new(batch: Vec<RequestId>, instance: ConsensusInstance) -> Self {
         Self {
