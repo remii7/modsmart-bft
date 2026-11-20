@@ -101,9 +101,10 @@ impl ConsensusManager {
         Self { instances: HashMap::default(), current: 0, buffer: MessageBuffer::new() }
     }
 
-    /// Erases all instances older than `current - 1`.
     fn erase_old_instances(&mut self) {
-        self.instances.retain(|i, _| *i >= self.current - PAST_INSTANCES_TO_RETAIN);
+        let oldest_valid = self.current.saturating_sub(PAST_INSTANCES_TO_RETAIN);
+        self.instances.retain(|i, _| *i >= oldest_valid);
+        self.buffer.erase_until(&oldest_valid);
     }
 }
 
@@ -161,7 +162,7 @@ impl VPConsensus for ConsensusManager {
         &mut self, from: NodeId, message: Self::Protocol, mut ctx: ReplicaContext<'_, Self::Proof>,
     ) -> Option<(Decision, Self::Proof)> {
         let instance = message.instance();
-        if instance + PAST_INSTANCES_TO_RETAIN < self.current {
+        if instance < self.current.saturating_sub(PAST_INSTANCES_TO_RETAIN) {
             return None;
         }
 
@@ -892,6 +893,41 @@ mod tests {
         assert!(
             manager.verify_proof(&decision, &CommitProof(map), &fixture.config.replicas).is_ok()
         );
+    }
+
+    #[test]
+    fn do_not_overflow_if_message_instance_is_max() {
+        let mut fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
+        let mut manager = ConsensusManager::new();
+        let ctx = fixture.ctx();
+        let digest = Signed::new(empty_digest(1), empty_signature());
+        let msg = ConsensusMessage::new(
+            ConsensusInstance::MAX,
+            ctx.regency.current(),
+            ConsensusMessageKind::Commit(digest),
+        );
+        assert!(manager.handle_message(1, msg, ctx).is_none());
+    }
+
+    #[test]
+    fn buffered_messages_of_erased_instances_should_be_deleted() {
+        let mut fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
+        let mut manager = ConsensusManager::new();
+
+        // Buffer message for instance 1
+        let old_instance = 1;
+        let ctx = fixture.ctx();
+        let digest = Signed::new(empty_digest(old_instance), empty_signature());
+        let msg = ConsensusMessage::new(
+            old_instance,
+            ctx.regency.current(),
+            ConsensusMessageKind::Commit(digest),
+        );
+        let _ = manager.handle_message(1, msg, ctx);
+
+        let new_instance = 3;
+        manager.propose(new_instance, vec![(0, 1)], fixture.ctx());
+        assert!(manager.buffer.remove(&old_instance, &ProtoPhase::Committing).is_none());
     }
 
     struct Fixture {
