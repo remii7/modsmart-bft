@@ -408,52 +408,25 @@ where
         .into();
 
         let declog_highest_instance = self.decision_log.highest_instance();
-        let largest =
-            LargestLog::from(&mut largest_sync, &self.decision_log, &mut self.pending_decisions);
-        let largest_next_instance = 1 + match &largest {
-            LargestLog::Own => declog_highest_instance,
-            LargestLog::Other(log) => log.highest_instance(),
-        };
-        // If the largest log happens to be `self.decision_log`, then there's no point in triggering
-        // VP-Decide on its Decisions since all of them must have already been handled.
-        if let LargestLog::Other(log) = largest {
-            for (instance, decision) in mem::take(log).into() {
-                if instance > declog_highest_instance {
-                    self.handle_decision(decision);
-                }
+        let mut delta = mem::take(&mut self.pending_decisions);
+        for (instance, entry) in largest_sync.into().into_iter() {
+            if instance > declog_highest_instance {
+                delta.insert(entry);
             }
         }
-        self.pending_decisions = DecisionLog::new();
+        let next_instance = delta.highest_instance().max(declog_highest_instance) + 1;
+        for (_, decision) in delta.into() {
+            self.handle_decision(decision);
+        }
 
         log::info!("Ending synchronization");
-        self.consensus.timeout(largest_next_instance, ctx!(self));
+        self.consensus.timeout(next_instance, ctx!(self));
         self.try_propose();
     }
 
     /// Returns the address of the current leader.
     fn leader_addr(&self) -> NodeAddr {
         self.config.replicas.addr_by_id(self.regency.leader_id()).unwrap()
-    }
-}
-
-/// Type of log selected at the end of a leader change.
-enum LargestLog<'a, P: DecisionProof> {
-    Own,
-    Other(&'a mut DecisionLog<P>),
-}
-
-impl<'a, P: DecisionProof> LargestLog<'a, P> {
-    fn from(
-        largest_sync: &'a mut DecisionLog<P>, decision_log: &DecisionLog<P>,
-        decided: &'a mut DecisionLog<P>,
-    ) -> Self {
-        if largest_sync.len() > decision_log.len() && largest_sync.len() > decided.len() {
-            LargestLog::Other(largest_sync)
-        } else if decided.len() > decision_log.len() {
-            LargestLog::Other(decided)
-        } else {
-            LargestLog::Own
-        }
     }
 }
 
