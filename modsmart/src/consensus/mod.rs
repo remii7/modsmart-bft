@@ -169,25 +169,26 @@ impl VPConsensus for ConsensusManager {
         self.buffer.insert(instance, message, from);
 
         let mut decision = None;
-        let mut previous_phase = ProtoPhase::Init;
         for (instance, consensus) in &mut self.instances {
-            if previous_phase == consensus.phase {
-                continue;
-            }
-            previous_phase = consensus.phase;
-            for messages in match consensus.phase {
-                ProtoPhase::Init => vec![],
-                ProtoPhase::PostCommitting => {
-                    [ProtoPhase::PrePreparing, ProtoPhase::Preparing, ProtoPhase::Committing]
-                        .into_iter()
-                        .filter_map(|p| self.buffer.remove(instance, &p))
-                        .collect()
+            loop {
+                let to_process: Vec<_> = match consensus.phase {
+                    ProtoPhase::Init => vec![],
+                    ProtoPhase::PostCommitting => {
+                        [ProtoPhase::PrePreparing, ProtoPhase::Preparing, ProtoPhase::Committing]
+                            .iter()
+                            .filter_map(|p| self.buffer.remove(instance, p))
+                            .collect()
+                    }
+                    p => self.buffer.remove(instance, &p).into_iter().collect(),
+                };
+                if to_process.is_empty() {
+                    break;
                 }
-                p => self.buffer.remove(instance, &p).map_or(vec![], |buffered| vec![buffered]),
-            } {
-                // Keep processing messages even if a decision is made early
-                if let d @ Some(_) = consensus.process(messages, &mut ctx) {
-                    decision = d;
+                for messages in to_process {
+                    // Keep processing messages even if a decision is made early
+                    if let d @ Some(_) = consensus.process(messages, &mut ctx) {
+                        decision = d;
+                    }
                 }
             }
         }
@@ -273,7 +274,8 @@ impl BafometConsensus {
         }
     }
 
-    /// Processes a collection of consensus messages and may produce a decision.
+    /// Processes a collection of consensus messages and, if the end of the `Committing` phase is
+    /// reached, produces a decision. No further decisions are made during `PostCommitting`.
     fn process(
         &mut self, messages: HashMap<NodeId, ConsensusMessage>,
         ctx: &mut ReplicaContext<'_, CommitProof>,
@@ -548,6 +550,17 @@ mod tests {
         assert!(matches!(manager.instances[&2].phase, ProtoPhase::Committing));
         manager.timeout(2, fixture.ctx());
         assert!(matches!(manager.instances[&2].phase, ProtoPhase::PrePreparing));
+    }
+
+    #[test]
+    fn preserve_the_current_batch_on_timeout() {
+        let mut fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
+        let mut manager = ConsensusManager::new();
+        manager.propose(1, vec![(0, 1)], fixture.ctx());
+
+        manager.timeout(1, fixture.ctx());
+        assert_eq!(manager.instances[&1].batch, vec![(0, 1)]);
+        assert!(matches!(manager.instances[&1].phase, ProtoPhase::PrePreparing));
     }
 
     #[test]
