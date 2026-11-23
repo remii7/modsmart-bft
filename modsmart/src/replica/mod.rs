@@ -194,11 +194,12 @@ where
     /// Implementation of `RequestReceived` from algorithm 2, line 20.
     fn handle_request(&mut self, request: Signed<Request>) {
         let request_id = *request.data().id();
+        let request_display = format!("{}", request.data());
         if let Err(e) = self.requests.try_add(request, &self.config.clients, &self.state) {
             log::debug!("{e}");
             return;
         }
-        log::info!("Processing new request: {request_id:?}");
+        log::info!("Processing new request: {request_display}");
         if self.regency.is_changing() {
             log::debug!("VP-Propose delayed due to ongoing regency change");
         } else {
@@ -240,13 +241,11 @@ where
         }
 
         let (decision, proof) = entry;
-        self.timer.cancel_all(decision.value().iter().copied());
+        self.timer.cancel_all(decision.value().iter().map(|r| *r.data().id()));
 
-        for request_id in decision.value() {
-            let Some(request) = self.requests.remove(request_id) else {
-                log::error!("Decided request {request_id:?} not found in request log!");
-                continue;
-            };
+        for request in decision.value() {
+            let request_id = request.data().id();
+            self.requests.remove(request_id);
             let Some(client_addr) = self.config.clients.addr_by_id(request.data().client()) else {
                 log::error!("Unknown client ID in decision!");
                 continue;
@@ -258,6 +257,7 @@ where
             }
         }
 
+        self.consensus.finalize_instance_of(&decision);
         self.decision_log.insert((decision, proof));
         // Calling VP-Propose as there's no active consensus anymore and new requests may have
         // arrived in the meantime.

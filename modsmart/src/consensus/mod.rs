@@ -158,6 +158,19 @@ impl VPConsensus for ConsensusManager {
         log::info!("Resuming instance {instance}");
     }
 
+    fn finalize_instance_of(&mut self, decision: &Decision) {
+        let i = *decision.instance();
+        self.current = self.current.max(i);
+        let Some(consensus) = self.instances.get_mut(&i) else { return };
+        if matches!(consensus.phase, ProtoPhase::PostCommitting) {
+            return;
+        }
+
+        consensus.batch = decision.value().iter().map(|r| *r.data().id()).collect();
+        consensus.batch_digest = BatchDigest::from(consensus.batch.iter(), i).ok();
+        consensus.phase = ProtoPhase::PostCommitting;
+    }
+
     fn handle_message(
         &mut self, from: NodeId, message: Self::Protocol, mut ctx: ReplicaContext<'_, Self::Proof>,
     ) -> Option<(Decision, Self::Proof)> {
@@ -204,7 +217,10 @@ impl VPConsensus for ConsensusManager {
             return Err(format!("Not enough commits: {}/{}", proof.0.len(), quorum).into());
         }
 
-        let expected = BatchDigest::from(decision.value().iter(), *decision.instance())?;
+        let expected = BatchDigest::from(
+            decision.value().iter().map(|r| r.data().id()),
+            *decision.instance(),
+        )?;
         for (from, signed_digest) in &proof.0 {
             let (digest, signature) = (signed_digest.data(), signed_digest.signature());
             if digest != &expected {
@@ -376,7 +392,7 @@ impl BafometConsensus {
         }
         self.commits.insert(from, signed_digest.clone());
         if self.commits.len() >= commit_quorum(ctx.config.replicas.len()) {
-            let decision = Decision::new(self.batch.clone(), self.instance);
+            let decision = Decision::new(ctx.requests.get_by_id(&self.batch), self.instance);
             let proof = CommitProof(self.commits.clone());
             self.phase = ProtoPhase::PostCommitting;
             ConsensusStatus::Decided(decision, proof)
@@ -724,7 +740,7 @@ mod tests {
         );
         let _ = consensus.handle_committing(1, &message, &mut ctx);
         assert!(consensus.commits.is_empty());
-        assert!(manager.buffer.is_empty());
+        assert!(matches!(consensus.phase, ProtoPhase::Committing));
     }
 
     #[test]
@@ -820,19 +836,16 @@ mod tests {
         consensus.cached_prepare = Some(prepare.clone());
         consensus.cached_commit = Some(commit.clone());
 
-        let _ = consensus.handle_postcommitting(OTHER, &preprepare, &mut ctx);
-        assert!(matches!(consensus.phase, ProtoPhase::PostCommitting));
-        let _ = consensus.handle_postcommitting(OTHER, &prepare, &mut ctx);
-        assert!(matches!(consensus.phase, ProtoPhase::PostCommitting));
-        let _ = consensus.handle_postcommitting(OTHER, &commit, &mut ctx);
-        assert!(matches!(consensus.phase, ProtoPhase::PostCommitting));
+        for (from, msg) in [(leader, &preprepare), (OTHER, &prepare), (OTHER, &commit)] {
+            let _ = consensus.handle_postcommitting(from, msg, &mut ctx);
+            assert!(matches!(consensus.phase, ProtoPhase::PostCommitting));
+        }
     }
 
     #[test]
     fn proof_with_insufficient_commits_is_invalid() {
         let fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
-        let batch: Vec<RequestId> = Vec::default();
-        let decision = Decision::new(batch, 1);
+        let decision = Decision::new(vec![], 1);
 
         let manager = ConsensusManager::new();
         assert!(
@@ -846,8 +859,8 @@ mod tests {
     fn proof_with_unknown_replica_is_invalid() {
         let fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
         let instance: ConsensusInstance = 1;
-        let batch: Vec<RequestId> = Vec::default();
-        let digest = BatchDigest::from(&batch, instance).unwrap();
+        let batch: Vec<Signed<Request>> = vec![];
+        let digest = BatchDigest::from(batch.iter().map(|r| r.data().id()), instance).unwrap();
         let decision = Decision::new(batch, instance);
 
         let mut map = HashMap::default();
@@ -874,7 +887,7 @@ mod tests {
     fn proof_with_wrong_digest_is_invalid() {
         let fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
         let instance: ConsensusInstance = 1;
-        let decision = Decision::new(Vec::<RequestId>::default(), instance);
+        let decision = Decision::new(vec![], instance);
         let wrong_digest = empty_digest(instance + 1);
 
         let mut map = HashMap::default();
@@ -895,8 +908,8 @@ mod tests {
     fn correct_proof_is_identified_as_valid() {
         let fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
         let instance: ConsensusInstance = 1;
-        let batch: Vec<RequestId> = Vec::default();
-        let digest = BatchDigest::from(&batch, instance).unwrap();
+        let batch: Vec<Signed<Request>> = vec![];
+        let digest = BatchDigest::from(batch.iter().map(|r| r.data().id()), instance).unwrap();
         let decision = Decision::new(batch, instance);
 
         let mut map = HashMap::default();
@@ -946,6 +959,26 @@ mod tests {
         let new_instance = 3;
         manager.propose(new_instance, vec![*Request::mock(0, 1).id()], fixture.ctx());
         assert!(manager.buffer.remove(&old_instance, &ProtoPhase::Committing).is_none());
+    }
+
+    #[test]
+    fn instances_can_be_finalized_at_any_phase() {
+        const INSTANCE: ConsensusInstance = 1;
+
+        for phase in [ProtoPhase::PrePreparing, ProtoPhase::Preparing, ProtoPhase::Committing] {
+            let request = Request::mock(0, 1);
+            let mut manager = ConsensusManager::new();
+            manager.current = INSTANCE;
+            let mut consensus = BafometConsensus::new(vec![*request.id()], INSTANCE);
+            consensus.phase = phase;
+            manager.instances.insert(INSTANCE, consensus);
+            assert!(manager.is_deciding());
+
+            let decision = Decision::new(vec![Signed::new(request, empty_signature())], INSTANCE);
+            manager.finalize_instance_of(&decision);
+            assert!(!manager.is_deciding(), "Stuck at phase {phase:?}");
+            assert_eq!(manager.current, INSTANCE);
+        }
     }
 
     struct Fixture {

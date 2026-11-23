@@ -200,6 +200,9 @@ impl<TProof: DecisionProof> DecisionLog<TProof> {
     /// an entry with the same instance number exists.
     pub(crate) fn insert(&mut self, entry: (Decision, TProof)) -> Option<(Decision, TProof)> {
         let instance = *entry.0.instance();
+        if self.log.contains_key(&instance) {
+            log::error!("A decision for instance {instance} was already logged!");
+        }
         self.log.insert(instance, entry)
     }
 

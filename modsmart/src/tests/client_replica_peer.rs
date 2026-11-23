@@ -182,7 +182,7 @@ mod fixture {
             self.deciding = true;
             match self.role {
                 RoleType::Echo => {
-                    let decision = Decision::new(batch, self.instance);
+                    let decision = Decision::new(ctx.requests.get_by_id(&batch), self.instance);
                     let proto = FakeProtocol((decision, MockProof::Valid));
                     ctx.sender.send(self.own_address, Bytes::from(serialize(&proto).unwrap()));
                 }
@@ -203,12 +203,14 @@ mod fixture {
                 }
                 RoleType::RegencyChangeCorrectReplica => {
                     let ids = mem::take(&mut self.pending);
-                    let decision = Decision::new(ids, instance);
+                    let decision = Decision::new(ctx.requests.get_by_id(&ids), instance);
                     let proto = FakeProtocol((decision, MockProof::Valid));
                     ctx.sender.send(self.own_address, Bytes::from(serialize(&proto).unwrap()));
                 }
             }
         }
+
+        fn finalize_instance_of(&mut self, _: &Decision) {}
 
         fn is_deciding(&self) -> bool {
             self.deciding

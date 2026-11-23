@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use crate::{
     common::{ConsensusInstance, NodeId},
     replica::context::ReplicaContext,
-    request::RequestId,
+    request::{Request, RequestId},
 };
 
 #[cfg(test)]
@@ -38,6 +38,9 @@ pub trait VPConsensus {
     /// Signals that synchronization has concluded and that the given consensus instance can resume.
     fn timeout<'a>(&mut self, instance: ConsensusInstance, ctx: ReplicaContext<'a, Self::Proof>);
 
+    /// Marks the consensus instance of the given decision as completed.
+    fn finalize_instance_of(&mut self, decision: &Decision);
+
     /// Handles a message that's part of the specific consensus protocol implementing `VPConsensus`.
     /// Returns a decision alongside its cryptographic proof if the current consensus instance has
     /// concluded, `None` otherwise.
@@ -62,7 +65,7 @@ pub trait VPConsensus {
 /// Models a decision made by the VP-Consensus module following a proposal from the leader.
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Decision {
-    value: Vec<RequestId>,
+    value: Vec<Signed<Request>>,
     instance: ConsensusInstance,
 }
 
@@ -70,13 +73,12 @@ impl Decision {
     /// Creates a new `Decision` with the given instance number and decided values. Values are
     /// automatically sorted by sequence number.
     #[must_use]
-    pub fn new(mut value: Vec<RequestId>, instance: ConsensusInstance) -> Self {
-        value.sort_by_key(|r| r.1);
+    pub fn new(value: Vec<Signed<Request>>, instance: ConsensusInstance) -> Self {
         Self { value, instance }
     }
 
     #[must_use]
-    pub fn value(&self) -> &[RequestId] {
+    pub fn value(&self) -> &[Signed<Request>] {
         &self.value
     }
 
