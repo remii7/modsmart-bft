@@ -28,12 +28,13 @@ impl Uniform {
 impl Fair for Uniform {
     fn select_batch(&mut self, requests: &RequestsById) -> Vec<RequestId> {
         assert!(!requests.is_empty());
-        let by_client = requests.keys().copied().into_group_map_by(|id| id.0);
+        let by_client = requests.iter().into_group_map_by(|(_, req)| req.data().client());
         let max_per_client = (self.max_per_batch / by_client.len()).max(1);
         by_client
             .into_values()
             .flat_map(|v| v.into_iter().take(max_per_client))
             .take(self.max_per_batch)
+            .map(|it| *it.0)
             .collect()
     }
 }

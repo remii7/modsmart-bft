@@ -42,7 +42,7 @@ use serde::{Deserialize, Serialize};
 const PAST_INSTANCES_TO_RETAIN: u64 = 1;
 
 /// Repreents the current phase of the consensus protocol.
-#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Eq, PartialEq, Hash, Debug)]
 pub(crate) enum ProtoPhase {
     /// Start of a new consensus instance.
     Init,
@@ -128,7 +128,7 @@ impl VPConsensus for ConsensusManager {
         );
         assert!(
             instance > self.current,
-            "Consensus instance {instance} is not newer than current ({})",
+            "Consensus instance {instance} is not higher than current ({})",
             self.current
         );
         assert!(!batch.is_empty(), "Batch for consensus instance {instance} is empty");
@@ -204,7 +204,7 @@ impl VPConsensus for ConsensusManager {
             return Err(format!("Not enough commits: {}/{}", proof.0.len(), quorum).into());
         }
 
-        let expected = BatchDigest::from(&decision.value().to_vec(), *decision.instance())?;
+        let expected = BatchDigest::from(decision.value().iter(), *decision.instance())?;
         for (from, signed_digest) in &proof.0 {
             let (digest, signature) = (signed_digest.data(), signed_digest.signature());
             if digest != &expected {
@@ -308,13 +308,13 @@ impl BafometConsensus {
         }
 
         let ConsensusMessageKind::PrePrepare(batch) = message.kind() else { panic!() };
-        let ids: Vec<_> = batch.iter().map(|r| *r.data().id()).collect();
-        let Ok(digest) = BatchDigest::from(&ids, self.instance) else {
+        let ids_iter = batch.iter().map(|r| r.data().id());
+        let Ok(digest) = BatchDigest::from(ids_iter.clone(), self.instance) else {
             log::error!("Failed to generate digest for the current batch!");
             return ConsensusStatus::Deciding;
         };
 
-        self.batch = ids;
+        self.batch = ids_iter.copied().collect();
         self.batch_digest = Some(digest);
         // leader can't vote for a PREPARE
         if ctx.regency.my_id() != ctx.regency.leader_id() {
@@ -393,9 +393,9 @@ impl BafometConsensus {
             // Not sure how useful replying to an old PrePrepare is since it would have been sent by
             // a former leader before synchronization
             ConsensusMessageKind::PrePrepare(batch) => {
-                let ids = batch.iter().map(|r| *r.data().id()).collect();
-                if let Ok(digest) = BatchDigest::from(&ids, message.instance())
-                    && self.batch_digest.unwrap() == digest
+                let ids = batch.iter().map(|r| r.data().id());
+                if let Ok(digest) = BatchDigest::from(ids, message.instance())
+                    && self.batch_digest == Some(digest)
                     && message.is_valid_preprepare(from, ctx).is_ok()
                 {
                     self.cached_prepare.as_ref()
@@ -473,7 +473,7 @@ mod tests {
             regency::Regency,
             vpconsensus::{Decision, VPConsensus},
         },
-        request::{Request, RequestId},
+        request::Request,
         signing::{PrivateKey, Signed},
         state::{Command, CommandResult, State},
         tests::common::MockFair,
@@ -513,13 +513,13 @@ mod tests {
     }
 
     #[test]
-    fn report_deciding_only_while_in_init_and_postcommitting_phases() {
+    fn report_deciding_when_not_in_init_or_postcommitting() {
         let mut fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
         let mut manager = ConsensusManager::new();
         assert!(!manager.is_deciding());
 
         let ctx = fixture.ctx();
-        manager.propose(1, vec![(0, 1)], ctx);
+        manager.propose(1, vec![*Request::mock(0, 1).id()], ctx);
         for phase in [ProtoPhase::PrePreparing, ProtoPhase::Preparing, ProtoPhase::Committing] {
             manager.instances.get_mut(&1).unwrap().phase = phase;
             assert!(manager.is_deciding());
@@ -543,7 +543,7 @@ mod tests {
     fn ignore_timeout_command_if_instance_is_not_current() {
         let mut fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
         let mut manager = ConsensusManager::new();
-        manager.propose(2, vec![(0, 1)], fixture.ctx());
+        manager.propose(2, vec![*Request::mock(0, 1).id()], fixture.ctx());
         manager.instances.get_mut(&2).unwrap().phase = ProtoPhase::Committing;
 
         manager.timeout(1, fixture.ctx());
@@ -556,10 +556,11 @@ mod tests {
     fn preserve_the_current_batch_on_timeout() {
         let mut fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
         let mut manager = ConsensusManager::new();
-        manager.propose(1, vec![(0, 1)], fixture.ctx());
+        let req_id = *Request::mock(0, 1).id();
+        manager.propose(1, vec![req_id], fixture.ctx());
 
         manager.timeout(1, fixture.ctx());
-        assert_eq!(manager.instances[&1].batch, vec![(0, 1)]);
+        assert_eq!(manager.instances[&1].batch, vec![req_id]);
         assert!(matches!(manager.instances[&1].phase, ProtoPhase::PrePreparing));
     }
 
@@ -572,7 +573,7 @@ mod tests {
         let mut manager = ConsensusManager::new();
 
         // Batch is going to be replaced anyway since this replica is not the leader
-        manager.propose(INSTANCE, vec![(0, 1)], fixture.ctx());
+        manager.propose(INSTANCE, vec![*Request::mock(0, 1).id()], fixture.ctx());
         fixture.state.expect_is_command_valid().return_const(true);
 
         let client_signer = fixture.client_signers[CLIENT_ID].clone();
@@ -585,7 +586,7 @@ mod tests {
             let _ = cons.handle_prepreparing(sender, &message, &mut ctx);
         };
 
-        let correct_request = Request::new(CLIENT_ID, 1, vec![]);
+        let correct_request = Request::mock(CLIENT_ID, 1);
         let signed = Signed::with_signer(correct_request, &client_signer).unwrap();
         let consensus = manager.instances.get_mut(&INSTANCE).unwrap();
 
@@ -606,7 +607,7 @@ mod tests {
         fixture.state.expect_is_command_valid().return_const(true);
 
         let mut manager = ConsensusManager::new();
-        manager.propose(INSTANCE, vec![(0, 1)], fixture.ctx());
+        manager.propose(INSTANCE, vec![*Request::mock(0, 1).id()], fixture.ctx());
         let consensus = manager.instances.get_mut(&INSTANCE).unwrap();
         let digest = empty_digest(INSTANCE);
         consensus.phase = ProtoPhase::Preparing;
@@ -640,7 +641,7 @@ mod tests {
         let mut fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
         let mut manager = ConsensusManager::new();
 
-        manager.propose(INSTANCE, vec![(0, 1)], fixture.ctx());
+        manager.propose(INSTANCE, vec![*Request::mock(0, 1).id()], fixture.ctx());
         let consensus = manager.instances.get_mut(&INSTANCE).unwrap();
         let digest = empty_digest(INSTANCE);
         consensus.phase = ProtoPhase::Committing;
@@ -672,7 +673,7 @@ mod tests {
         let mut fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
         let mut manager = ConsensusManager::new();
 
-        manager.propose(INSTANCE, vec![(0, 1)], fixture.ctx());
+        manager.propose(INSTANCE, vec![*Request::mock(0, 1).id()], fixture.ctx());
         let consensus = manager.instances.get_mut(&INSTANCE).unwrap();
         consensus.phase = ProtoPhase::Committing;
         consensus.batch_digest = Some(empty_digest(INSTANCE));
@@ -700,7 +701,7 @@ mod tests {
         let mut fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
         let mut manager = ConsensusManager::new();
 
-        manager.propose(INSTANCE, vec![(0, 1)], fixture.ctx());
+        manager.propose(INSTANCE, vec![*Request::mock(0, 1).id()], fixture.ctx());
         let consensus = manager.instances.get_mut(&INSTANCE).unwrap();
         consensus.phase = ProtoPhase::Committing;
         consensus.batch_digest = Some(empty_digest(INSTANCE));
@@ -733,7 +734,7 @@ mod tests {
         let digest = empty_digest(INSTANCE);
 
         let mut manager = ConsensusManager::new();
-        manager.propose(INSTANCE, vec![(0, 1)], fixture.ctx());
+        manager.propose(INSTANCE, vec![*Request::mock(0, 1).id()], fixture.ctx());
         let consensus = manager.instances.get_mut(&INSTANCE).unwrap();
         consensus.phase = ProtoPhase::Committing;
         consensus.batch_digest = Some(digest);
@@ -779,18 +780,22 @@ mod tests {
         const OTHER: NodeId = 1;
         let mut fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
         let client_signer = fixture.client_signers[CLIENT_ID].clone();
+        let leader = fixture.regency.leader_id();
+        fixture.state.expect_is_command_valid().return_const(true);
         fixture.sender.expect_send().returning(|_, _| tokio::spawn(async { Ok(()) }));
 
+        let ids = [*Request::mock(CLIENT_ID, 1).id()];
+        let digest = BatchDigest::from(ids.iter(), INSTANCE).unwrap();
+
         let mut manager = ConsensusManager::new();
-        manager.propose(INSTANCE, vec![(0, 1)], fixture.ctx());
+        manager.propose(INSTANCE, Vec::from(ids), fixture.ctx());
         let consensus = manager.instances.get_mut(&INSTANCE).unwrap();
         consensus.phase = ProtoPhase::PostCommitting;
-        consensus.batch_digest = Some(empty_digest(INSTANCE));
+        consensus.batch_digest = Some(digest);
 
         let replica_signers = fixture.replica_signers.clone();
         let mut ctx = fixture.ctx();
-        let signed_digest =
-            Signed::with_signer(empty_digest(INSTANCE), &replica_signers[OTHER]).unwrap();
+        let signed_digest = Signed::with_signer(digest, &replica_signers[OTHER]).unwrap();
         let reg = ctx.regency.current();
 
         let correct_request = Request::new(CLIENT_ID, 1, vec![]);
@@ -939,7 +944,7 @@ mod tests {
         let _ = manager.handle_message(1, msg, ctx);
 
         let new_instance = 3;
-        manager.propose(new_instance, vec![(0, 1)], fixture.ctx());
+        manager.propose(new_instance, vec![*Request::mock(0, 1).id()], fixture.ctx());
         assert!(manager.buffer.remove(&old_instance, &ProtoPhase::Committing).is_none());
     }
 
@@ -1026,6 +1031,6 @@ mod tests {
     }
 
     fn empty_digest(instance: ConsensusInstance) -> BatchDigest {
-        BatchDigest::from(&vec![], instance).unwrap()
+        BatchDigest::from([].iter(), instance).unwrap()
     }
 }

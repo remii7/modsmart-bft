@@ -78,7 +78,7 @@ impl ConsensusMessage {
         if self.regency() != ctx.regency.current() || from != ctx.regency.leader_id() {
             return Err("Invalid regency or leader".into());
         }
-        ctx.requests.validate_batch(batch, ctx.state, &ctx.config.clients)
+        ctx.requests.validate_proposed_batch(batch.into_iter(), ctx.state, &ctx.config.clients)
     }
 
     pub(crate) fn is_valid_prepare(

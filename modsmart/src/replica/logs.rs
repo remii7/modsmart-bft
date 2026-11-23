@@ -3,6 +3,7 @@ use std::{
     error::Error,
 };
 
+use itertools::Itertools;
 use network::{
     crypto::signing::{Signable, Signed, Verifier},
     trust::Trusted,
@@ -28,16 +29,10 @@ pub struct RequestLog {
     last_sequence: HashMap<NodeId, Sequence>,
 }
 
-/// Contains signed requests and an updated `lastSeq` to be applied via
-/// [`RequestLog::apply_update`].
+/// Contains signed requests to be applied via [`RequestLog::apply_update`].
 pub struct BatchUpdate {
-    batch: Vec<Signed<Request>>,
+    delta: Vec<Signed<Request>>,
     last_seq: HashMap<NodeId, Sequence>,
-}
-
-enum ValidationResult {
-    Valid,
-    AlreadyPresent,
 }
 
 impl RequestLog {
@@ -65,37 +60,53 @@ impl RequestLog {
         self.to_order.iter().filter(|e| ids.contains(e.0)).map(|e| e.1.clone()).collect()
     }
 
-    /// Equivalent to the gamma predicate checks described in the normal phase section of the paper.
-    fn validate_request(
-        &self, request: &Signed<Request>, trusted_clients: &Trusted, state: &dyn State,
-        seqs: &HashMap<NodeId, Sequence>,
-    ) -> Result<ValidationResult, Box<dyn Error + Send + Sync>> {
-        let id = *request.data().id();
+    fn validate_signature(
+        &self, request: &Signed<Request>, trusted_clients: &Trusted,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let client = request.data().client();
         let Some(client_pub_key) = trusted_clients.public_key_by_id(client) else {
             return Err(format!("Unknown client (c{client})").into());
         };
         if let Err(e) = client_pub_key.verify(request.data(), request.signature()) {
-            return Err(format!("Invalid proof for request {:?}: {e}", request.data().id()).into());
+            return Err(format!("Invalid proof for request {}: {e}", request.data()).into());
         }
-
-        if self.is_already_validated(&id) {
-            return Ok(ValidationResult::AlreadyPresent);
+        if !request.data().validate_id() {
+            return Err(format!("Request {} carries an invalid ID", request.data()).into());
         }
+        Ok(())
+    }
 
+    fn validate_command(
+        &self, request: &Signed<Request>, state: &dyn State,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
         if !state.is_command_valid(request.data().command()) {
-            let e = format!("Invalid batch: request {id:?} carries an invalid command");
+            let e = format!("Invalid batch: request {} carries an invalid command", request.data());
             return Err(e.into());
         }
-        let expected = seqs.get(&client).copied().unwrap_or(0) + 1;
-        if request.data().sequence() != expected {
+        Ok(())
+    }
+
+    fn validate_sequence(
+        &self, request: &Signed<Request>, last_seq: &HashMap<NodeId, Sequence>,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let client = request.data().client();
+        let seq = request.data().sequence();
+        let last_client_seq = last_seq.get(&client).copied().unwrap_or(0);
+        let expected = last_client_seq + 1;
+        if !(last_client_seq == 0 || seq == expected) {
             return Err(format!(
-                "Invalid request from c{}: sequence is {}, expected {expected}",
-                id.0, id.1,
+                "Invalid request from c{client}: expected seq {expected}, got {seq}",
             )
             .into());
         }
-        Ok(ValidationResult::Valid)
+        Ok(())
+    }
+
+    /// Returns `true` if a request with the given ID exists in the `ToOrder` set, `false`
+    /// otherwise.
+    #[must_use]
+    pub fn is_already_validated(&self, id: &RequestId) -> bool {
+        self.to_order.contains_key(id)
     }
 
     /// Checks whether the signature, sequence number, and command of the given request are valid.
@@ -108,48 +119,50 @@ impl RequestLog {
     pub fn try_add(
         &mut self, request: Signed<Request>, trusted_clients: &Trusted, state: &dyn State,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let res = self.validate_request(&request, trusted_clients, state, &self.last_sequence)?;
-        let id = *request.data().id();
-        if matches!(res, ValidationResult::AlreadyPresent) {
-            return Err(format!("Request {id:?} already present").into());
+        if self.is_already_validated(request.data().id()) {
+            return Err(format!("Request {} already present", request.data()).into());
         }
+        self.validate_signature(&request, trusted_clients)?;
+        self.validate_command(&request, state)?;
+        self.validate_sequence(&request, &self.last_sequence)?;
         self.last_sequence.insert(request.data().client(), request.data().sequence());
+        let id = *request.data().id();
         self.to_order.insert(id, request);
         Ok(())
     }
 
-    /// Returns `true` if a request with the given ID exists in the `ToOrder` set, `false`
-    /// otherwise.
-    #[must_use]
-    pub fn is_already_validated(&self, id: &RequestId) -> bool {
-        self.to_order.contains_key(id)
-    }
-
-    /// Checks whether the signatures, sequence numbers, and commands of all given requests are
-    /// valid. If so, it returns a [`RequestLogUpdate`] containing the batch and seq number updates
-    /// that can then optionally be applied to this log via [`RequestLog::apply_update`].
+    /// Checks whether the signatures, sequence numbers, and commands of all given requests from
+    /// a leader proposal are valid. If so, it returns a [`BatchUpdate`] containing only new
+    /// requests from the batch.
+    /// The value can then optionally be applied to this log via [`RequestLog::apply_update`].
     ///
     /// # Errors
     ///
     /// Returns an error if any request from the given batch is invalid.
-    pub fn validate_batch(
-        &self, batch: &[Signed<Request>], state: &dyn State, trusted_clients: &Trusted,
+    pub fn validate_proposed_batch<'a>(
+        &self, batch: impl Iterator<Item = &'a Signed<Request>>, state: &dyn State,
+        trusted_clients: &Trusted,
     ) -> Result<BatchUpdate, Box<dyn Error + Send + Sync>> {
         let mut temp_last_sequence = self.last_sequence.clone();
-        let mut batch = batch.to_owned();
+        let mut delta = Vec::<Signed<Request>>::new();
         // Make sure seq numbers appear monotonically, otherwise the last sequence check might
         // erroneously fail.
-        batch.sort_by_key(|r| r.data().sequence());
-        for request in &batch {
-            self.validate_request(request, trusted_clients, state, &temp_last_sequence)?;
+        for request in batch.sorted_by_key(|r| r.data().sequence()) {
+            if self.is_already_validated(request.data().id()) {
+                continue;
+            }
+            self.validate_signature(request, trusted_clients)?;
+            self.validate_command(request, state)?;
+            self.validate_sequence(request, &temp_last_sequence)?;
+            delta.push(request.clone());
             temp_last_sequence.insert(request.data().client(), request.data().sequence());
         }
-        Ok(BatchUpdate { batch, last_seq: temp_last_sequence })
+        Ok(BatchUpdate { delta, last_seq: temp_last_sequence })
     }
 
     /// Applies the given update returned by [`RequestLog::validate_batch`].
     pub fn apply_update(&mut self, update: BatchUpdate) {
-        for request in update.batch {
+        for request in update.delta {
             self.to_order.insert(*request.data().id(), request);
         }
         self.last_sequence = update.last_seq;

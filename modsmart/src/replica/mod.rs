@@ -503,7 +503,7 @@ mod tests {
         // Unknown client sends its request
         let unknown_client: NodeId = 10;
         let (priv_key, _) = derive_private_public_keys(&generate_key_pair());
-        let req = Request::new(unknown_client, 1, vec![]);
+        let req = Request::mock(unknown_client, 1);
         let req = Signed::with_signer(req, &priv_key).unwrap();
         client_to_replica.send(serialize_message(req, fixture.client_addr)).await.unwrap();
         assert_task_does_not_panic(task, DEFAULT_ASSERT_WAIT).await;
@@ -526,7 +526,7 @@ mod tests {
 
         // A faulty replica signs the request, then wraps it in a FORWARDED message
         let (priv_key, _) = derive_private_public_keys(&generate_key_pair());
-        let req = Request::new(CLIENT_ID, 1, vec![]);
+        let req = Request::mock(CLIENT_ID, 1);
         let req = Signed::with_signer(req, &priv_key).unwrap();
         let forwarded = Forwarded(vec![req]);
         let addr = fixture.replica_infos[1].0;
@@ -596,6 +596,7 @@ mod tests {
         let mut log = DecisionLog::new();
         log.insert((Decision::new(vec![], 1), MockProof::Valid));
         log.insert((Decision::new(vec![], 3), MockProof::Valid));
+        let signed_log = Signed::with_signer(log, &fixture.replica_signers[MY_ID]).unwrap();
         send_sync(next_regency, fixture.replica_infos[MY_ID].0, signed_log).await;
 
         tokio::task::yield_now().await;
@@ -652,9 +653,9 @@ mod tests {
         let mut log = DecisionLog::new();
         log.insert((Decision::new(vec![], 1), MockProof::Invalid));
         send_stopdata(log, false).await;
-        // Send 3 logs with invalid signatures
+        // Send 3 logs signed with the wrong key
         let mut log = DecisionLog::new();
-        log.insert((Decision::new(vec![], 1), MockProof::Invalid));
+        log.insert((Decision::new(vec![], 1), MockProof::Valid));
         send_stopdata(log, true).await;
 
         tokio::task::yield_now().await;
@@ -833,7 +834,7 @@ mod tests {
             fixture.replica.listen().await;
         });
 
-        let request = Request::new(CLIENT_ID, 1, vec![]);
+        let request = Request::mock(CLIENT_ID, 1);
         let request = Signed::with_signer(request, &fixture.client_signer).unwrap();
         client_to_replica.send(serialize_message(request, fixture.client_addr)).await.unwrap();
         assert_task_does_not_panic(task, DEFAULT_ASSERT_WAIT).await;
@@ -875,7 +876,7 @@ mod tests {
             fixture.replica.listen().await;
         });
 
-        let request = Request::new(CLIENT_ID, 1, vec![]);
+        let request = Request::mock(CLIENT_ID, 1);
         let request = Signed::with_signer(request, &fixture.client_signer).unwrap();
         client_to_replica.send(serialize_message(request, fixture.client_addr)).await.unwrap();
         assert_task_does_not_panic(task, ASSERT_WAIT).await;
@@ -897,15 +898,14 @@ mod tests {
         fixture.replica.state.expect_is_command_valid().return_const(true);
         fixture.replica.consensus.expect_propose().return_once(move |_, batch, _| {
             let request_id = batch[0];
-            log::info!("VP-Propose on request with seq {}", request_id.1);
-            assert_eq!(request_id, (CLIENT_ID, 1));
+            assert_eq!(request_id, *Request::mock(CLIENT_ID, 1).id());
         });
 
         let task = tokio::spawn(async move {
             fixture.replica.listen().await;
         });
 
-        let req = Request::new(CLIENT_ID, 1, vec![]);
+        let req = Request::mock(CLIENT_ID, 1);
         let req = Signed::with_signer(req, &fixture.client_signer).unwrap();
         let forwarded = Forwarded(vec![req]);
         let source = fixture.replica_infos[1].0;
@@ -936,7 +936,7 @@ mod tests {
             fixture.replica.listen().await;
         });
 
-        let request = Request::new(CLIENT_ID, 1, vec![]);
+        let request = Request::mock(CLIENT_ID, 1);
         let request = Signed::with_signer(request, &fixture.client_signer).unwrap();
         client_to_replica.send(serialize_message(request, fixture.client_addr)).await.unwrap();
         assert_task_does_not_panic(task, assert_wait).await;
@@ -966,7 +966,7 @@ mod tests {
             fixture.replica.listen().await;
         });
 
-        let request = Request::new(CLIENT_ID, 1, vec![]);
+        let request = Request::mock(CLIENT_ID, 1);
         let request = Signed::with_signer(request, &fixture.client_signer).unwrap();
         client_to_replica.send(serialize_message(request, fixture.client_addr)).await.unwrap();
         assert_task_does_not_panic(task, DEFAULT_ASSERT_WAIT).await;
@@ -988,7 +988,7 @@ mod tests {
         fixture.replica.state.expect_is_command_valid().return_const(true);
         fixture.replica.consensus.expect_propose().return_once(|instance, batch, _| {
             assert!(!batch.is_empty());
-            assert_eq!(batch[0], (CLIENT_ID, 1));
+            assert_eq!(batch[0], *Request::mock(CLIENT_ID, 1).id());
             assert_eq!(instance, 1);
         });
 
@@ -996,7 +996,7 @@ mod tests {
             fixture.replica.listen().await;
         });
 
-        let request = Request::new(CLIENT_ID, 1, vec![]);
+        let request = Request::mock(CLIENT_ID, 1);
         let request = Signed::with_signer(request, &fixture.client_signer).unwrap();
         client_to_replica.send(serialize_message(request, fixture.client_addr)).await.unwrap();
         assert_task_does_not_panic(task, ASSERT_WAIT).await;
@@ -1009,20 +1009,31 @@ mod tests {
         let mut fixture =
             Fixture::new(REPLICA_ID_COUNT, config, public_key).with_default_consensus();
 
+        let first_seq = 2;
+        let first_req = Request::mock(CLIENT_ID, first_seq);
+
         let (client_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
         fixture.replica.receiver.expect_rx().return_var(rx);
-        // Expecting VP-Propose not to be called
-        fixture.replica.consensus.expect_propose().never();
+        // Expecting VP-Propose to only be called on the first request
+        let first_request_id = *first_req.id();
+        fixture.replica.consensus.expect_propose().return_once(move |_, batch, _| {
+            assert_eq!(batch[0], first_request_id);
+        });
         fixture.replica.state.expect_is_command_valid().return_const(true);
+        fixture.replica.sender.expect_broadcast().return_once(|_, _| vec![]);
 
         let task = tokio::spawn(async move {
             fixture.replica.listen().await;
         });
 
+        // Expecting the first request to be accepted regardless of its seq number
+        let first_req = Signed::with_signer(first_req, &fixture.client_signer).unwrap();
+        client_to_replica.send(serialize_message(first_req, fixture.client_addr)).await.unwrap();
+
         let wrong_seq = 10;
-        let request = Request::new(CLIENT_ID, wrong_seq, vec![]);
-        let request = Signed::with_signer(request, &fixture.client_signer).unwrap();
-        client_to_replica.send(serialize_message(request, fixture.client_addr)).await.unwrap();
+        let second_req = Request::mock(CLIENT_ID, wrong_seq);
+        let second_req = Signed::with_signer(second_req, &fixture.client_signer).unwrap();
+        client_to_replica.send(serialize_message(second_req, fixture.client_addr)).await.unwrap();
         assert_task_does_not_panic(task, DEFAULT_ASSERT_WAIT).await;
     }
 

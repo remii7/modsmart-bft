@@ -16,12 +16,14 @@ impl BatchDigest {
     /// # Errors
     ///
     /// Will return an error if hashing fails.
-    pub fn from(
-        ids: &Vec<RequestId>, instance: ConsensusInstance,
+    pub fn from<'a>(
+        ids: impl Iterator<Item = &'a RequestId>, instance: ConsensusInstance,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
         let mut hasher = Sha256::new();
-        hasher.update(serialize(ids)?);
         hasher.update(serialize(&instance)?);
+        for id in ids {
+            hasher.update(id);
+        }
         Ok(Self(hasher.finalize().into(), instance))
     }
 }
