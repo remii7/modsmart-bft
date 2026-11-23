@@ -67,7 +67,7 @@ pub(crate) enum StopQuorum {
     /// No Stop quorum reached
     NotReached,
     /// Carries the type of Stop threshold that was reached and what the paper calls `Tmp` (all
-    /// requests gathered across every Stop message received)
+    /// requests gathered across every received Stop message)
     Reached(StopQuorumThreshold, RequestsById),
 }
 
@@ -108,7 +108,7 @@ impl<TProof: DecisionProof> Regency<TProof> {
             current: 0,
             next: 0,
             state: State::Stable(HashSet::default()),
-            tmp: HashMap::default(),
+            tmp: RequestsById::default(),
             buffer: MessageBuffer::new(),
             tx_buffered,
             rx_buffered,
@@ -241,8 +241,9 @@ impl<TProof: DecisionProof> Regency<TProof> {
         let quorum = match self.state {
             State::Stable(ref mut votes) | State::SendRecvStop(ref mut votes) => {
                 let Synchronization::Stop(_, requests) = stop else { panic!() };
-                votes.insert(sender);
-                self.tmp.extend(requests);
+                if !votes.insert(sender) {
+                    self.tmp.extend(requests);
+                }
                 if let Some(threshold) = StopQuorumThreshold::get(votes.len(), self.f) {
                     StopQuorum::Reached(threshold, self.tmp.clone())
                 } else {
@@ -250,7 +251,7 @@ impl<TProof: DecisionProof> Regency<TProof> {
                 }
             }
             State::RecvStopdata(_) | State::RecvSync => {
-                // If reg == creg + 1, it's intended for a future regency
+                // If reg == creg + 1, the message is intended for a future regency
                 self.buffer.insert(reg, stop, sender);
                 return Err(RegencyError::OutOfSync(expected, reg));
             }
