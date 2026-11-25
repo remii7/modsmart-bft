@@ -2,4 +2,4 @@
 pub(crate) mod common;
 
 #[cfg(test)]
-mod client_replica_peer;
+mod integration;
