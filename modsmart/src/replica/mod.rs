@@ -244,17 +244,18 @@ where
         self.timer.cancel_all(decision.value().iter().map(|r| *r.data().id()));
 
         for request in decision.value() {
-            let request_id = request.data().id();
-            self.requests.remove(request_id);
-            let Some(client_addr) = self.config.clients.addr_by_id(request.data().client()) else {
+            let (client, sequence) = (request.data().client(), request.data().sequence());
+            self.requests.remove(request.data().id());
+            let Some(client_addr) = self.config.clients.addr_by_id(client) else {
                 log::error!("Unknown client ID in decision!");
                 continue;
             };
             let result = self.state.execute(request.data().command());
-            let reply = Reply::new(self.config.id, request.data().sequence(), result);
+            let reply = Reply::new(self.config.id, sequence, result);
             if let Ok(reply) = serialize(&reply) {
                 self.sender.send(client_addr, Bytes::from(reply));
             }
+            self.requests.try_update_last_sequence(client, sequence);
         }
 
         self.consensus.finalize_instance_of(&decision);

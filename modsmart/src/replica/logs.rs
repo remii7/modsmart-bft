@@ -80,7 +80,7 @@ impl RequestLog {
         &self, request: &Signed<Request>, state: &dyn State,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         if !state.is_command_valid(request.data().command()) {
-            let e = format!("Invalid batch: request {} carries an invalid command", request.data());
+            let e = format!("Request {} carries an invalid command", request.data());
             return Err(e.into());
         }
         Ok(())
@@ -160,7 +160,7 @@ impl RequestLog {
         Ok(BatchUpdate { delta, last_seq: temp_last_sequence })
     }
 
-    /// Applies the given update returned by [`RequestLog::validate_batch`].
+    /// Applies the given update returned by [`RequestLog::validate_proposed_batch`].
     pub fn apply_update(&mut self, update: BatchUpdate) {
         for request in update.delta {
             self.to_order.insert(*request.data().id(), request);
@@ -178,6 +178,14 @@ impl RequestLog {
     pub(crate) fn extend(&mut self, other: RequestsById) {
         // Does last_sequence also need to be updated even though algorithm 3 doesn't show it?
         self.to_order.extend(other);
+    }
+
+    /// Updates the sequence number for the given client if the given value is higher than the last
+    /// known one.
+    pub(crate) fn try_update_last_sequence(&mut self, client: NodeId, seq: Sequence) {
+        if seq > self.last_sequence(client) {
+            self.last_sequence.insert(client, seq);
+        }
     }
 }
 
