@@ -57,7 +57,7 @@ impl RequestLog {
     /// Clones and returns a list of signed requests given their ids. Unknown ids are ignored.
     #[must_use]
     pub fn get_by_id(&self, ids: &[RequestId]) -> Vec<Signed<Request>> {
-        self.to_order.iter().filter(|e| ids.contains(e.0)).map(|e| e.1.clone()).collect()
+        ids.iter().filter_map(|id| self.to_order.get(id).cloned()).collect()
     }
 
     fn validate_signature(
