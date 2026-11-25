@@ -1,3 +1,4 @@
+mod client_replica_cons_peer;
 mod client_replica_peer;
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
@@ -81,6 +82,12 @@ impl Fixture {
     pub fn create_replica<S: State, C: VPConsensus>(
         &mut self, state: S, consensus: C,
     ) -> Replica<S, TcpSender<StandardAuth>, TcpReceiver, C> {
+        self.create_replica_with_req_timeout(state, consensus, DEFAULT_REQUEST_TIMEOUT)
+    }
+
+    pub fn create_replica_with_req_timeout<S: State, C: VPConsensus>(
+        &mut self, state: S, consensus: C, request_timeout: Duration,
+    ) -> Replica<S, TcpSender<StandardAuth>, TcpReceiver, C> {
         let id = self.next_replica_id;
         assert!(id < self.replica_addresses.len(), "Exceeded replica count");
         self.next_replica_id = id + 1;
@@ -106,6 +113,7 @@ impl Fixture {
             self.replica_keys[id].0.clone(),
             trusted_replicas,
             trusted_client,
+            request_timeout,
         );
 
         Replica::new(consensus, config, state, peer.into())
@@ -113,12 +121,6 @@ impl Fixture {
 }
 
 fn default_replica_config(
-    id: NodeId, private_key: PrivateKey, replicas: Trusted, clients: Trusted,
-) -> ReplicaConfig {
-    default_replica_config_with_timeout(id, private_key, replicas, clients, DEFAULT_REQUEST_TIMEOUT)
-}
-
-fn default_replica_config_with_timeout(
     id: NodeId, private_key: PrivateKey, replicas: Trusted, clients: Trusted,
     request_timeout: Duration,
 ) -> ReplicaConfig {

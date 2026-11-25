@@ -1,0 +1,92 @@
+use serde_wrapper::serialize;
+use std::time::Duration;
+use tokio::{task::JoinSet, time::timeout};
+
+use crate::{
+    consensus::ConsensusManager,
+    tests::{common::assert_tasks_do_not_panic, integration::Fixture},
+};
+
+const DEFAULT_REPLICA_COUNT: usize = 4;
+const DEFAULT_ASSERT_WAIT: Duration = Duration::from_millis(750);
+const REQUEST_COUNT: usize = 100;
+
+#[tokio::test]
+async fn total_order_is_satisfied_across_all_replicas() {
+    use fixture::{Op, OpTracker, ReplicaResult};
+
+    let mut fixture = Fixture::new(DEFAULT_REPLICA_COUNT);
+    let mut set = JoinSet::new();
+    let mut results = Vec::new();
+
+    for _ in 0..DEFAULT_REPLICA_COUNT {
+        let result = ReplicaResult::default();
+        results.push(result.clone());
+        let mut replica = fixture.create_replica_with_req_timeout(
+            OpTracker(result),
+            ConsensusManager::new(),
+            Duration::from_secs(5),
+        );
+        set.spawn(async move {
+            replica.listen().await;
+        });
+    }
+
+    // Wait for replicas to start listening
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+
+    let ops = (0..REQUEST_COUNT as i64).map(|i| Op::Nop(i));
+    for op in ops.clone() {
+        let cmd = serialize(&op).unwrap();
+        fixture.client.invoke(cmd).expect("Invoke failed");
+    }
+
+    timeout(Duration::from_secs(20), async {
+        while !results.iter().all(|r| r.op_log.lock().unwrap().len() >= REQUEST_COUNT) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("Not all replicas executed every request");
+
+    let logs: Vec<Vec<Op>> = results.iter().map(|r| r.op_log.lock().unwrap().clone()).collect();
+    let reference = &logs[0];
+    for (i, log) in logs.iter().enumerate() {
+        assert_eq!(log, reference, "Replica {i}'s log differs from the others");
+    }
+    assert_tasks_do_not_panic(set, DEFAULT_ASSERT_WAIT).await;
+}
+
+mod fixture {
+    use std::sync::{Arc, Mutex};
+
+    use crate::state::{Command, CommandResult, State};
+
+    use serde::{Deserialize, Serialize};
+    use serde_wrapper::deserialize;
+
+    #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+    pub(crate) enum Op {
+        Nop(i64),
+    }
+
+    #[derive(Clone, Default)]
+    pub(crate) struct ReplicaResult {
+        pub op_log: Arc<Mutex<Vec<Op>>>,
+    }
+
+    pub(crate) struct OpTracker(pub ReplicaResult);
+
+    impl State for OpTracker {
+        fn execute(&mut self, cmd: &Command) -> CommandResult {
+            let op = deserialize::<Op>(cmd).expect("Invalid operator");
+            self.0.op_log.lock().unwrap().push(op);
+            vec![]
+        }
+
+        fn is_command_valid(&self, cmd: &Command) -> bool {
+            deserialize::<Op>(cmd).is_ok()
+        }
+    }
+}
