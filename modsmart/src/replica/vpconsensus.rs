@@ -38,7 +38,8 @@ pub trait VPConsensus {
     /// Signals that synchronization has concluded and that the given consensus instance can resume.
     fn timeout<'a>(&mut self, instance: ConsensusInstance, ctx: ReplicaContext<'a, Self::Proof>);
 
-    /// Marks the consensus instance of the given decision as completed.
+    /// Marks the consensus instance of the given decision as completed. Called by the replica after
+    /// processing a decision.
     fn finalize_instance_of(&mut self, decision: &Decision);
 
     /// Handles a message that's part of the specific consensus protocol implementing `VPConsensus`.
