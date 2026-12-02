@@ -6,12 +6,7 @@ use crate::{
     },
 };
 
-use std::{
-    collections::HashMap,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 
 use bytes::{Bytes, BytesMut};
 use futures::{SinkExt, StreamExt};
@@ -62,7 +57,6 @@ impl Connection {
 /// TCP sockets.
 #[derive(Clone)]
 pub struct TcpSender<A: Authenticator> {
-    addr: SocketAddr,
     auth: Arc<A>,
     tx_sender: mpsc::Sender<SenderProtocol>,
 }
@@ -108,7 +102,7 @@ impl<A: Authenticator> TcpPeer<A> {
         });
 
         Ok(TcpPeer {
-            sender: TcpSender { addr: bind_addr, tx_sender, auth: auth_model },
+            sender: TcpSender { tx_sender, auth: auth_model },
             receiver: TcpReceiver { rx_handle },
         })
     }
@@ -151,7 +145,6 @@ impl<A: Authenticator> PeerSender for TcpSender<A> {
 
         let tx_command = self.tx_sender.clone();
         let auth = self.auth.clone();
-        let bound_addr = self.addr;
 
         tokio::spawn(async move {
             if !auth.is_trusted(address) {
@@ -167,7 +160,6 @@ impl<A: Authenticator> PeerSender for TcpSender<A> {
                 let () = tx_command.send(AddConnection { address, connection }).await?;
             }
 
-            let data = append_address(data, bound_addr);
             let data = auth.sign_message(data)?;
             let (tx_send_result, rx_send_result) = oneshot::channel();
             let () = tx_command.send(Send { address, data, tx_result: tx_send_result }).await?;
@@ -188,27 +180,6 @@ impl<A: Authenticator> PeerSender for TcpSender<A> {
 async fn try_connect(to: SocketAddr) -> Result<Connection, DynError> {
     let stream = timeout(CONNECTION_TIMEOUT, TcpStream::connect(to)).await??;
     Ok(Connection::from(stream))
-}
-
-const IP_BYTES: usize = 4;
-const PORT_BYTES: usize = 2;
-
-// TODO IPv6?
-#[inline]
-fn to_parts(addr: SocketAddr) -> ([u8; IP_BYTES], [u8; PORT_BYTES]) {
-    match addr.ip() {
-        IpAddr::V4(ip) => (ip.octets(), addr.port().to_be_bytes()),
-        IpAddr::V6(_) => unreachable!(),
-    }
-}
-
-#[inline]
-fn append_address(msg: Bytes, addr: SocketAddr) -> Bytes {
-    let mut data = BytesMut::from(msg);
-    let (ip, port) = to_parts(addr);
-    data.extend_from_slice(&ip);
-    data.extend_from_slice(&port);
-    data.freeze()
 }
 
 enum SenderProtocol {
@@ -291,13 +262,8 @@ async fn on_connection<A: Authenticator>(
                     continue;
                 }
             };
-            let source = extract_address(&data, auth.signature_bytes())?;
-            if !auth.is_trusted(source) {
-                return Err(DynError::from(PeerError::UnknownPeer(source)));
-            }
-            match auth.verify_message(data, source) {
-                Ok(data_without_signature) => {
-                    let data = remove_address(&data_without_signature);
+            match auth.verify_message(data) {
+                Ok((data, source)) => {
                     let () =
                         tx_handle.send(Message { data, source }).await.map_err(DynError::from)?;
                 }
@@ -310,32 +276,12 @@ async fn on_connection<A: Authenticator>(
     .inspect_err(|e| log::info!("{e}"));
 }
 
-fn extract_address(message: &Bytes, signature_bytes: usize) -> Result<SocketAddr, DynError> {
-    let ip_start = message.len() - signature_bytes - IP_BYTES - PORT_BYTES;
-    let port_start = message.len() - signature_bytes - PORT_BYTES;
-
-    let octets: [u8; IP_BYTES] = message[ip_start..port_start]
-        .try_into()
-        .map_err(|_| DynError::from("Wrong IPv4 format".to_string()))?;
-    let port = u16::from_be_bytes(
-        message[port_start..message.len() - signature_bytes]
-            .try_into()
-            .map_err(|_| DynError::from("Wrong port format".to_string()))?,
-    );
-    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::from_octets(octets)), port);
-
-    Ok(addr)
-}
-
-fn remove_address(message: &Bytes) -> Bytes {
-    // Assume the message signature has already been removed.
-    let ip_start = message.len() - IP_BYTES - PORT_BYTES;
-    message.slice(0..ip_start)
-}
-
 #[cfg(test)]
 mod tests {
-    use std::{net::SocketAddr, time::Duration};
+    use std::{
+        net::{IpAddr, Ipv4Addr, SocketAddr},
+        time::Duration,
+    };
 
     use tokio::time::timeout;
     use tokio_util::bytes::Bytes;
@@ -349,6 +295,7 @@ mod tests {
     };
 
     const TEST_STRING: &str = "test";
+    const MOCK_SOURCE: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 4000);
 
     #[tokio::test]
     async fn constructor_fails_if_socket_cannot_be_bound_to_given_address() {
@@ -399,9 +346,8 @@ mod tests {
             .map(|_| {
                 let mut auth = MockAuthenticator::new();
                 auth.expect_is_trusted().return_const(true);
-                auth.expect_signature_bytes().return_const(0_usize);
                 auth.expect_sign_message().returning(Ok);
-                auth.expect_verify_message().returning(|msg, _| Ok(msg));
+                auth.expect_verify_message().returning(|msg| Ok((msg, MOCK_SOURCE)));
                 auth
             })
             .collect();
@@ -464,9 +410,8 @@ mod tests {
             .map(|_| {
                 let mut auth = MockAuthenticator::new();
                 auth.expect_is_trusted().return_const(true);
-                auth.expect_signature_bytes().return_const(0_usize);
                 auth.expect_sign_message().returning(Ok);
-                auth.expect_verify_message().returning(|msg, _| Ok(msg));
+                auth.expect_verify_message().returning(|msg| Ok((msg, MOCK_SOURCE)));
                 auth
             })
             .collect();

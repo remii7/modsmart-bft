@@ -28,11 +28,12 @@ impl KVBackend {
     pub fn new(params: SetupParams, id: usize, replica_type: &str) -> Self {
         assert!(id < params.trusted_replicas.len());
 
-        let bind_addr = params.trusted_replicas.addr_by_id(id).unwrap();
         let auth = StandardAuth::new(
             params.private_key.clone(),
+            *params.trusted_replicas.public_key_by_id(id).unwrap(),
             vec![params.trusted_clients.clone(), params.trusted_replicas.clone()],
         );
+        let bind_addr = params.trusted_replicas.addr_by_id(id).unwrap();
         let peer = TcpPeer::new(bind_addr, Arc::new(auth)).expect("Failed to create peer");
 
         let config = ReplicaConfig::builder()
@@ -43,7 +44,7 @@ impl KVBackend {
             .fairness_predicate(Box::new(Uniform::new(MAX_BATCH)))
             .request_timeout(Duration::from_millis(600))
             .build()
-            .unwrap();
+            .expect("Failed to build replica config");
 
         let stub = match replica_type {
             "replica" => ReplicaType::Correct(Replica::new(

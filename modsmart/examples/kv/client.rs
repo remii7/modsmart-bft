@@ -29,9 +29,12 @@ impl KVClient {
     pub fn new(params: SetupParams, id: usize) -> Self {
         assert!(id < params.trusted_clients.len());
 
+        let auth = StandardAuth::new(
+            params.private_key.clone(),
+            *params.trusted_clients.public_key_by_id(id).unwrap(),
+            vec![params.trusted_replicas.clone()],
+        );
         let bind_addr = params.trusted_clients.addr_by_id(id).unwrap();
-        let auth =
-            StandardAuth::new(params.private_key.clone(), vec![params.trusted_replicas.clone()]);
         let peer = TcpPeer::new(bind_addr, Arc::new(auth)).expect("Failed to create peer");
 
         let client_config = ClientConfig::builder()
@@ -40,15 +43,14 @@ impl KVClient {
             .trusted_replicas(params.trusted_replicas)
             .build()
             .expect("Failed to create client config");
-        let stub = Client::new(peer.into(), client_config);
 
-        Self { stub }
+        Self { stub: Client::new(peer.into(), client_config) }
     }
 
     async fn try_send_and_receive(
         &mut self, command: KVCommand,
     ) -> Result<(Sequence, CommandResult), Box<dyn Error + Send + Sync>> {
-        let _ = self.stub.invoke(serialize(&command)?);
+        self.stub.invoke(serialize(&command)?)?;
         match timeout(RECV_TIMEOUT, self.stub.recv_result()).await {
             Ok(Some(v)) => Ok(v),
             Ok(None) => Err("Closed".into()),

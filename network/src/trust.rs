@@ -61,16 +61,16 @@ impl Trusted {
         self.addresses.get(node_idx).copied()
     }
 
-    /// Returns the public key of the given node by index if it exists, `None` otherwise.
+    /// Returns the address corresponding to the given public key if it exists, `None` otherwise.
     #[must_use]
-    pub fn public_key_by_id(&self, node_idx: usize) -> Option<&PublicKey> {
-        self.keys.get(node_idx)
+    pub fn addr_by_public_key(&self, public_key: &PublicKey) -> Option<SocketAddr> {
+        self.keys.iter().position(|it| it == public_key).map(|i| self.addresses[i])
     }
 
     /// Returns the public key of the given node by index if it exists, `None` otherwise.
     #[must_use]
-    pub fn public_key_by_addr(&self, addr: SocketAddr) -> Option<&PublicKey> {
-        self.addresses.iter().position(|it| it == &addr).map(|i| &self.keys[i])
+    pub fn public_key_by_id(&self, node_idx: usize) -> Option<&PublicKey> {
+        self.keys.get(node_idx)
     }
 
     /// Returns the id associated to the given address if it exists, `None` otherwise.

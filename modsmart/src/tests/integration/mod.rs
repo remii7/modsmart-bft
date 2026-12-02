@@ -58,7 +58,8 @@ impl Fixture {
         let client_keys = derive_private_public_keys(&client_pair);
         let client_address: SocketAddr = format!("127.0.0.1:{CLIENT_PORT}").parse().unwrap();
 
-        let auth = StandardAuth::new(client_keys.0.clone(), vec![trusted_replicas.clone()]);
+        let auth =
+            StandardAuth::new(client_keys.0.clone(), client_keys.1, vec![trusted_replicas.clone()]);
         let peer = TcpPeer::new(client_address, Arc::new(auth)).unwrap();
 
         let client_config = ClientConfig::builder()
@@ -104,6 +105,7 @@ impl Fixture {
 
         let auth = StandardAuth::new(
             self.replica_keys[id].0.clone(),
+            self.replica_keys[id].1,
             vec![trusted_replicas.clone(), trusted_client.clone()],
         );
         let peer = TcpPeer::new(self.replica_addresses[id], Arc::new(auth)).unwrap();

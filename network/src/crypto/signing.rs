@@ -136,6 +136,9 @@ impl Verifier for PublicKey {
 }
 
 impl PublicKey {
+    /// Length in bytes of a public key.
+    pub const LENGTH: usize = ed25519_dalek::PUBLIC_KEY_LENGTH;
+
     /// Reads a public key in PEM format from a file.
     ///
     /// # Errors
@@ -144,6 +147,15 @@ impl PublicKey {
     pub fn from_pem(path: &Path) -> Result<Self, Box<dyn Error + Send + Sync>> {
         let pem = std::fs::read_to_string(path)?;
         Ok(PublicKey(ed25519_dalek::VerifyingKey::from_public_key_pem(&pem)?))
+    }
+
+    /// Creates a `PublicKey` from the given byte sequence.
+    ///
+    /// # Errors
+    ///
+    /// Will return an error if the given sequence is not a valid ed25519 public key.
+    pub fn from_bytes(bytes: &[u8; Self::LENGTH]) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        Ok(PublicKey(PubKeyInner::from_bytes(bytes)?))
     }
 }
 
@@ -156,6 +168,16 @@ impl PrivateKey {
     pub fn from_pkcs8_pem(path: &Path) -> Result<Self, Box<dyn Error + Send + Sync>> {
         let pkcs8 = std::fs::read_to_string(path)?;
         Ok(PrivateKey(ed25519_dalek::SigningKey::from_pkcs8_pem(&pkcs8)?))
+    }
+}
+
+impl Signature {
+    /// Length in bytes of a signature.
+    pub const LENGTH: usize = SignatureInner::BYTE_SIZE;
+
+    /// Creates a `Signature` from the given byte sequence.
+    pub fn from_bytes(bytes: &[u8; Self::LENGTH]) -> Self {
+        Signature(SignatureInner::from_bytes(bytes))
     }
 }
 

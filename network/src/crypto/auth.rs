@@ -6,32 +6,30 @@ use bytes::Bytes;
 #[cfg(test)]
 use mockall::automock;
 
-/// Authentication model that ensures a peer can only send messages to and receive them from other
-/// trusted peers.
+/// Authentication model that ensures a peer can only communicate with other trusted peers.
+/// How authentication is enforced depends on the specific implementation of this trait.
 #[cfg_attr(test, automock)]
 pub trait Authenticator: Send + Sync + 'static {
-    /// Returns `true` if the given address corresponds to a trusted peer, `false` otherwise.
+    /// Returns `true` if the given address belongs to a trusted peer, `false` otherwise.
     fn is_trusted(&self, addr: SocketAddr) -> bool;
 
-    /// Signs the given message with this authenticator's private key, then returns a new sequence
-    /// of bytes containing the same message alongside its signature.
+    /// Signs the given message and returns it alongside its signature. Whether additional data is
+    /// embedded into the message depends on implementation.
     ///
     /// # Errors
     ///
     /// Will return an error if signature creation fails.
     fn sign_message(&self, data: Bytes) -> Result<Bytes, AuthError>;
 
-    /// Verifies the signature of the given message against the given sender, then returns the same
-    /// message but without its signature.
+    /// Verifies the signature of the given message (which is assumed to have been signed using
+    /// [`Authenticator::sign_message`]) and, if validation succeeds, returns the message stripped
+    /// of its signature alongside the sender address. Any additional data that may have been added
+    /// to the message by `sign_message` is also removed.
     ///
     /// # Errors
     ///
-    /// Will return an error if the given message does not include a valid signature or if the
-    /// given address is not trusted.
-    fn verify_message(&self, data: Bytes, from: SocketAddr) -> Result<Bytes, AuthError>;
-
-    /// Returns the size in bytes of signatures created with this authenticator.
-    fn signature_bytes(&self) -> usize;
+    /// Will return an error if the given message does not include a valid signature.
+    fn verify_message(&self, data: Bytes) -> Result<(Bytes, SocketAddr), AuthError>;
 }
 
 #[derive(Debug)]
