@@ -77,14 +77,20 @@ impl SetupParams {
 
 fn read_public_key(path: &Path) -> Result<PublicKey, Box<dyn Error + Send + Sync>> {
     match path.extension() {
-        Some(extension) if extension == "pem" => Ok(PublicKey::from_pem(path)?),
+        Some(extension) if extension == "pem" => {
+            let pem = std::fs::read_to_string(path)?;
+            Ok(PublicKey::from_pem(&pem)?)
+        }
         _ => Err("Incorrect extension".into()),
     }
 }
 
 fn read_private_key(path: &Path) -> Result<PrivateKey, Box<dyn Error + Send + Sync>> {
     match path.extension() {
-        Some(extension) if extension == "key" => Ok(PrivateKey::from_pkcs8_pem(path)?),
+        Some(extension) if extension == "key" => {
+            let pem = std::fs::read_to_string(path)?;
+            Ok(PrivateKey::from_pkcs8_pem(&pem)?)
+        }
         _ => Err("Incorrect extension".into()),
     }
 }

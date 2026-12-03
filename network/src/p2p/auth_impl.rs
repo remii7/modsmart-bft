@@ -55,9 +55,9 @@ impl Authenticator for StandardAuth {
 
     fn sign_message(&self, data: Bytes) -> Result<Bytes, AuthError> {
         let mut data = BytesMut::from(data);
-        data.extend_from_slice(self.public_key.0.as_bytes());
+        data.extend_from_slice(self.public_key.as_bytes());
         let signature = self.private_key.sign_bytes(&data).map_err(AuthError::SigningFailed)?;
-        data.extend_from_slice(&signature.0.to_bytes());
+        data.extend_from_slice(&signature.to_bytes());
         Ok(data.freeze())
     }
 
@@ -105,13 +105,12 @@ mod tests {
     use std::net::SocketAddr;
 
     use bytes::{Bytes, BytesMut};
-    use ed25519_dalek::pkcs8::DecodePublicKey;
 
     use crate::{
         crypto::{
             auth::Authenticator,
             keygen::{derive_private_public_keys, generate_key_pair},
-            signing::{PubKeyInner, PublicKey, Signer, Verifier},
+            signing::{PublicKey, Signer, Verifier},
         },
         p2p::auth_impl::{StandardAuth, extract_components},
         trust::Trusted,
@@ -149,7 +148,7 @@ mod tests {
         MCowBQYDK2VwAyEAUqusu8socJVeoXHxV8FLfuTYYGhfBdJ8In+65lkbEvw=\n\
         -----END PUBLIC KEY-----\n\
         ";
-        let key = PublicKey(PubKeyInner::from_public_key_pem(PEM).unwrap());
+        let key = PublicKey::from_pem(PEM).unwrap();
         let trusted1 =
             Trusted::new(ips(&["127.0.0.1:5000"]).into_iter().zip(std::iter::once(key)).collect());
         let trusted2 =
@@ -184,13 +183,13 @@ mod tests {
 
         let message = Bytes::from_static(b"test");
         let mut to_sign = BytesMut::from(message.clone());
-        to_sign.extend_from_slice(public_key.0.as_bytes());
+        to_sign.extend_from_slice(public_key.as_bytes());
         let to_sign = to_sign.freeze();
         let expected_signature = private_key.sign_bytes(&to_sign).unwrap();
 
         let signed = auth.sign_message(message).unwrap();
         let (_, to_verify, pubkey, signature) = extract_components(&signed).unwrap();
-        assert_eq!(signature.0, expected_signature.0);
+        assert_eq!(signature, expected_signature);
         assert!(pubkey.verify_bytes(&to_verify, &signature).is_ok());
     }
 

@@ -1,4 +1,4 @@
-use std::{error::Error, path::Path};
+use std::error::Error;
 
 use ed25519_dalek::pkcs8::{
     DecodePrivateKey, DecodePublicKey, EncodePublicKey, spki::der::pem::LineEnding,
@@ -6,15 +6,15 @@ use ed25519_dalek::pkcs8::{
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone)]
-pub struct PrivateKey(pub(crate) PrivKeyInner);
+pub struct PrivateKey(pub(super) PrivKeyInner);
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
-pub struct PublicKey(pub(crate) PubKeyInner);
-#[derive(Copy, Clone, Eq, PartialEq, Serialize, Deserialize)]
-pub struct Signature(pub(crate) SignatureInner);
+pub struct PublicKey(pub(super) PubKeyInner);
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Signature(pub(super) SignatureInner);
 
-pub(crate) type PrivKeyInner = ed25519_dalek::SigningKey;
-pub(crate) type PubKeyInner = ed25519_dalek::VerifyingKey;
-pub(crate) type SignatureInner = ed25519_dalek::Signature;
+pub(super) type PrivKeyInner = ed25519_dalek::SigningKey;
+pub(super) type PubKeyInner = ed25519_dalek::VerifyingKey;
+pub(super) type SignatureInner = ed25519_dalek::Signature;
 
 /// Wrapper over any type a cryptographic signature may be produced for.
 #[derive(Serialize, Deserialize, Clone)]
@@ -139,14 +139,13 @@ impl PublicKey {
     /// Length in bytes of a public key.
     pub const LENGTH: usize = ed25519_dalek::PUBLIC_KEY_LENGTH;
 
-    /// Reads a public key in PEM format from a file.
+    /// Reads a public key in PEM format.
     ///
     /// # Errors
     ///
     /// Returns an error if the file cannot be read or the key is not in a valid format.
-    pub fn from_pem(path: &Path) -> Result<Self, Box<dyn Error + Send + Sync>> {
-        let pem = std::fs::read_to_string(path)?;
-        Ok(PublicKey(ed25519_dalek::VerifyingKey::from_public_key_pem(&pem)?))
+    pub fn from_pem(pem: &str) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        Ok(PublicKey(ed25519_dalek::VerifyingKey::from_public_key_pem(pem)?))
     }
 
     /// Creates a `PublicKey` from the given byte sequence.
@@ -157,17 +156,20 @@ impl PublicKey {
     pub fn from_bytes(bytes: &[u8; Self::LENGTH]) -> Result<Self, Box<dyn Error + Send + Sync>> {
         Ok(PublicKey(PubKeyInner::from_bytes(bytes)?))
     }
+
+    pub fn as_bytes(&self) -> &[u8; Self::LENGTH] {
+        self.0.as_bytes()
+    }
 }
 
 impl PrivateKey {
-    /// Reads a private key in PKCS8 format from a file.
+    /// Reads a private key in PKCS8 format.
     ///
     /// # Errors
     ///
     /// Returns an error if the file cannot be read or the key is not in a valid format.
-    pub fn from_pkcs8_pem(path: &Path) -> Result<Self, Box<dyn Error + Send + Sync>> {
-        let pkcs8 = std::fs::read_to_string(path)?;
-        Ok(PrivateKey(ed25519_dalek::SigningKey::from_pkcs8_pem(&pkcs8)?))
+    pub fn from_pkcs8_pem(pem: &str) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        Ok(PrivateKey(ed25519_dalek::SigningKey::from_pkcs8_pem(pem)?))
     }
 }
 
@@ -178,6 +180,10 @@ impl Signature {
     /// Creates a `Signature` from the given byte sequence.
     pub fn from_bytes(bytes: &[u8; Self::LENGTH]) -> Self {
         Signature(SignatureInner::from_bytes(bytes))
+    }
+
+    pub fn to_bytes(&self) -> [u8; Self::LENGTH] {
+        self.0.to_bytes()
     }
 }
 
