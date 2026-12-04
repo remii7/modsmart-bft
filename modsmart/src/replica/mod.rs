@@ -399,7 +399,7 @@ where
     /// message is valid.
     fn handle_sync(&mut self, sync: Synchronization<C::Proof>, sender: NodeId) {
         let predicate = |from, l: &Signed<DecisionLog<C::Proof>>| is_log_valid!(self, from, l);
-        let (largest_sync, _) = match self.regency.try_gather_sync(sync, sender, predicate) {
+        let (mut largest_sync, _) = match self.regency.try_gather_sync(sync, sender, predicate) {
             Err(RegencyError::WrongLeader) => {
                 let leader = self.regency.leader_id();
                 log::warn!("Invalid Sync from r{sender}: current leader is r{leader}");
@@ -417,20 +417,20 @@ where
         }
         .into();
 
-        let declog_highest_instance = self.decision_log.highest_instance();
-        let mut delta = mem::take(&mut self.pending_decisions);
-        for (instance, entry) in largest_sync.into().into_iter() {
-            if instance > declog_highest_instance {
-                delta.insert(entry);
-            }
+        // self.decision_log can be ignored because all of its decisions have obviously already
+        // been processed
+        for (_, decision) in mem::take(&mut self.pending_decisions).into() {
+            largest_sync.insert(decision);
         }
-        let next_instance = delta.highest_instance().max(declog_highest_instance) + 1;
-        for (_, decision) in delta.into() {
-            self.handle_decision(decision);
+        let declog_highest_instance = self.decision_log.highest_instance();
+        for (instance, decision) in largest_sync.into() {
+            if instance > declog_highest_instance {
+                self.handle_decision(decision);
+            }
         }
 
         log::info!("Ending synchronization");
-        self.consensus.timeout(next_instance, ctx!(self));
+        self.consensus.timeout(self.decision_log.highest_instance() + 1, ctx!(self));
         self.try_propose();
     }
 
