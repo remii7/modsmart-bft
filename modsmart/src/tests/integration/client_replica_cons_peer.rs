@@ -22,10 +22,10 @@ async fn total_order_is_satisfied_across_all_replicas() {
     for _ in 0..DEFAULT_REPLICA_COUNT {
         let result = ReplicaResult::default();
         results.push(result.clone());
-        let mut replica = fixture.create_replica_with_req_timeout(
+        let mut replica = fixture.create_replica_with_config(
             OpTracker(result),
             ConsensusManager::new(),
-            Duration::from_secs(5),
+            fixture.base_config().request_timeout(Duration::from_secs(5)),
         );
         set.spawn(async move {
             replica.listen().await;
