@@ -195,14 +195,15 @@ where
         const ALTER_ID_CHANCE: f64 = 0.3;
         const ALTER_SEQ_CHANCE: f64 = 0.25;
 
-        let Some(client) = self.config.clients.addr_by_id(request.data().client()) else { return };
+        let client = request.data().client();
+        let Some(client_addr) = self.config.clients.addr_by_public_key(client) else { return };
         let id =
             if self.rand.random_bool(ALTER_ID_CHANCE) { self.random_id() } else { self.config.id };
         let seq = request.data().sequence();
         let seq = if self.rand.random_bool(ALTER_SEQ_CHANCE) { seq.wrapping_add(1) } else { seq };
 
         if let Ok(reply) = serialize(&Reply::new(id, seq, CommandResult::default())) {
-            self.sender.send(client, Bytes::from(reply));
+            self.sender.send(client_addr, Bytes::from(reply));
         }
     }
 

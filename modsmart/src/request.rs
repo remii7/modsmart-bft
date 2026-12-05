@@ -1,6 +1,6 @@
 use std::{error::Error, fmt};
 
-use network::crypto::signing::Signable;
+use network::crypto::signing::{PublicKey, Signable};
 use serde::{Deserialize, Serialize};
 use serde_wrapper::serialize_into_writer;
 use sha2::{Digest, Sha256};
@@ -20,7 +20,7 @@ pub type ReplyId = (NodeId, Sequence);
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Request {
     id: RequestId,
-    client: NodeId,
+    client: PublicKey,
     sequence: Sequence,
     command: Command,
 }
@@ -33,10 +33,12 @@ pub struct Reply {
 }
 
 impl Request {
-    /// Creates a new `Request` with the given client ID and sequence number as the request ID.
+    /// Creates a new `Request` with the given client public key and sequence number as the request
+    /// ID.
     #[must_use]
-    pub fn new(client: NodeId, sequence: Sequence, command: Command) -> Self {
-        Self { id: Self::make_id(client, sequence, &command), client, sequence, command }
+    pub fn new(client: PublicKey, sequence: Sequence, command: Command) -> Self {
+        let id = Self::make_id(client, sequence, &command);
+        Self { id, client, sequence, command }
     }
 
     /// Returns this request's ID.
@@ -51,10 +53,10 @@ impl Request {
         &self.command
     }
 
-    /// Returns the ID of the client that sent this request.
+    /// Returns the public key of the client that sent this request.
     #[must_use]
-    pub fn client(&self) -> NodeId {
-        self.client
+    pub fn client(&self) -> &PublicKey {
+        &self.client
     }
 
     /// Returns this request's sequence number.
@@ -69,9 +71,9 @@ impl Request {
         recomputed_id == self.id
     }
 
-    fn make_id(client: NodeId, sequence: Sequence, command: &Command) -> RequestId {
+    fn make_id(client: PublicKey, sequence: Sequence, command: &Command) -> RequestId {
         let mut hasher = Sha256::new();
-        hasher.update(client.to_be_bytes());
+        hasher.update(client.as_bytes());
         hasher.update(sequence.to_be_bytes());
         hasher.update(command);
         hasher.finalize().into()
@@ -79,7 +81,7 @@ impl Request {
 
     /// Creates a mock request with an empty command.
     #[cfg(test)]
-    pub fn mock(client: NodeId, sequence: Sequence) -> Self {
+    pub fn mock(client: PublicKey, sequence: Sequence) -> Self {
         Self::new(client, sequence, vec![])
     }
 }
@@ -120,8 +122,8 @@ impl Signable for Request {
     fn to_bytes(&self) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
         let mut bytes = Vec::new();
         serialize_into_writer(&self.command, &mut bytes)?;
-        serialize_into_writer(&self.client(), &mut bytes)?;
-        serialize_into_writer(&self.sequence(), &mut bytes)?;
+        serialize_into_writer(&self.client.as_bytes(), &mut bytes)?;
+        serialize_into_writer(&self.sequence, &mut bytes)?;
         Ok(bytes)
     }
 }
@@ -138,6 +140,6 @@ impl Signable for Reply {
 
 impl fmt::Display for Request {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "(client {}, seq {})", self.client, self.sequence)
+        write!(f, "{}", hex::encode(self.id))
     }
 }

@@ -6,7 +6,7 @@ use std::{error::Error, sync::Arc};
 
 use bytes::Bytes;
 use network::{
-    crypto::signing::Signed,
+    crypto::signing::{PublicKey, Signed},
     p2p::peer::{PeerReceiver, PeerSender},
 };
 use serde_wrapper::{deserialize, serialize};
@@ -22,6 +22,7 @@ use crate::{
 /// Models a client as described in the Mod-SMaRt paper. Can be used to send a command to all known
 /// replicas via [`Client<S>::invoke`]. Results can be received via [`Client<S>::recv_result`].
 pub struct Client<S: PeerSender> {
+    id: PublicKey,
     next_sequence: Sequence,
     sender: S,
     config: ClientConfig,
@@ -47,7 +48,9 @@ impl<S: PeerSender> Client<S> {
             Self::listen(receiver, aggregator_).await;
         });
 
-        Client { next_sequence: 0, sender, config, aggregator, rx_reply }
+        let id = config.private_key.public_key();
+
+        Client { id, next_sequence: 0, sender, config, aggregator, rx_reply }
     }
 
     /// Sends the given serialized command to all trusted replicas. A background task will gather
@@ -59,7 +62,7 @@ impl<S: PeerSender> Client<S> {
     /// Returns an error if the request cannot be signed or serialized.
     pub fn invoke(&mut self, cmd: Command) -> Result<(), Box<dyn Error + Send + Sync>> {
         self.next_sequence += 1;
-        let request = Request::new(self.config.id, self.next_sequence, cmd);
+        let request = Request::new(self.id, self.next_sequence, cmd);
         let request = Signed::<Request>::with_signer(request, &self.config.private_key)?;
         log::info!("Broadcasting to {} replicas", self.config.replicas.addresses().len());
         self.sender.broadcast(self.config.replicas.addresses(), Bytes::from(serialize(&request)?));
@@ -93,10 +96,7 @@ fn reply_threshold(n: usize) -> usize {
 mod tests {
     use bytes::Bytes;
     use network::{
-        crypto::{
-            keygen::{derive_private_public_keys, generate_key_pair},
-            signing::PublicKey,
-        },
+        crypto::keygen::{derive_private_public_keys, generate_key_pair},
         p2p::peer::*,
         trust::Trusted,
     };
@@ -107,7 +107,7 @@ mod tests {
 
     use crate::{
         client::{Client, config::ClientConfig},
-        common::{NodeAddr, Sequence},
+        common::Sequence,
         request::Reply,
         tests::common::{MockReceiver, MockSender},
     };
@@ -211,11 +211,10 @@ mod tests {
         let replica_pairs: Vec<_> = (0..replica_count).map(|_| generate_key_pair()).collect();
         let replica_keys: Vec<_> = replica_pairs.iter().map(derive_private_public_keys).collect();
         // Supply fake addresses so that the client knows how many replies it has to wait for
-        let replicas_info: Vec<(NodeAddr, PublicKey)> = (0..replica_count)
+        let replicas_info: Vec<_> = (0..replica_count)
             .map(|i| (format!("127.0.0.1:{}", 5000 + i).parse().unwrap(), replica_keys[i].1))
             .collect();
         let config = ClientConfig::builder()
-            .id(0)
             .private_key(client_privkey)
             .trusted_replicas(Trusted::new(replicas_info))
             .build()

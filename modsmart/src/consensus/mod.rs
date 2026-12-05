@@ -473,7 +473,7 @@ impl WithId for ConsensusMessage {
 #[cfg(test)]
 mod tests {
     use crate::{
-        common::{ConsensusInstance, NodeId},
+        common::{ConsensusInstance, NodeId, Sequence},
         consensus::{
             BafometConsensus, CommitProof, ConsensusManager, ConsensusStatus, ProtoPhase,
             commit_quorum,
@@ -497,7 +497,10 @@ mod tests {
     use bytes::Bytes;
     use mockall::mock;
     use network::{
-        crypto::keygen::{derive_private_public_keys, empty_signature, generate_key_pair},
+        crypto::{
+            keygen::{derive_private_public_keys, empty_signature, generate_key_pair},
+            signing::PublicKey,
+        },
         trust::Trusted,
     };
     use rcgen::KeyPair;
@@ -534,8 +537,9 @@ mod tests {
         let mut manager = ConsensusManager::new();
         assert!(!manager.is_deciding());
 
+        let request = fixture.mock_request(0, 1);
         let ctx = fixture.ctx();
-        manager.propose(1, vec![*Request::mock(0, 1).id()], ctx);
+        manager.propose(1, vec![*request.id()], ctx);
         for phase in [ProtoPhase::PrePreparing, ProtoPhase::Preparing, ProtoPhase::Committing] {
             manager.instances.get_mut(&1).unwrap().phase = phase;
             assert!(manager.is_deciding());
@@ -559,7 +563,7 @@ mod tests {
     fn ignore_timeout_command_if_instance_is_not_current() {
         let mut fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
         let mut manager = ConsensusManager::new();
-        manager.propose(2, vec![*Request::mock(0, 1).id()], fixture.ctx());
+        manager.propose(2, vec![*fixture.mock_request(0, 1).id()], fixture.ctx());
         manager.instances.get_mut(&2).unwrap().phase = ProtoPhase::Committing;
 
         manager.timeout(1, fixture.ctx());
@@ -572,7 +576,7 @@ mod tests {
     fn preserve_the_current_batch_on_timeout() {
         let mut fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
         let mut manager = ConsensusManager::new();
-        let req_id = *Request::mock(0, 1).id();
+        let req_id = *fixture.mock_request(0, 1).id();
         manager.propose(1, vec![req_id], fixture.ctx());
 
         manager.timeout(1, fixture.ctx());
@@ -589,7 +593,8 @@ mod tests {
         let mut manager = ConsensusManager::new();
 
         // Batch is going to be replaced anyway since this replica is not the leader
-        manager.propose(INSTANCE, vec![*Request::mock(0, 1).id()], fixture.ctx());
+        let request = fixture.mock_request(CLIENT_ID, 1);
+        manager.propose(INSTANCE, vec![*request.id()], fixture.ctx());
         fixture.state.expect_is_command_valid().return_const(true);
 
         let client_signer = fixture.client_signers[CLIENT_ID].clone();
@@ -602,8 +607,7 @@ mod tests {
             let _ = cons.handle_prepreparing(sender, &message, &mut ctx);
         };
 
-        let correct_request = Request::mock(CLIENT_ID, 1);
-        let signed = Signed::with_signer(correct_request, &client_signer).unwrap();
+        let signed = Signed::with_signer(request, &client_signer).unwrap();
         let consensus = manager.instances.get_mut(&INSTANCE).unwrap();
 
         send_preprepare(vec![signed.clone()], NON_LEADER_ID, current_regency, consensus);
@@ -623,7 +627,7 @@ mod tests {
         fixture.state.expect_is_command_valid().return_const(true);
 
         let mut manager = ConsensusManager::new();
-        manager.propose(INSTANCE, vec![*Request::mock(0, 1).id()], fixture.ctx());
+        manager.propose(INSTANCE, vec![*fixture.mock_request(0, 1).id()], fixture.ctx());
         let consensus = manager.instances.get_mut(&INSTANCE).unwrap();
         let digest = empty_digest(INSTANCE);
         consensus.phase = ProtoPhase::Preparing;
@@ -657,7 +661,7 @@ mod tests {
         let mut fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
         let mut manager = ConsensusManager::new();
 
-        manager.propose(INSTANCE, vec![*Request::mock(0, 1).id()], fixture.ctx());
+        manager.propose(INSTANCE, vec![*fixture.mock_request(0, 1).id()], fixture.ctx());
         let consensus = manager.instances.get_mut(&INSTANCE).unwrap();
         let digest = empty_digest(INSTANCE);
         consensus.phase = ProtoPhase::Committing;
@@ -689,7 +693,7 @@ mod tests {
         let mut fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
         let mut manager = ConsensusManager::new();
 
-        manager.propose(INSTANCE, vec![*Request::mock(0, 1).id()], fixture.ctx());
+        manager.propose(INSTANCE, vec![*fixture.mock_request(0, 1).id()], fixture.ctx());
         let consensus = manager.instances.get_mut(&INSTANCE).unwrap();
         consensus.phase = ProtoPhase::Committing;
         consensus.batch_digest = Some(empty_digest(INSTANCE));
@@ -717,7 +721,7 @@ mod tests {
         let mut fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
         let mut manager = ConsensusManager::new();
 
-        manager.propose(INSTANCE, vec![*Request::mock(0, 1).id()], fixture.ctx());
+        manager.propose(INSTANCE, vec![*fixture.mock_request(0, 1).id()], fixture.ctx());
         let consensus = manager.instances.get_mut(&INSTANCE).unwrap();
         consensus.phase = ProtoPhase::Committing;
         consensus.batch_digest = Some(empty_digest(INSTANCE));
@@ -750,7 +754,7 @@ mod tests {
         let digest = empty_digest(INSTANCE);
 
         let mut manager = ConsensusManager::new();
-        manager.propose(INSTANCE, vec![*Request::mock(0, 1).id()], fixture.ctx());
+        manager.propose(INSTANCE, vec![*fixture.mock_request(0, 1).id()], fixture.ctx());
         let consensus = manager.instances.get_mut(&INSTANCE).unwrap();
         consensus.phase = ProtoPhase::Committing;
         consensus.batch_digest = Some(digest);
@@ -800,7 +804,9 @@ mod tests {
         fixture.state.expect_is_command_valid().return_const(true);
         fixture.sender.expect_send().returning(|_, _| tokio::spawn(async { Ok(()) }));
 
-        let ids = [*Request::mock(CLIENT_ID, 1).id()];
+        let request = fixture.mock_request(CLIENT_ID, 1);
+        let ids = [*request.id()];
+        let signed_request = Signed::with_signer(request, &client_signer).unwrap();
         let digest = BatchDigest::from(ids.iter(), INSTANCE).unwrap();
 
         let mut manager = ConsensusManager::new();
@@ -813,9 +819,6 @@ mod tests {
         let mut ctx = fixture.ctx();
         let signed_digest = Signed::with_signer(digest, &replica_signers[OTHER]).unwrap();
         let reg = ctx.regency.current();
-
-        let correct_request = Request::new(CLIENT_ID, 1, vec![]);
-        let signed_request = Signed::with_signer(correct_request, &client_signer).unwrap();
 
         let preprepare = ConsensusMessage::new(
             INSTANCE,
@@ -957,7 +960,7 @@ mod tests {
         let _ = manager.handle_message(1, msg, ctx);
 
         let new_instance = 3;
-        manager.propose(new_instance, vec![*Request::mock(0, 1).id()], fixture.ctx());
+        manager.propose(new_instance, vec![*fixture.mock_request(0, 1).id()], fixture.ctx());
         assert!(manager.buffer.remove(&old_instance, &ProtoPhase::Committing).is_none());
     }
 
@@ -966,7 +969,7 @@ mod tests {
         const INSTANCE: ConsensusInstance = 1;
 
         for phase in [ProtoPhase::PrePreparing, ProtoPhase::Preparing, ProtoPhase::Committing] {
-            let request = Request::mock(0, 1);
+            let request = Request::mock(mock_public_key(), 1);
             let mut manager = ConsensusManager::new();
             manager.current = INSTANCE;
             let mut consensus = BafometConsensus::new(vec![*request.id()], INSTANCE);
@@ -1038,6 +1041,10 @@ mod tests {
                 &self.sender,
             )
         }
+
+        fn mock_request(&self, client_idx: NodeId, seq: Sequence) -> Request {
+            Request::mock(self.client_signers[client_idx].public_key(), seq)
+        }
     }
 
     mock! {
@@ -1057,13 +1064,16 @@ mod tests {
     }
 
     fn create_trusted(addresses: Vec<SocketAddr>, keypairs: &[KeyPair]) -> Trusted {
-        let keys: Vec<_> = keypairs.iter().map(derive_private_public_keys).collect();
-        let public_keys: Vec<_> = keys.into_iter().map(|p| p.1).collect();
+        let public_keys = keypairs.iter().map(derive_private_public_keys).map(|p| p.1);
         let merged: Vec<_> = addresses.into_iter().zip(public_keys).collect();
         Trusted::new(merged)
     }
 
     fn empty_digest(instance: ConsensusInstance) -> BatchDigest {
         BatchDigest::from([].iter(), instance).unwrap()
+    }
+
+    fn mock_public_key() -> PublicKey {
+        derive_private_public_keys(&generate_key_pair()).1
     }
 }

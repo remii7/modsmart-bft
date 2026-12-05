@@ -63,7 +63,6 @@ impl Fixture {
         let peer = TcpPeer::new(client_address, Arc::new(auth)).unwrap();
 
         let client_config = ClientConfig::builder()
-            .id(0)
             .private_key(client_keys.0.clone())
             .trusted_replicas(trusted_replicas)
             .build()

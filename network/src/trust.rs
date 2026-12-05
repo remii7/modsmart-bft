@@ -55,6 +55,12 @@ impl Trusted {
         &self.keys
     }
 
+    // Returns `true` if the given public key is part of this set, `false` otherwise.
+    #[must_use]
+    pub fn is_trusted(&self, public_key: &PublicKey) -> bool {
+        self.keys.contains(public_key)
+    }
+
     /// Returns the address of the given node by index if it exists, `None` otherwise.
     #[must_use]
     pub fn addr_by_id(&self, node_idx: usize) -> Option<SocketAddr> {

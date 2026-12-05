@@ -80,11 +80,12 @@ macro_rules! make_m_prime {
         $tmp.iter()
             .filter(|&r| {
                 let req_data = r.1.data();
-                let Some(key) = $self.config.clients.public_key_by_id(req_data.client()) else {
+                let client_key = req_data.client();
+                if !$self.config.clients.is_trusted(client_key) {
                     return false;
                 };
-                key.verify(req_data, r.1.signature()).is_ok()
-                    && req_data.sequence() > $self.requests.last_sequence(req_data.client())
+                client_key.verify(req_data, r.1.signature()).is_ok()
+                    && req_data.sequence() > $self.requests.last_sequence(client_key)
             })
             .map(|r| (*r.0, r.1.clone()))
             .collect()
@@ -246,7 +247,7 @@ where
         for request in decision.value() {
             let (client, sequence) = (request.data().client(), request.data().sequence());
             self.requests.remove(request.data().id());
-            let Some(client_addr) = self.config.clients.addr_by_id(client) else {
+            let Some(client_addr) = self.config.clients.addr_by_public_key(client) else {
                 log::error!("Unknown client ID in decision!");
                 continue;
             };
@@ -454,11 +455,7 @@ mod tests {
     use rcgen::KeyPair;
     use serde::Serialize;
     use serde_wrapper::{deserialize, deserialize_no_log, serialize};
-    use std::{
-        collections::HashMap,
-        net::{IpAddr, Ipv4Addr, SocketAddr},
-        time::Duration,
-    };
+    use std::{collections::HashMap, net::SocketAddr, time::Duration};
     use tokio::sync::mpsc;
 
     use crate::{
@@ -476,8 +473,6 @@ mod tests {
     };
 
     const REPLICA_ID_COUNT: usize = 4;
-    const CLIENT_ID: NodeId = 0;
-    const CLIENT_ADDR: NodeAddr = NodeAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 6000);
 
     const DEFAULT_ASSERT_WAIT: Duration = Duration::from_millis(200);
     const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_millis(100);
@@ -502,10 +497,9 @@ mod tests {
         });
 
         // Unknown client sends its request
-        let unknown_client: NodeId = 10;
-        let (priv_key, _) = derive_private_public_keys(&generate_key_pair());
-        let req = Request::mock(unknown_client, 1);
-        let req = Signed::with_signer(req, &priv_key).unwrap();
+        let (unknown_privkey, unknown_pubkey) = derive_private_public_keys(&generate_key_pair());
+        let req = Request::mock(unknown_pubkey, 1);
+        let req = Signed::with_signer(req, &unknown_privkey).unwrap();
         client_to_replica.send(serialize_message(req, fixture.client_addr)).await.unwrap();
         assert_task_does_not_panic(task, DEFAULT_ASSERT_WAIT).await;
     }
@@ -527,7 +521,7 @@ mod tests {
 
         // A faulty replica signs the request, then wraps it in a FORWARDED message
         let (priv_key, _) = derive_private_public_keys(&generate_key_pair());
-        let req = Request::mock(CLIENT_ID, 1);
+        let req = Request::mock(fixture.client_id, 1);
         let req = Signed::with_signer(req, &priv_key).unwrap();
         let forwarded = Forwarded(vec![req]);
         let addr = fixture.replica_infos[1].0;
@@ -835,7 +829,7 @@ mod tests {
             fixture.replica.listen().await;
         });
 
-        let request = Request::mock(CLIENT_ID, 1);
+        let request = Request::mock(fixture.client_id, 1);
         let request = Signed::with_signer(request, &fixture.client_signer).unwrap();
         client_to_replica.send(serialize_message(request, fixture.client_addr)).await.unwrap();
         assert_task_does_not_panic(task, DEFAULT_ASSERT_WAIT).await;
@@ -851,11 +845,12 @@ mod tests {
         let mut fixture =
             Fixture::new(REPLICA_ID_COUNT, config, public_key).with_default_consensus();
 
+        let client_id = fixture.client_id;
         let (client_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
         fixture.replica.receiver.expect_rx().return_var(rx);
         fixture.replica.state.expect_is_command_valid().return_const(true);
         fixture.replica.consensus.expect_propose().return_once(|_, _, _| {});
-        fixture.replica.sender.expect_broadcast().returning(|_, msg| {
+        fixture.replica.sender.expect_broadcast().returning(move |_, msg| {
             if deserialize_no_log::<Forwarded>(&msg).is_ok() {
                 log::info!("Broadcasting Forwarded");
             } else if let Ok(stop) = deserialize_no_log::<Synchronization<MockProof>>(&msg) {
@@ -863,7 +858,7 @@ mod tests {
                     log::info!("Broadcasting Stop");
                     assert_eq!(regency, 1, "Regency number mismatch");
                     assert_eq!(requests.len(), 1, "Requests count mismatch");
-                    assert_eq!(requests.iter().last().unwrap().1.data().client(), CLIENT_ID);
+                    assert_eq!(requests.iter().last().unwrap().1.data().client(), &client_id);
                 } else {
                     panic!("Wrong variant")
                 }
@@ -877,7 +872,7 @@ mod tests {
             fixture.replica.listen().await;
         });
 
-        let request = Request::mock(CLIENT_ID, 1);
+        let request = Request::mock(client_id, 1);
         let request = Signed::with_signer(request, &fixture.client_signer).unwrap();
         client_to_replica.send(serialize_message(request, fixture.client_addr)).await.unwrap();
         assert_task_does_not_panic(task, ASSERT_WAIT).await;
@@ -899,14 +894,14 @@ mod tests {
         fixture.replica.state.expect_is_command_valid().return_const(true);
         fixture.replica.consensus.expect_propose().return_once(move |_, batch, _| {
             let request_id = batch[0];
-            assert_eq!(request_id, *Request::mock(CLIENT_ID, 1).id());
+            assert_eq!(request_id, *Request::mock(fixture.client_id, 1).id());
         });
 
         let task = tokio::spawn(async move {
             fixture.replica.listen().await;
         });
 
-        let req = Request::mock(CLIENT_ID, 1);
+        let req = Request::mock(fixture.client_id, 1);
         let req = Signed::with_signer(req, &fixture.client_signer).unwrap();
         let forwarded = Forwarded(vec![req]);
         let source = fixture.replica_infos[1].0;
@@ -937,7 +932,7 @@ mod tests {
             fixture.replica.listen().await;
         });
 
-        let request = Request::mock(CLIENT_ID, 1);
+        let request = Request::mock(fixture.client_id, 1);
         let request = Signed::with_signer(request, &fixture.client_signer).unwrap();
         client_to_replica.send(serialize_message(request, fixture.client_addr)).await.unwrap();
         assert_task_does_not_panic(task, assert_wait).await;
@@ -967,7 +962,7 @@ mod tests {
             fixture.replica.listen().await;
         });
 
-        let request = Request::mock(CLIENT_ID, 1);
+        let request = Request::mock(fixture.client_id, 1);
         let request = Signed::with_signer(request, &fixture.client_signer).unwrap();
         client_to_replica.send(serialize_message(request, fixture.client_addr)).await.unwrap();
         assert_task_does_not_panic(task, DEFAULT_ASSERT_WAIT).await;
@@ -984,12 +979,13 @@ mod tests {
         let mut fixture =
             Fixture::new(REPLICA_ID_COUNT, config, public_key).with_default_consensus();
 
+        let client_id = fixture.client_id;
         let (client_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
         fixture.replica.receiver.expect_rx().return_var(rx);
         fixture.replica.state.expect_is_command_valid().return_const(true);
-        fixture.replica.consensus.expect_propose().return_once(|instance, batch, _| {
+        fixture.replica.consensus.expect_propose().return_once(move |instance, batch, _| {
             assert!(!batch.is_empty());
-            assert_eq!(batch[0], *Request::mock(CLIENT_ID, 1).id());
+            assert_eq!(batch[0], *Request::mock(client_id, 1).id());
             assert_eq!(instance, 1);
         });
 
@@ -997,7 +993,7 @@ mod tests {
             fixture.replica.listen().await;
         });
 
-        let request = Request::mock(CLIENT_ID, 1);
+        let request = Request::mock(client_id, 1);
         let request = Signed::with_signer(request, &fixture.client_signer).unwrap();
         client_to_replica.send(serialize_message(request, fixture.client_addr)).await.unwrap();
         assert_task_does_not_panic(task, ASSERT_WAIT).await;
@@ -1011,7 +1007,7 @@ mod tests {
             Fixture::new(REPLICA_ID_COUNT, config, public_key).with_default_consensus();
 
         let first_seq = 2;
-        let first_req = Request::mock(CLIENT_ID, first_seq);
+        let first_req = Request::mock(fixture.client_id, first_seq);
 
         let (client_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
         fixture.replica.receiver.expect_rx().return_var(rx);
@@ -1032,7 +1028,7 @@ mod tests {
         client_to_replica.send(serialize_message(first_req, fixture.client_addr)).await.unwrap();
 
         let wrong_seq = 10;
-        let second_req = Request::mock(CLIENT_ID, wrong_seq);
+        let second_req = Request::mock(fixture.client_id, wrong_seq);
         let second_req = Signed::with_signer(second_req, &fixture.client_signer).unwrap();
         client_to_replica.send(serialize_message(second_req, fixture.client_addr)).await.unwrap();
         assert_task_does_not_panic(task, DEFAULT_ASSERT_WAIT).await;
@@ -1065,6 +1061,7 @@ mod tests {
         replica_signers: Vec<PrivateKey>,
         client_addr: SocketAddr,
         client_signer: PrivateKey,
+        client_id: PublicKey,
     }
 
     impl Fixture {
@@ -1082,7 +1079,8 @@ mod tests {
             let client_keys = generate_private_public_keys(&client_keypair).remove(0);
 
             let trusted_replicas = Trusted::new(replica_infos.clone());
-            let client_info = vec![(CLIENT_ADDR, client_keys.1)];
+            let client_addr: SocketAddr = "127.0.0.1:6000".parse().unwrap();
+            let client_info = vec![(client_addr, client_keys.1)];
             config.replicas = trusted_replicas;
             config.clients = Trusted::new(client_info);
 
@@ -1095,8 +1093,9 @@ mod tests {
                 ),
                 replica_infos,
                 replica_signers: keys.into_iter().map(|k| k.0).collect(),
-                client_addr: CLIENT_ADDR,
+                client_addr,
                 client_signer: client_keys.0,
+                client_id: client_keys.1,
             }
         }
 

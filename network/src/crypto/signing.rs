@@ -171,6 +171,11 @@ impl PrivateKey {
     pub fn from_pkcs8_pem(pem: &str) -> Result<Self, Box<dyn Error + Send + Sync>> {
         Ok(PrivateKey(ed25519_dalek::SigningKey::from_pkcs8_pem(pem)?))
     }
+
+    /// Returns the public key corresponding to this private key.
+    pub fn public_key(&self) -> PublicKey {
+        PublicKey(self.0.verifying_key())
+    }
 }
 
 impl Signature {

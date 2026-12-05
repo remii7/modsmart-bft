@@ -5,14 +5,14 @@ use std::{
 
 use itertools::Itertools;
 use network::{
-    crypto::signing::{Signable, Signed, Verifier},
+    crypto::signing::{PublicKey, Signable, Signed, Verifier},
     trust::Trusted,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_wrapper::serialize;
 
 use crate::{
-    common::{ConsensusInstance, NodeId, Sequence},
+    common::{ConsensusInstance, Sequence},
     replica::vpconsensus::{Decision, DecisionProof},
     request::{Request, RequestId},
     state::State,
@@ -26,13 +26,13 @@ pub type RequestsById = HashMap<RequestId, Signed<Request>>;
 #[derive(Default)]
 pub struct RequestLog {
     to_order: RequestsById,
-    last_sequence: HashMap<NodeId, Sequence>,
+    last_sequence: HashMap<PublicKey, Sequence>,
 }
 
 /// Contains signed requests to be applied via [`RequestLog::apply_update`].
 pub struct BatchUpdate {
     delta: Vec<Signed<Request>>,
-    last_seq: HashMap<NodeId, Sequence>,
+    last_seq: HashMap<PublicKey, Sequence>,
 }
 
 impl RequestLog {
@@ -50,8 +50,8 @@ impl RequestLog {
     /// Returns the last sequence number used by the given client, or 0 if that client has not sent
     /// any requests yet.
     #[must_use]
-    pub fn last_sequence(&self, client: NodeId) -> Sequence {
-        *self.last_sequence.get(&client).unwrap_or(&0)
+    pub fn last_sequence(&self, client: &PublicKey) -> Sequence {
+        *self.last_sequence.get(client).unwrap_or(&0)
     }
 
     /// Clones and returns a list of signed requests given their ids. Unknown ids are ignored.
@@ -63,9 +63,9 @@ impl RequestLog {
     fn validate_signature(
         &self, request: &Signed<Request>, trusted_clients: &Trusted,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let client = request.data().client();
-        let Some(client_pub_key) = trusted_clients.public_key_by_id(client) else {
-            return Err(format!("Unknown client (c{client})").into());
+        let client_pub_key = request.data().client();
+        if !trusted_clients.is_trusted(client_pub_key) {
+            return Err(format!("Unknown client: {client_pub_key}").into());
         };
         if let Err(e) = client_pub_key.verify(request.data(), request.signature()) {
             return Err(format!("Invalid proof for request {}: {e}", request.data()).into());
@@ -87,11 +87,11 @@ impl RequestLog {
     }
 
     fn validate_sequence(
-        &self, request: &Signed<Request>, last_seq: &HashMap<NodeId, Sequence>,
+        &self, request: &Signed<Request>, last_seq: &HashMap<PublicKey, Sequence>,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let client = request.data().client();
         let seq = request.data().sequence();
-        let last_client_seq = last_seq.get(&client).copied().unwrap_or(0);
+        let last_client_seq = last_seq.get(client).copied().unwrap_or(0);
         let expected = last_client_seq + 1;
         if !(last_client_seq == 0 || seq == expected) {
             return Err(format!(
@@ -125,7 +125,7 @@ impl RequestLog {
         self.validate_signature(&request, trusted_clients)?;
         self.validate_command(&request, state)?;
         self.validate_sequence(&request, &self.last_sequence)?;
-        self.last_sequence.insert(request.data().client(), request.data().sequence());
+        self.last_sequence.insert(*request.data().client(), request.data().sequence());
         let id = *request.data().id();
         self.to_order.insert(id, request);
         Ok(())
@@ -155,7 +155,7 @@ impl RequestLog {
             self.validate_command(request, state)?;
             self.validate_sequence(request, &temp_last_sequence)?;
             delta.push(request.clone());
-            temp_last_sequence.insert(request.data().client(), request.data().sequence());
+            temp_last_sequence.insert(*request.data().client(), request.data().sequence());
         }
         Ok(BatchUpdate { delta, last_seq: temp_last_sequence })
     }
@@ -182,9 +182,9 @@ impl RequestLog {
 
     /// Updates the sequence number for the given client if the given value is higher than the last
     /// known one.
-    pub(crate) fn try_update_last_sequence(&mut self, client: NodeId, seq: Sequence) {
+    pub(crate) fn try_update_last_sequence(&mut self, client: &PublicKey, seq: Sequence) {
         if seq > self.last_sequence(client) {
-            self.last_sequence.insert(client, seq);
+            self.last_sequence.insert(*client, seq);
         }
     }
 }

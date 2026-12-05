@@ -38,7 +38,6 @@ impl KVClient {
         let peer = TcpPeer::new(bind_addr, Arc::new(auth)).expect("Failed to create peer");
 
         let client_config = ClientConfig::builder()
-            .id(id)
             .private_key(params.private_key)
             .trusted_replicas(params.trusted_replicas)
             .build()
