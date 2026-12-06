@@ -132,6 +132,11 @@ where
     /// as this replica's public key in the replica trusted set. This key will be used to sign
     /// specific messages for which the "external validity" property described in the paper needs
     /// to hold.
+    ///
+    /// # Panics
+    ///
+    /// Will panic if the private key in the given `ReplicaConfig` does not have a corresponding
+    /// public key in the trusted replica set.
     pub fn new(consensus: C, config: ReplicaConfig, state: S, peer: (PS, PR)) -> Self {
         let id = config.replicas.id_by_public_key(&config.private_key.public_key()).expect(
             "This replica's private key has no corresponding public key in the given trusted set",
@@ -471,7 +476,7 @@ mod tests {
             message::Forwarded,
             vpconsensus::{Decision, MockVPConsensus, test::MockProof},
         },
-        request::{Reply, Request},
+        request::{Reply, Request, RequestId},
         state::MockState,
         tests::common::{MockFair, MockReceiver, MockSender, assert_task_does_not_panic},
     };
@@ -787,7 +792,7 @@ mod tests {
         const ASSERT_WAIT: Duration = Duration::from_millis(100);
         let fixture = Fixture::new(REPLICA_ID_COUNT);
         let config = fixture.base_config(0).request_timeout(REQUEST_TIMEOUT).build().unwrap();
-        let mut replica = fixture.create_replica_with_config(config);
+        let mut replica = Fixture::create_replica_with_config(config);
         set_default_consensus_expectations(&mut replica);
 
         let client_id = fixture.client_id;
@@ -825,7 +830,7 @@ mod tests {
         const ASSERT_WAIT: Duration = Duration::from_millis(50);
         let fixture = Fixture::new(REPLICA_ID_COUNT);
         let config = fixture.base_config(0).request_timeout(REQUEST_TIMEOUT).build().unwrap();
-        let mut replica = fixture.create_replica_with_config(config);
+        let mut replica = Fixture::create_replica_with_config(config);
         set_default_consensus_expectations(&mut replica);
 
         let client_id = fixture.client_id;
@@ -878,7 +883,7 @@ mod tests {
             .fairness_predicate(Box::new(MockFair { max_per_batch: 0 }))
             .build()
             .unwrap();
-        let mut replica = fixture.create_replica_with_config(config);
+        let mut replica = Fixture::create_replica_with_config(config);
         set_default_consensus_expectations(&mut replica);
 
         replica.state.expect_is_command_valid().return_const(true);
@@ -900,13 +905,13 @@ mod tests {
         const ASSERT_WAIT: Duration = Duration::from_millis(250);
         let fixture = Fixture::new(REPLICA_ID_COUNT);
         let config = fixture.base_config(0).request_timeout(REQUEST_TIMEOUT).build().unwrap();
-        let mut replica = fixture.create_replica_with_config(config);
+        let mut replica = Fixture::create_replica_with_config(config);
         set_default_consensus_expectations(&mut replica);
 
         replica.state.expect_is_command_valid().return_const(true);
         let client_id = fixture.client_id;
         replica.consensus.expect_propose().return_once(move |instance, batch, _| {
-            assert!(!batch.is_empty());
+            assert_ne!(batch, [] as [RequestId; 0]);
             assert_eq!(batch[0], *Request::mock(client_id, 1).id());
             assert_eq!(instance, 1);
         });
@@ -1004,11 +1009,11 @@ mod tests {
             &self, id: NodeId,
         ) -> Replica<MockState, MockSender, MockReceiver, MockVPConsensus> {
             let config = self.base_config(id).build().unwrap();
-            self.create_replica_with_config(config)
+            Self::create_replica_with_config(config)
         }
 
         fn create_replica_with_config(
-            &self, config: ReplicaConfig,
+            config: ReplicaConfig,
         ) -> Replica<MockState, MockSender, MockReceiver, MockVPConsensus> {
             Replica::new(
                 MockVPConsensus::new(),

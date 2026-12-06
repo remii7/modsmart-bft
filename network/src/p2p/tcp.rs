@@ -295,7 +295,7 @@ mod tests {
     };
 
     const TEST_STRING: &str = "test";
-    const MOCK_SOURCE: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 4000);
+    const MOCK_SOURCE: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4000);
 
     #[tokio::test]
     async fn constructor_fails_if_socket_cannot_be_bound_to_given_address() {

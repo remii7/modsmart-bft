@@ -871,11 +871,8 @@ mod tests {
 
         let mut map = HashMap::default();
         let quorum = commit_quorum(fixture.config.replicas.len());
-        for id in 0..quorum {
-            map.insert(
-                id as NodeId,
-                Signed::with_signer(digest, &fixture.replica_signers[id]).unwrap(),
-            );
+        for (id, signer) in fixture.replica_signers.iter().take(quorum).enumerate() {
+            map.insert(id, Signed::with_signer(digest, signer).unwrap());
         }
         map.remove(&0);
         map.insert(
@@ -897,11 +894,9 @@ mod tests {
         let wrong_digest = empty_digest(instance + 1);
 
         let mut map = HashMap::default();
-        for id in 0..commit_quorum(fixture.config.replicas.len()) {
-            map.insert(
-                id as NodeId,
-                Signed::with_signer(wrong_digest, &fixture.replica_signers[id]).unwrap(),
-            );
+        let quorum = commit_quorum(fixture.config.replicas.len());
+        for (id, signer) in fixture.replica_signers.iter().take(quorum).enumerate() {
+            map.insert(id, Signed::with_signer(wrong_digest, signer).unwrap());
         }
 
         let manager = ConsensusManager::new();
@@ -919,11 +914,9 @@ mod tests {
         let decision = Decision::new(batch, instance);
 
         let mut map = HashMap::default();
-        for id in 0..commit_quorum(fixture.config.replicas.len()) {
-            map.insert(
-                id as NodeId,
-                Signed::with_signer(digest, &fixture.replica_signers[id]).unwrap(),
-            );
+        let quorum = commit_quorum(fixture.config.replicas.len());
+        for (id, signer) in fixture.replica_signers.iter().take(quorum).enumerate() {
+            map.insert(id, Signed::with_signer(digest, signer).unwrap());
         }
 
         let manager = ConsensusManager::new();

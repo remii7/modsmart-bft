@@ -36,7 +36,7 @@ async fn total_order_is_satisfied_across_all_replicas() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     tokio::task::yield_now().await;
 
-    let ops = (0..REQUEST_COUNT as i64).map(|i| Op::Nop(i));
+    let ops = (0..i64::try_from(REQUEST_COUNT).unwrap()).map(Op::Nop);
     for op in ops.clone() {
         let cmd = serialize(&op).unwrap();
         fixture.client.invoke(cmd).expect("Invoke failed");

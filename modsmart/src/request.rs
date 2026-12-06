@@ -84,6 +84,7 @@ impl Request {
 
     /// Creates a mock request with an empty command.
     #[cfg(test)]
+    #[must_use]
     pub fn mock(client: PublicKey, sequence: Sequence) -> Self {
         Self::new(client, sequence, vec![])
     }

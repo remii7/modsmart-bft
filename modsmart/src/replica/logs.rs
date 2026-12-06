@@ -61,12 +61,12 @@ impl RequestLog {
     }
 
     fn validate_signature(
-        &self, request: &Signed<Request>, trusted_clients: &Trusted,
+        request: &Signed<Request>, trusted_clients: &Trusted,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let client_pub_key = request.data().client();
         if !trusted_clients.is_trusted(client_pub_key) {
             return Err(format!("Unknown client: {client_pub_key}").into());
-        };
+        }
         if let Err(e) = client_pub_key.verify(request.data(), request.signature()) {
             return Err(format!("Invalid proof for request {}: {e}", request.data()).into());
         }
@@ -77,7 +77,7 @@ impl RequestLog {
     }
 
     fn validate_command(
-        &self, request: &Signed<Request>, state: &dyn State,
+        request: &Signed<Request>, state: &dyn State,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         if !state.is_command_valid(request.data().command()) {
             let e = format!("Request {} carries an invalid command", request.data());
@@ -87,7 +87,7 @@ impl RequestLog {
     }
 
     fn validate_sequence(
-        &self, request: &Signed<Request>, last_seq: &HashMap<PublicKey, Sequence>,
+        request: &Signed<Request>, last_seq: &HashMap<PublicKey, Sequence>,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let client = request.data().client();
         let seq = request.data().sequence();
@@ -122,9 +122,9 @@ impl RequestLog {
         if self.is_already_validated(request.data().id()) {
             return Err(format!("Request {} already present", request.data()).into());
         }
-        self.validate_signature(&request, trusted_clients)?;
-        self.validate_command(&request, state)?;
-        self.validate_sequence(&request, &self.last_sequence)?;
+        Self::validate_signature(&request, trusted_clients)?;
+        Self::validate_command(&request, state)?;
+        Self::validate_sequence(&request, &self.last_sequence)?;
         self.last_sequence.insert(*request.data().client(), request.data().sequence());
         let id = *request.data().id();
         self.to_order.insert(id, request);
@@ -151,9 +151,9 @@ impl RequestLog {
             if self.is_already_validated(request.data().id()) {
                 continue;
             }
-            self.validate_signature(request, trusted_clients)?;
-            self.validate_command(request, state)?;
-            self.validate_sequence(request, &temp_last_sequence)?;
+            Self::validate_signature(request, trusted_clients)?;
+            Self::validate_command(request, state)?;
+            Self::validate_sequence(request, &temp_last_sequence)?;
             delta.push(request.clone());
             temp_last_sequence.insert(*request.data().client(), request.data().sequence());
         }

@@ -155,6 +155,7 @@ impl PublicKey {
         Ok(PublicKey(PubKeyInner::from_bytes(bytes)?))
     }
 
+    #[must_use]
     pub fn as_bytes(&self) -> &[u8; Self::LENGTH] {
         self.0.as_bytes()
     }
@@ -171,6 +172,7 @@ impl PrivateKey {
     }
 
     /// Returns the public key corresponding to this private key.
+    #[must_use]
     pub fn public_key(&self) -> PublicKey {
         PublicKey(self.0.verifying_key())
     }
@@ -181,10 +183,12 @@ impl Signature {
     pub const LENGTH: usize = SignatureInner::BYTE_SIZE;
 
     /// Creates a `Signature` from the given byte sequence.
+    #[must_use]
     pub fn from_bytes(bytes: &[u8; Self::LENGTH]) -> Self {
         Signature(SignatureInner::from_bytes(bytes))
     }
 
+    #[must_use]
     pub fn to_bytes(&self) -> [u8; Self::LENGTH] {
         self.0.to_bytes()
     }
