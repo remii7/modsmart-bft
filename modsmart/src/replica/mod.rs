@@ -160,7 +160,7 @@ where
     /// Listens to incoming messages from clients and other replicas.
     /// It is meant to run as an async task via [`tokio::spawn`].
     pub async fn listen(&mut self) {
-        log::info!("Now listening");
+        log::info!("r{}: now listening", self.regency.my_id());
 
         let bufsize = self.config.timeout_buffer_size;
         let mut first_timeouts = Vec::with_capacity(bufsize);

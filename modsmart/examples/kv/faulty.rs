@@ -83,7 +83,7 @@ where
     }
 
     pub async fn listen(&mut self) {
-        log::info!("Now listening");
+        log::info!("r{}: now listening", self.id);
 
         let mut timer = interval(MESSAGE_FREQUENCY);
         timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
