@@ -1,13 +1,13 @@
 use std::error::Error;
 
 use crate::{
-    common::{ConsensusInstance, NodeId, RegencyNumber},
+    common::{ConsensusInstance, RegencyNumber},
     consensus::{CommitProof, digest::BatchDigest},
     replica::{context::ReplicaContext, logs::BatchUpdate, vpconsensus::ProtocolMessage},
     request::Request,
     signing::Signed,
 };
-use network::crypto::signing::Verifier;
+use network::{crypto::signing::Verifier, trust::NodeId};
 use serde::{Deserialize, Serialize};
 
 /// Represents a message from the consensus sub-protocol.

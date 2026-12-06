@@ -2,11 +2,10 @@ use std::{error::Error, fmt::Display, time::Duration};
 
 use network::{crypto::signing::PrivateKey, trust::Trusted};
 
-use crate::{common::NodeId, replica::fair::Fair};
+use crate::replica::fair::Fair;
 
 /// Contains data such as ID, private key and fairness predicate implementation.
 pub struct ReplicaConfig {
-    pub id: NodeId,
     pub private_key: PrivateKey,
     pub replicas: Trusted,
     pub clients: Trusted,
@@ -18,7 +17,6 @@ pub struct ReplicaConfig {
 /// Builder for [`ReplicaConfig`].
 #[derive(Default)]
 pub struct ReplicaConfigBuilder {
-    id: Option<NodeId>,
     private_key: Option<PrivateKey>,
     replicas: Option<Trusted>,
     clients: Option<Trusted>,
@@ -29,7 +27,6 @@ pub struct ReplicaConfigBuilder {
 
 #[derive(Debug)]
 pub enum ReplicaConfigError {
-    IdMissing,
     PrivateKeyMissing,
     PredicateMissing,
     ReplicasMissing,
@@ -47,7 +44,7 @@ impl ReplicaConfig {
 impl ReplicaConfigBuilder {
     /// Creates a new [`ReplicaConfigBuilder`] for constructing [`ReplicaConfig`] values.
     ///
-    /// Id, private key, trusted replicas and clients, and fairness predicate must be provided
+    /// Private key, trusted replicas and clients, and fairness predicate must be provided
     /// manually.
     /// Default values:
     /// - `request_timeout` (500 ms)
@@ -58,7 +55,6 @@ impl ReplicaConfigBuilder {
         const TIMEOUT_BUFFER_SIZE: usize = 256;
 
         Self {
-            id: None,
             private_key: None,
             clients: None,
             replicas: None,
@@ -66,13 +62,6 @@ impl ReplicaConfigBuilder {
             timeout_buffer_size: TIMEOUT_BUFFER_SIZE,
             fairness_predicate: None,
         }
-    }
-
-    /// Sets the replica ID.
-    #[must_use]
-    pub fn id(mut self, id: NodeId) -> ReplicaConfigBuilder {
-        self.id = Some(id);
-        self
     }
 
     /// Sets the private key.
@@ -123,9 +112,6 @@ impl ReplicaConfigBuilder {
     ///
     /// This function will return an error if any of the mandatory parameters are missing.
     pub fn build(self) -> Result<ReplicaConfig, ReplicaConfigError> {
-        let Some(id) = self.id else {
-            return Err(ReplicaConfigError::IdMissing);
-        };
         let Some(private_key) = self.private_key else {
             return Err(ReplicaConfigError::PrivateKeyMissing);
         };
@@ -139,7 +125,6 @@ impl ReplicaConfigBuilder {
             return Err(ReplicaConfigError::PredicateMissing);
         };
         Ok(ReplicaConfig {
-            id,
             private_key,
             replicas: trusted_replicas,
             clients: trusted_clients,
@@ -154,7 +139,6 @@ impl Error for ReplicaConfigError {}
 impl Display for ReplicaConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ReplicaConfigError::IdMissing => write!(f, "Replica ID not set"),
             ReplicaConfigError::PrivateKeyMissing => write!(f, "Private key not set"),
             ReplicaConfigError::ReplicasMissing => write!(f, "Trusted replicas not set"),
             ReplicaConfigError::ClientsMissing => write!(f, "Trusted clients not set"),

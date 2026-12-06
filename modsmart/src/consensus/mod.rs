@@ -21,7 +21,7 @@ use std::error::Error;
 
 use crate::{
     buffer::{MessageBuffer, WithId},
-    common::{ConsensusInstance, NodeId},
+    common::ConsensusInstance,
     consensus::{
         digest::BatchDigest,
         message::{ConsensusMessage, ConsensusMessageKind},
@@ -35,6 +35,7 @@ use crate::{
     trust::Trusted,
 };
 use bytes::Bytes;
+use network::trust::NodeId;
 use serde_wrapper::serialize;
 
 use serde::{Deserialize, Serialize};
@@ -274,6 +275,7 @@ impl BafometConsensus {
         }
 
         if ctx.regency.my_id() == ctx.regency.leader_id() {
+            log::info!("Proposing batch of {} request(s)", self.batch.len());
             let message = ConsensusMessage::new(
                 self.instance,
                 ctx.regency.current(),
@@ -473,7 +475,7 @@ impl WithId for ConsensusMessage {
 #[cfg(test)]
 mod tests {
     use crate::{
-        common::{ConsensusInstance, NodeId, Sequence},
+        common::{ConsensusInstance, Sequence},
         consensus::{
             BafometConsensus, CommitProof, ConsensusManager, ConsensusStatus, ProtoPhase,
             commit_quorum,
@@ -495,13 +497,14 @@ mod tests {
         tests::common::MockFair,
     };
     use bytes::Bytes;
+    use itertools::Itertools;
     use mockall::mock;
     use network::{
         crypto::{
             keygen::{derive_private_public_keys, empty_signature, generate_key_pair},
             signing::PublicKey,
         },
-        trust::Trusted,
+        trust::{NodeId, Trusted},
     };
     use rcgen::KeyPair;
     use std::{collections::HashMap, net::SocketAddr};
@@ -1012,13 +1015,20 @@ mod tests {
             let client_pairs: Vec<_> = vec![generate_key_pair()];
             let clients = create_trusted(client_addrs, &client_pairs);
 
-            let replica_signers: Vec<_> =
-                replica_pairs.iter().map(derive_private_public_keys).map(|p| p.0).collect();
-            let client_signers =
-                client_pairs.iter().map(derive_private_public_keys).map(|p| p.0).collect();
+            let replica_signers: Vec<_> = replica_pairs
+                .iter()
+                .map(derive_private_public_keys)
+                .sorted_by_key(|p| p.1)
+                .map(|p| p.0)
+                .collect();
+            let client_signers = client_pairs
+                .iter()
+                .map(derive_private_public_keys)
+                .sorted_by_key(|p| p.1)
+                .map(|p| p.0)
+                .collect();
 
             let config = ReplicaConfig::builder()
-                .id(id)
                 .private_key(replica_signers[id].clone())
                 .trusted_clients(clients)
                 .trusted_replicas(replicas)

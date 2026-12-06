@@ -26,15 +26,11 @@ pub struct KVClient {
 
 impl KVClient {
     #[must_use]
-    pub fn new(params: SetupParams, id: usize) -> Self {
-        assert!(id < params.trusted_clients.len());
-
-        let auth = StandardAuth::new(
-            params.private_key.clone(),
-            *params.trusted_clients.public_key_by_id(id).unwrap(),
-            vec![params.trusted_replicas.clone()],
-        );
-        let bind_addr = params.trusted_clients.addr_by_id(id).unwrap();
+    pub fn new(params: SetupParams) -> Self {
+        let auth =
+            StandardAuth::new(params.private_key.clone(), vec![params.trusted_replicas.clone()]);
+        let public_key = params.private_key.public_key();
+        let bind_addr = params.trusted_clients.addr_by_public_key(&public_key).unwrap();
         let peer = TcpPeer::new(bind_addr, Arc::new(auth)).expect("Failed to create peer");
 
         let client_config = ClientConfig::builder()

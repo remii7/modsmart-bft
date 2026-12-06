@@ -3,6 +3,7 @@ mod client_replica_peer;
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
+use itertools::Itertools;
 use network::{
     crypto::{
         keygen::{derive_private_public_keys, generate_key_pair},
@@ -12,12 +13,11 @@ use network::{
         auth_impl::StandardAuth,
         tcp::{TcpPeer, TcpReceiver, TcpSender},
     },
-    trust::Trusted,
+    trust::{NodeId, Trusted},
 };
 
 use crate::{
     client::{Client, config::ClientConfig},
-    common::NodeId,
     replica::{
         Replica,
         config::{ReplicaConfig, ReplicaConfigBuilder},
@@ -55,7 +55,8 @@ impl Fixture {
             .map(|_| generate_key_pair())
             .map(|p| derive_private_public_keys(&p))
             .collect();
-        let replica_signers: Vec<_> = replica_keys.iter().map(|k| k.0.clone()).collect();
+        let replica_signers: Vec<_> =
+            replica_keys.iter().sorted_by_key(|k| k.1).map(|k| k.0.clone()).collect();
         let replica_info: Vec<_> =
             replica_addresses.iter().copied().zip(replica_keys.iter().map(|k| k.1)).collect();
         let trusted_replicas = Trusted::new(replica_info);
@@ -64,8 +65,7 @@ impl Fixture {
         let client_keys = derive_private_public_keys(&client_pair);
         let client_address: SocketAddr = format!("127.0.0.1:{CLIENT_PORT}").parse().unwrap();
 
-        let auth =
-            StandardAuth::new(client_keys.0.clone(), client_keys.1, vec![trusted_replicas.clone()]);
+        let auth = StandardAuth::new(client_keys.0.clone(), vec![trusted_replicas.clone()]);
         let peer = TcpPeer::new(client_address, Arc::new(auth)).unwrap();
 
         let client_config = ClientConfig::builder()
@@ -91,12 +91,11 @@ impl Fixture {
         let id = self.get_next_id();
         let auth = StandardAuth::new(
             self.replica_signers[id].clone(),
-            self.replica_signers[id].public_key(),
             vec![self.trusted_replicas.clone(), self.trusted_client.clone()],
         );
         let addr = self.trusted_replicas.addr_by_id(id).unwrap();
         let peer = TcpPeer::new(addr, Arc::new(auth)).unwrap();
-        let config = config.id(id).private_key(self.replica_signers[id].clone()).build().unwrap();
+        let config = config.private_key(self.replica_signers[id].clone()).build().unwrap();
 
         Replica::new(consensus, config, state, peer.into())
     }

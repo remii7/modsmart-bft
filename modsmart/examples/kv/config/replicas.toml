@@ -1,23 +1,19 @@
-# 0
 [[list]]
 address = "192.0.2.10"
 port = 5000
-hostname = "localhost"
+public_key = "r0"
 
-# 1
 [[list]]
 address = "192.0.2.11"
 port = 5000
-hostname = "localhost"
+public_key = "r1"
 
-# 2
 [[list]]
 address = "192.0.2.12"
 port = 5000
-hostname = "localhost"
+public_key = "r2"
 
-# 3
 [[list]]
 address = "192.0.2.13"
 port = 5000
-hostname = "localhost"
+public_key = "r3"

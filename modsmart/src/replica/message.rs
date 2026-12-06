@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 
-use network::crypto::signing::Signed;
+use network::{crypto::signing::Signed, trust::NodeId};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
-    common::{NodeId, RegencyNumber},
+    common::RegencyNumber,
     replica::{
         logs::{DecisionLog, RequestsById},
         vpconsensus::DecisionProof,

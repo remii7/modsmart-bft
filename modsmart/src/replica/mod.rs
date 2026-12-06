@@ -19,17 +19,17 @@ pub mod message;
 #[cfg(not(feature = "internals"))]
 mod message;
 
-use std::mem;
+use std::{mem, net::SocketAddr};
 
 use bytes::Bytes;
 use network::{
     crypto::signing::{Signed, Verifier},
     p2p::peer::{PeerReceiver, PeerSender},
+    trust::NodeId,
 };
 use serde_wrapper::{deserialize_no_log, serialize};
 
 use crate::{
-    common::{NodeAddr, NodeId},
     replica::{
         config::ReplicaConfig,
         context::ReplicaContext,
@@ -103,6 +103,7 @@ where
     PR: PeerReceiver,
     C: VPConsensus,
 {
+    id: NodeId,
     consensus: C,
     config: ReplicaConfig,
     state: S,
@@ -132,10 +133,14 @@ where
     /// specific messages for which the "external validity" property described in the paper needs
     /// to hold.
     pub fn new(consensus: C, config: ReplicaConfig, state: S, peer: (PS, PR)) -> Self {
-        let regency = Regency::new(config.id, config.replicas.addresses().len());
+        let id = config.replicas.id_by_public_key(&config.private_key.public_key()).expect(
+            "This replica's private key has no corresponding public key in the given trusted set",
+        );
+        let regency = Regency::new(id, config.replicas.addresses().len());
         let timer = TimeoutManager::new(config.timeout_buffer_size, config.request_timeout);
         let (sender, receiver) = peer;
         Self {
+            id,
             consensus,
             config,
             state,
@@ -195,7 +200,7 @@ where
     /// Implementation of `RequestReceived` from algorithm 2, line 20.
     fn handle_request(&mut self, request: Signed<Request>) {
         let request_id = *request.data().id();
-        let request_display = format!("{}", request.data());
+        let request_display = request.data().to_string();
         if let Err(e) = self.requests.try_add(request, &self.config.clients, &self.state) {
             log::debug!("{e}");
             return;
@@ -221,7 +226,6 @@ where
             log::error!("Selected an empty batch while there are still pending requests");
             return;
         }
-        log::info!("Proposing batch of {} request(s)", batch.len());
         let instance = self.decision_log.highest_instance() + 1;
         self.consensus.propose(instance, batch, ctx!(self));
     }
@@ -252,7 +256,7 @@ where
                 continue;
             };
             let result = self.state.execute(request.data().command());
-            let reply = Reply::new(self.config.id, sequence, result);
+            let reply = Reply::new(self.id, sequence, result);
             if let Ok(reply) = serialize(&reply) {
                 self.sender.send(client_addr, Bytes::from(reply));
             }
@@ -436,7 +440,7 @@ where
     }
 
     /// Returns the address of the current leader.
-    fn leader_addr(&self) -> NodeAddr {
+    fn leader_addr(&self) -> SocketAddr {
         self.config.replicas.addr_by_id(self.regency.leader_id()).unwrap()
     }
 }
@@ -444,13 +448,14 @@ where
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
+    use itertools::Itertools;
     use network::{
         crypto::{
             keygen::{derive_private_public_keys, generate_key_pair},
             signing::{PrivateKey, PublicKey, Signed},
         },
         p2p::peer::*,
-        trust::Trusted,
+        trust::{NodeId, Trusted},
     };
     use serde::Serialize;
     use serde_wrapper::{deserialize, deserialize_no_log, serialize};
@@ -458,7 +463,7 @@ mod tests {
     use tokio::{sync::mpsc, task::JoinHandle};
 
     use crate::{
-        common::{self, NodeId, RegencyNumber},
+        common::{self, RegencyNumber},
         replica::{
             Replica, Synchronization,
             config::{ReplicaConfig, ReplicaConfigBuilder},
@@ -983,7 +988,8 @@ mod tests {
 
             let replica_infos =
                 Trusted::new(addresses.into_iter().zip(replica_keys.iter().map(|k| k.1)).collect());
-            let replica_signers: Vec<_> = replica_keys.iter().map(|k| k.0.clone()).collect();
+            let replica_signers: Vec<_> =
+                replica_keys.iter().sorted_by_key(|k| k.1).map(|k| k.0.clone()).collect();
 
             Fixture {
                 replica_infos,
@@ -1015,7 +1021,6 @@ mod tests {
         fn base_config(&self, id: NodeId) -> ReplicaConfigBuilder {
             let client_info = vec![(self.client_addr, self.client_signer.public_key())];
             ReplicaConfig::builder()
-                .id(id)
                 .private_key(self.replica_signers[id].clone())
                 .request_timeout(DEFAULT_REQUEST_TIMEOUT)
                 .timeout_buffer_size(DEFAULT_TIMEOUT_BUFFER_SIZE)

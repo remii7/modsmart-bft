@@ -25,19 +25,16 @@ pub struct KVBackend {
 
 impl KVBackend {
     #[must_use]
-    pub fn new(params: SetupParams, id: usize, replica_type: &str) -> Self {
-        assert!(id < params.trusted_replicas.len());
-
+    pub fn new(params: SetupParams, replica_type: &str) -> Self {
         let auth = StandardAuth::new(
             params.private_key.clone(),
-            *params.trusted_replicas.public_key_by_id(id).unwrap(),
             vec![params.trusted_clients.clone(), params.trusted_replicas.clone()],
         );
-        let bind_addr = params.trusted_replicas.addr_by_id(id).unwrap();
+        let public_key = params.private_key.public_key();
+        let bind_addr = params.trusted_replicas.addr_by_public_key(&public_key).unwrap();
         let peer = TcpPeer::new(bind_addr, Arc::new(auth)).expect("Failed to create peer");
 
         let config = ReplicaConfig::builder()
-            .id(id)
             .private_key(params.private_key)
             .trusted_replicas(params.trusted_replicas)
             .trusted_clients(params.trusted_clients)

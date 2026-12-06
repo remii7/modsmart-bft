@@ -1,6 +1,6 @@
 use std::{collections::HashMap, hash::Hash};
 
-use crate::common::NodeId;
+use network::trust::NodeId;
 
 /// Shorthand for messages grouped by replica ID.
 pub(crate) type ByNode<M> = HashMap<NodeId, M>;
@@ -56,9 +56,11 @@ impl<S: Eq + Hash + PartialOrd, M: WithId> MessageBuffer<S, M> {
 
 #[cfg(test)]
 mod tests {
+    use network::trust::NodeId;
+
     use crate::{
         buffer::{MessageBuffer, WithId},
-        common::{NodeId, Sequence},
+        common::Sequence,
     };
 
     #[test]

@@ -1,7 +1,6 @@
 use std::{error::Error, fs, path::Path};
 
 use modsmart::{
-    common::NodeAddr,
     signing::{PrivateKey, PublicKey},
     trust::Trusted,
 };
@@ -22,7 +21,7 @@ struct ConfigVec<T: Serialize + DeserializeOwned> {
 struct ConfigFileUnit {
     address: String,
     port: usize,
-    hostname: String,
+    public_key: String,
 }
 
 pub(crate) struct SetupParams {
@@ -39,26 +38,22 @@ impl IntermediateData {
     fn get(
         config_path: &Path, public_dir: &str, config_file: &str,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
-        let pubkeys = read_all(&config_path.join(public_dir), read_public_key)?;
-
         let units: ConfigVec<ConfigFileUnit> =
             toml::from_str(&fs::read_to_string(config_path.join(config_file))?)?;
-        if units.list.len() != pubkeys.len() {
-            let e = format!(
-                "# of nodes declared in config file {config_file} != # of available certs/keys"
-            );
-            return Err(e.into());
-        }
 
-        let addrs: Vec<NodeAddr> = units
+        let nodes: Vec<_> = units
             .list
             .iter()
-            .map(|r| format!("{}:{}", r.address, r.port).parse().unwrap())
+            .map(|u| {
+                let addr = format!("{}:{}", u.address, u.port).parse().unwrap();
+                let key_file = format!("{}.pem", u.public_key);
+                let key = read_public_key(&config_path.join(public_dir).join(key_file.as_str()))
+                    .expect(format!("Failed to read public key {key_file}").as_str());
+                (addr, key)
+            })
             .collect();
-        let merged = addrs.into_iter().zip(pubkeys.into_iter()).collect();
-        let trusted = Trusted::new(merged);
 
-        Ok(Self { trusted })
+        Ok(Self { trusted: Trusted::new(nodes) })
     }
 }
 
@@ -93,18 +88,4 @@ fn read_private_key(path: &Path) -> Result<PrivateKey, Box<dyn Error + Send + Sy
         }
         _ => Err("Incorrect extension".into()),
     }
-}
-
-fn read_all<T, F>(path: &Path, read: F) -> Result<Vec<T>, Box<dyn Error + Send + Sync>>
-where
-    F: Fn(&Path) -> Result<T, Box<dyn Error + Send + Sync>>,
-{
-    let mut out = Vec::new();
-    for entry in fs::read_dir(path)? {
-        let file_path = entry?.path();
-        if let Ok(res) = read(&file_path) {
-            out.push(res);
-        }
-    }
-    Ok(out)
 }

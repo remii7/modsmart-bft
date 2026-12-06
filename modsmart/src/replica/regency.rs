@@ -1,11 +1,11 @@
 use std::collections::{HashMap, HashSet};
 
-use network::crypto::signing::Signed;
+use network::{crypto::signing::Signed, trust::NodeId};
 use tokio::sync::mpsc;
 
 use crate::{
     buffer::{ByNode, MessageBuffer, WithId},
-    common::{NodeId, RegencyNumber, derive_f},
+    common::{RegencyNumber, derive_f},
     replica::{
         logs::{DecisionLog, RequestsById},
         message::Synchronization,
@@ -389,10 +389,13 @@ impl<P: DecisionProof> WithId for Synchronization<P> {
 mod tests {
     use std::collections::HashMap;
 
-    use network::crypto::{keygen, signing::Signed};
+    use network::{
+        crypto::{keygen, signing::Signed},
+        trust::NodeId,
+    };
 
     use crate::{
-        common::{NodeId, RegencyNumber},
+        common::RegencyNumber,
         replica::{
             logs::{DecisionLog, RequestsById},
             message::Synchronization,

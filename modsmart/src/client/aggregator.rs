@@ -1,12 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
+use network::trust::NodeId;
 use tokio::sync::mpsc;
 
-use crate::{
-    common::{NodeId, Sequence},
-    request::Reply,
-    state::CommandResult,
-};
+use crate::{common::Sequence, request::Reply, state::CommandResult};
 
 /// Keeps track of requests sent by the client and asynchronously gathers f+1 identical replies for
 /// each of them.

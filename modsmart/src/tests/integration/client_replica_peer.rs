@@ -97,7 +97,7 @@ fn setup_correct_replicas_for_echo(correct: usize) -> (Fixture, JoinSet<()>) {
 
 mod fixture {
     use crate::{
-        common::{ConsensusInstance, NodeId},
+        common::ConsensusInstance,
         replica::{
             context::ReplicaContext,
             vpconsensus::{Decision, ProtocolMessage, VPConsensus, test::MockProof},
@@ -108,7 +108,10 @@ mod fixture {
     use std::{error::Error, mem};
 
     use bytes::Bytes;
-    use network::{crypto::signing::Signable, trust::Trusted};
+    use network::{
+        crypto::signing::Signable,
+        trust::{NodeId, Trusted},
+    };
     use serde::{Deserialize, Serialize};
     use serde_wrapper::serialize;
 
@@ -165,7 +168,8 @@ mod fixture {
                 RoleType::Echo => {
                     let decision = Decision::new(ctx.requests.get_by_id(&batch), self.instance);
                     let proto = FakeProtocol((decision, MockProof::Valid));
-                    let own_address = ctx.config.replicas.addr_by_id(ctx.config.id).unwrap();
+                    let pub_key = ctx.config.private_key.public_key();
+                    let own_address = ctx.config.replicas.addr_by_public_key(&pub_key).unwrap();
                     ctx.sender.send(own_address, Bytes::from(serialize(&proto).unwrap()));
                 }
                 RoleType::RegencyChangeFaultyLeader => {
@@ -187,7 +191,8 @@ mod fixture {
                     let ids = mem::take(&mut self.pending);
                     let decision = Decision::new(ctx.requests.get_by_id(&ids), instance);
                     let proto = FakeProtocol((decision, MockProof::Valid));
-                    let own_address = ctx.config.replicas.addr_by_id(ctx.config.id).unwrap();
+                    let pub_key = ctx.config.private_key.public_key();
+                    let own_address = ctx.config.replicas.addr_by_public_key(&pub_key).unwrap();
                     ctx.sender.send(own_address, Bytes::from(serialize(&proto).unwrap()));
                 }
             }

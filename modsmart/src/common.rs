@@ -1,5 +1,4 @@
-pub type NodeId = usize;
-pub type NodeAddr = std::net::SocketAddr;
+use network::trust::NodeId;
 
 pub type ConsensusInstance = u64;
 pub type RegencyNumber = usize;

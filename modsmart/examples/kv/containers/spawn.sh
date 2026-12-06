@@ -23,4 +23,4 @@ docker run --rm -it \
     --name "$NAME" \
     --network "$NETWORK" \
     --ip "${IP}" \
-    modsmart-kv "$ROLE" "$ID" "$CONFIG_PATH" "$PRIVATE_KEY_PATH"
+    modsmart-kv "$ROLE" "$CONFIG_PATH" "$PRIVATE_KEY_PATH"

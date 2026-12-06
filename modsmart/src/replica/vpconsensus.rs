@@ -2,12 +2,12 @@ use std::error::Error;
 
 use network::{
     crypto::signing::{Signable, Signed},
-    trust::Trusted,
+    trust::{NodeId, Trusted},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
-    common::{ConsensusInstance, NodeId},
+    common::ConsensusInstance,
     replica::context::ReplicaContext,
     request::{Request, RequestId},
 };

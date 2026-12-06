@@ -1,5 +1,5 @@
 use modsmart::{
-    common::{self, NodeAddr, NodeId, RegencyNumber},
+    common::{self, RegencyNumber},
     p2p::peer::{Message, PeerReceiver, PeerSender},
     replica::{
         config::ReplicaConfig,
@@ -11,6 +11,7 @@ use modsmart::{
     signing::Signed,
     state::CommandResult,
 };
+use network::trust::NodeId;
 use serde_wrapper::{deserialize_no_log, serialize};
 
 use bytes::{Bytes, BytesMut};
@@ -21,6 +22,7 @@ use rand::{
 };
 use std::{
     collections::{HashMap, VecDeque},
+    net::SocketAddr,
     time::Duration,
 };
 use tokio::time::{MissedTickBehavior, interval};
@@ -47,6 +49,7 @@ where
     PR: PeerReceiver,
     C: VPConsensus,
 {
+    id: NodeId,
     config: ReplicaConfig,
     sender: PS,
     receiver: PR,
@@ -64,8 +67,10 @@ where
     C: VPConsensus,
 {
     pub fn new(config: ReplicaConfig, peer: (PS, PR)) -> Self {
+        let id = config.replicas.id_by_public_key(&config.private_key.public_key()).unwrap();
         let (sender, receiver) = peer;
         Self {
+            id,
             config,
             sender,
             receiver,
@@ -100,7 +105,7 @@ where
         }
 
         let Some(id) = self.config.replicas.id_by_addr(msg.source) else { return };
-        if id == self.config.id {
+        if id == self.id {
             return;
         }
 
@@ -163,9 +168,7 @@ where
                 let Ok(msg) = serialize(&Synchronization::<C::Proof>::StopData(reg, log)) else {
                     return;
                 };
-                if let Some(leader_addr) = self.leader_addr(reg) {
-                    self.sender.send(leader_addr, Bytes::from(msg));
-                }
+                self.sender.send(self.leader_addr(reg), Bytes::from(msg));
             }
             Behavior::ForgeSync => {
                 const RAND_ID_CHANCE: f64 = 0.3;
@@ -177,7 +180,7 @@ where
                     let id = if self.rand.random_bool(RAND_ID_CHANCE) {
                         self.random_id()
                     } else {
-                        self.config.id
+                        self.id
                     };
                     logs.insert(id, forged);
                 }
@@ -197,8 +200,7 @@ where
 
         let client = request.data().client();
         let Some(client_addr) = self.config.clients.addr_by_public_key(client) else { return };
-        let id =
-            if self.rand.random_bool(ALTER_ID_CHANCE) { self.random_id() } else { self.config.id };
+        let id = if self.rand.random_bool(ALTER_ID_CHANCE) { self.random_id() } else { self.id };
         let seq = request.data().sequence();
         let seq = if self.rand.random_bool(ALTER_SEQ_CHANCE) { seq.wrapping_add(1) } else { seq };
 
@@ -297,8 +299,8 @@ where
         self.rand.random_range(..self.replica_count()) as NodeId
     }
 
-    fn leader_addr(&self, reg: RegencyNumber) -> Option<NodeAddr> {
-        self.config.replicas.addr_by_id(common::select_leader(reg, self.replica_count()))
+    fn leader_addr(&self, reg: RegencyNumber) -> SocketAddr {
+        self.config.replicas.addr_by_id(common::select_leader(reg, self.replica_count())).unwrap()
     }
 }
 

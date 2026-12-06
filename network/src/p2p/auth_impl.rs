@@ -31,7 +31,7 @@ impl StandardAuth {
     /// Will panic if any of the trusted sets shares any addresses and/or public keys with the
     /// others.
     #[must_use]
-    pub fn new(private_key: PrivateKey, public_key: PublicKey, trusted: Vec<Trusted>) -> Self {
+    pub fn new(private_key: PrivateKey, trusted: Vec<Trusted>) -> Self {
         let mut seen_addrs = HashSet::new();
         let mut seen_keys = HashSet::new();
 
@@ -43,6 +43,8 @@ impl StandardAuth {
                 assert!(seen_keys.insert(*key), "Key {key} defined multiple times");
             }
         }
+
+        let public_key = private_key.public_key();
 
         Self { private_key, public_key, trusted }
     }
@@ -102,8 +104,6 @@ fn extract_components(data: &Bytes) -> Result<(Bytes, Bytes, PublicKey, Signatur
 
 #[cfg(test)]
 mod tests {
-    use std::net::SocketAddr;
-
     use bytes::{Bytes, BytesMut};
 
     use crate::{
@@ -116,28 +116,19 @@ mod tests {
         trust::Trusted,
     };
 
-    fn ips(addrs: &[&str]) -> Vec<SocketAddr> {
-        addrs.iter().map(|addr| addr.parse().unwrap()).collect()
-    }
-
-    fn keys(n: usize) -> Vec<PublicKey> {
-        (0..n).map(|_| derive_private_public_keys(&generate_key_pair()).1).collect()
-    }
-
     #[test]
     fn constructor_panics_on_duplicate_addresses() {
-        const DUPLICATE: &str = "127.0.0.1:5000";
-        let trusted1 =
-            Trusted::new(ips(&[DUPLICATE, "127.0.0.1:5001"]).into_iter().zip(keys(2)).collect());
-        let trusted2 =
-            Trusted::new(ips(&[DUPLICATE, "127.0.0.1:6001"]).into_iter().zip(keys(2)).collect());
-        let (private_key, public_key) = derive_private_public_keys(&generate_key_pair());
+        const DUPLICATE_ADDR: &str = "127.0.0.1:5000";
+        let keys: Vec<_> =
+            (0..2).map(|_| derive_private_public_keys(&generate_key_pair())).collect();
+        let trusted1 = Trusted::new(vec![(DUPLICATE_ADDR.parse().unwrap(), keys[0].1)]);
+        let trusted2 = Trusted::new(vec![(DUPLICATE_ADDR.parse().unwrap(), keys[1].1)]);
         assert_eq!(
             std::panic::catch_unwind(move || {
-                let _ = StandardAuth::new(private_key, public_key, vec![trusted1, trusted2]);
+                let _ = StandardAuth::new(keys[0].0.clone(), vec![trusted1, trusted2]);
             })
             .err()
-            .and_then(|a| a.downcast_ref::<String>().map(|s| { s.contains(DUPLICATE) })),
+            .and_then(|a| a.downcast_ref::<String>().map(|s| { s.contains(DUPLICATE_ADDR) })),
             Some(true)
         );
     }
@@ -148,27 +139,27 @@ mod tests {
         MCowBQYDK2VwAyEAUqusu8socJVeoXHxV8FLfuTYYGhfBdJ8In+65lkbEvw=\n\
         -----END PUBLIC KEY-----\n\
         ";
-        let key = PublicKey::from_pem(PEM).unwrap();
-        let trusted1 =
-            Trusted::new(ips(&["127.0.0.1:5000"]).into_iter().zip(std::iter::once(key)).collect());
-        let trusted2 =
-            Trusted::new(ips(&["127.0.0.1:6000"]).into_iter().zip(std::iter::once(key)).collect());
-        let (private_key, public_key) = derive_private_public_keys(&generate_key_pair());
+        let public_key = PublicKey::from_pem(PEM).unwrap();
+        let (private_key, _) = derive_private_public_keys(&generate_key_pair());
+        let trusted1 = Trusted::new(vec![("127.0.0.1:5000".parse().unwrap(), public_key)]);
+        let trusted2 = Trusted::new(vec![("127.0.0.1:6000".parse().unwrap(), public_key)]);
         assert_eq!(
             std::panic::catch_unwind(move || {
-                let _ = StandardAuth::new(private_key, public_key, vec![trusted1, trusted2]);
+                let _ = StandardAuth::new(private_key, vec![trusted1, trusted2]);
             })
             .err()
-            .and_then(|a| a.downcast_ref::<String>().map(|s| { s.contains(PEM) })),
+            .and_then(|a| a
+                .downcast_ref::<String>()
+                .map(|s| { s.contains(&public_key.to_string()) })),
             Some(true)
         );
     }
 
     #[test]
     fn is_trusted_returns_true_only_for_addresses_in_the_trusted_sets() {
-        let trusted = Trusted::new(ips(&["127.0.0.1:5000"]).into_iter().zip(keys(1)).collect());
         let (private_key, public_key) = derive_private_public_keys(&generate_key_pair());
-        let auth = StandardAuth::new(private_key, public_key, vec![trusted]);
+        let trusted = Trusted::new(vec![("127.0.0.1:5000".parse().unwrap(), public_key)]);
+        let auth = StandardAuth::new(private_key, vec![trusted]);
         assert!(auth.is_trusted("127.0.0.1:5000".parse().unwrap()));
         assert!(!auth.is_trusted("127.0.0.1:1000".parse().unwrap()));
     }
@@ -176,10 +167,8 @@ mod tests {
     #[test]
     fn sign_message_embeds_a_valid_public_key_and_signature() {
         let (private_key, public_key) = derive_private_public_keys(&generate_key_pair());
-        let trusted = Trusted::new(
-            ips(&["127.0.0.1:5000"]).into_iter().zip(std::iter::once(public_key)).collect(),
-        );
-        let auth = StandardAuth::new(private_key.clone(), public_key, vec![trusted]);
+        let trusted = Trusted::new(vec![("127.0.0.1:5000".parse().unwrap(), public_key)]);
+        let auth = StandardAuth::new(private_key.clone(), vec![trusted]);
 
         let message = Bytes::from_static(b"test");
         let mut to_sign = BytesMut::from(message.clone());
@@ -197,16 +186,12 @@ mod tests {
     fn verification_fails_if_message_was_signed_with_the_wrong_key() {
         let keys: Vec<_> =
             (0..2).map(|_| derive_private_public_keys(&generate_key_pair())).collect();
-        let trusted1 = Trusted::new(
-            ips(&["127.0.0.1:5000"]).into_iter().zip(std::iter::once(keys[0].1)).collect(),
-        );
-        let trusted2 = Trusted::new(
-            ips(&["127.0.0.1:6000"]).into_iter().zip(std::iter::once(keys[1].1)).collect(),
-        );
+        let trusted1 = Trusted::new(vec![("127.0.0.1:5000".parse().unwrap(), keys[0].1)]);
+        let trusted2 = Trusted::new(vec![("127.0.0.1:6000".parse().unwrap(), keys[1].1)]);
 
         let (wrong_private, _) = derive_private_public_keys(&generate_key_pair());
-        let signer = StandardAuth::new(wrong_private, keys[0].1, vec![trusted2]);
-        let verifier = StandardAuth::new(keys[1].0.clone(), keys[1].1, vec![trusted1]);
+        let signer = StandardAuth::new(wrong_private, vec![trusted2]);
+        let verifier = StandardAuth::new(keys[1].0.clone(), vec![trusted1]);
         let signed = signer.sign_message(Bytes::from_static(b"test")).unwrap();
         assert!(verifier.verify_message(signed).is_err());
     }
@@ -215,15 +200,11 @@ mod tests {
     fn verification_fails_if_message_was_tampered_with() {
         let keys: Vec<_> =
             (0..2).map(|_| derive_private_public_keys(&generate_key_pair())).collect();
-        let trusted1 = Trusted::new(
-            ips(&["127.0.0.1:5000"]).into_iter().zip(std::iter::once(keys[0].1)).collect(),
-        );
-        let trusted2 = Trusted::new(
-            ips(&["127.0.0.1:6000"]).into_iter().zip(std::iter::once(keys[1].1)).collect(),
-        );
+        let trusted1 = Trusted::new(vec![("127.0.0.1:5000".parse().unwrap(), keys[0].1)]);
+        let trusted2 = Trusted::new(vec![("127.0.0.1:6000".parse().unwrap(), keys[1].1)]);
 
-        let signer = StandardAuth::new(keys[0].0.clone(), keys[0].1, vec![trusted2]);
-        let verifier = StandardAuth::new(keys[1].0.clone(), keys[1].1, vec![trusted1]);
+        let signer = StandardAuth::new(keys[0].0.clone(), vec![trusted2]);
+        let verifier = StandardAuth::new(keys[1].0.clone(), vec![trusted1]);
         let mut signed = BytesMut::from(signer.sign_message(Bytes::from_static(b"test")).unwrap());
         signed[0] = 0;
         assert!(verifier.verify_message(signed.freeze()).is_err());
