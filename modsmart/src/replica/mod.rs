@@ -103,7 +103,6 @@ where
     PR: PeerReceiver,
     C: VPConsensus,
 {
-    id: NodeId,
     consensus: C,
     config: ReplicaConfig,
     state: S,
@@ -145,7 +144,6 @@ where
         let timer = TimeoutManager::new(config.timeout_buffer_size, config.request_timeout);
         let (sender, receiver) = peer;
         Self {
-            id,
             consensus,
             config,
             state,
@@ -261,7 +259,7 @@ where
                 continue;
             };
             let result = self.state.execute(request.data().command());
-            let reply = Reply::new(self.id, sequence, result);
+            let reply = Reply::new(self.regency.my_id(), sequence, result);
             if let Ok(reply) = serialize(&reply) {
                 self.sender.send(client_addr, Bytes::from(reply));
             }
