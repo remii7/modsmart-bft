@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use modsmart::state::{Command, CommandResult, State};
 use serde::{Deserialize, Serialize};
 
-use serde_wrapper::{deserialize, deserialize_no_log, serialize};
+use serde_wrapper::{deserialize, serialize};
 
 #[derive(Serialize, Deserialize, Debug)]
 pub enum KVCommand {
@@ -50,6 +50,6 @@ impl State for StateWrapper {
     }
 
     fn is_command_valid(&self, command: &Command) -> bool {
-        deserialize_no_log::<KVCommand>(command).is_ok()
+        deserialize::<KVCommand>(command).is_ok()
     }
 }

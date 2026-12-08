@@ -80,13 +80,16 @@ mod fixture {
 
     impl State for OpTracker {
         fn execute(&mut self, cmd: &Command) -> CommandResult {
-            let op = deserialize::<Op>(cmd).expect("Invalid operator");
+            let op = match deserialize::<Op>(cmd) {
+                Ok(op) => op,
+                Err(e) => panic!("Invalid operator: {e}"),
+            };
             self.0.op_log.lock().unwrap().push(op);
             vec![]
         }
 
         fn is_command_valid(&self, cmd: &Command) -> bool {
-            deserialize::<Op>(cmd).is_ok()
+            deserialize::<Op>(cmd).inspect_err(|e| log::error!("{e}")).is_ok()
         }
     }
 }

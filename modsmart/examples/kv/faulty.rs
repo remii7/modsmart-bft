@@ -12,7 +12,7 @@ use modsmart::{
     state::CommandResult,
 };
 use network::trust::NodeId;
-use serde_wrapper::{deserialize_no_log, serialize};
+use serde_wrapper::{deserialize, serialize};
 
 use bytes::{Bytes, BytesMut};
 use rand::{
@@ -97,7 +97,7 @@ where
     }
 
     fn on_message(&mut self, msg: Message) {
-        if let Ok(req) = deserialize_no_log::<Signed<Request>>(&msg.data) {
+        if let Ok(req) = deserialize::<Signed<Request>>(&msg.data) {
             self.forge_reply(&req);
             log::info!("Captured request: {}", req.data());
             capture(&mut self.captured_requests, req);
@@ -109,7 +109,7 @@ where
             return;
         }
 
-        if let Ok(sync) = deserialize_no_log::<Synchronization<C::Proof>>(&msg.data) {
+        if let Ok(sync) = deserialize::<Synchronization<C::Proof>>(&msg.data) {
             match sync {
                 Synchronization::Stop(reg, _) => {
                     log::info!("Captured Stop from {}", id);

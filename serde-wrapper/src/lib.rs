@@ -6,7 +6,7 @@ use serde::{Serialize, de::DeserializeOwned};
 ///
 /// # Errors
 ///
-/// This function will return an error if the value could not be serialized.
+/// This function will return an error if the value cannot be serialized.
 pub fn serialize<T: Serialize>(value: &T) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
     let mut vec = Vec::new();
     match ciborium::into_writer(value, &mut vec) {
@@ -18,25 +18,13 @@ pub fn serialize<T: Serialize>(value: &T) -> Result<Vec<u8>, Box<dyn Error + Sen
     }
 }
 
-/// Deserializes the given value as long as it implements `serde::Deserialize`.
+/// Deserializes the given value as long as it implements `serde::Deserialize`. Logs any
+/// deserialization errors depending on the value of `log`.
 ///
 /// # Errors
 ///
-/// This function will return an error if the value could not be deserialized.
+/// This function will return an error if the value cannot be deserialized.
 pub fn deserialize<T: DeserializeOwned>(value: &[u8]) -> Result<T, Box<dyn Error + Send + Sync>> {
-    deserialize_no_log(value)
-        .inspect_err(|e| log::error!("Failed to deserialize {}: {e}", std::any::type_name::<T>()))
-}
-
-/// Deserializes the given value as long as it implements `serde::Deserialize`. Does not log
-/// failures.
-///
-/// # Errors
-///
-/// This function will return an error if the value could not be deserialized.
-pub fn deserialize_no_log<T: DeserializeOwned>(
-    value: &[u8],
-) -> Result<T, Box<dyn Error + Send + Sync>> {
     ciborium::from_reader(value).map_err(Box::from)
 }
 
@@ -44,7 +32,7 @@ pub fn deserialize_no_log<T: DeserializeOwned>(
 ///
 /// # Errors
 ///
-/// This function will return an error if the value could not be serialized.
+/// This function will return an error if the value cannot be serialized.
 pub fn serialize_into_writer<T, W>(
     value: &T, buf: &mut W,
 ) -> Result<(), Box<dyn Error + Send + Sync>>

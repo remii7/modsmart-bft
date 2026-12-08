@@ -27,7 +27,7 @@ use network::{
     p2p::peer::{PeerReceiver, PeerSender},
     trust::NodeId,
 };
-use serde_wrapper::{deserialize_no_log, serialize};
+use serde_wrapper::{deserialize, serialize};
 
 use crate::{
     replica::{
@@ -179,7 +179,7 @@ where
                     self.handle_second_timeouts(&mut second_timeouts);
                 },
                 Some(msg) = self.receiver.rx().recv() => {
-                    if let Ok(request) = deserialize_no_log::<Signed<Request>>(&msg.data) {
+                    if let Ok(request) = deserialize::<Signed<Request>>(&msg.data) {
                         self.handle_request(request);
                         continue;
                     }
@@ -188,11 +188,11 @@ where
                         continue;
                     };
 
-                    if let Ok(sync) = deserialize_no_log::<Synchronization<C::Proof>>(&msg.data) {
+                    if let Ok(sync) = deserialize::<Synchronization<C::Proof>>(&msg.data) {
                         self.handle_synchronization_message(sync, id);
-                    } else if let Ok(cons) = deserialize_no_log::<C::Protocol>(&msg.data) {
+                    } else if let Ok(cons) = deserialize::<C::Protocol>(&msg.data) {
                         self.handle_consensus_message(cons, id);
-                    } else if let Ok(fwd) = deserialize_no_log::<Forwarded>(&msg.data) {
+                    } else if let Ok(fwd) = deserialize::<Forwarded>(&msg.data) {
                         self.handle_forwarded(fwd, id);
                     }
                 },
@@ -255,7 +255,7 @@ where
             let (client, sequence) = (request.data().client(), request.data().sequence());
             self.requests.remove(request.data().id());
             let Some(client_addr) = self.config.clients.addr_by_public_key(client) else {
-                log::error!("Unknown client ID in decision!");
+                log::error!("Unknown client key in decision!");
                 continue;
             };
             let result = self.state.execute(request.data().command());
@@ -461,7 +461,7 @@ mod tests {
         trust::{NodeId, Trusted},
     };
     use serde::Serialize;
-    use serde_wrapper::{deserialize, deserialize_no_log, serialize};
+    use serde_wrapper::{deserialize, serialize};
     use std::{collections::HashMap, net::SocketAddr, time::Duration};
     use tokio::{sync::mpsc, task::JoinHandle};
 
@@ -534,7 +534,7 @@ mod tests {
         replica.receiver.expect_rx().return_var(rx);
         // Expected to execute once upon reaching the Stop quorum.
         replica.sender.expect_send().return_once(|_, msg| {
-            assert!(deserialize_no_log::<Reply>(&msg).is_err(), "Made it past the sync phase");
+            assert!(deserialize::<Reply>(&msg).is_err(), "Made it past the sync phase");
             tokio::spawn(async { Ok(()) })
         });
         // Executed once upon reaching the StopData quorum
@@ -797,9 +797,9 @@ mod tests {
         replica.state.expect_is_command_valid().return_const(true);
         replica.consensus.expect_propose().return_once(|_, _, _| {});
         replica.sender.expect_broadcast().returning(move |_, msg| {
-            if deserialize_no_log::<Forwarded>(&msg).is_ok() {
+            if deserialize::<Forwarded>(&msg).is_ok() {
                 log::info!("Broadcasting Forwarded");
-            } else if let Ok(stop) = deserialize_no_log::<Synchronization<MockProof>>(&msg) {
+            } else if let Ok(stop) = deserialize::<Synchronization<MockProof>>(&msg) {
                 let Synchronization::Stop(regency, requests) = stop else {
                     panic!("Wrong Synchronization variant")
                 };

@@ -75,8 +75,9 @@ impl<S: PeerSender> Client<S> {
     /// number.
     async fn listen(mut receiver: impl PeerReceiver, aggregator: Arc<Aggregator>) {
         while let Some(msg) = receiver.rx().recv().await {
-            if let Ok(reply) = deserialize::<Reply>(&msg.data) {
-                aggregator.process(reply);
+            match deserialize::<Reply>(&msg.data) {
+                Ok(reply) => aggregator.process(reply),
+                Err(e) => log::warn!("Invalid reply: {e}"),
             }
         }
     }
