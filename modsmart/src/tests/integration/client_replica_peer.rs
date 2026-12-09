@@ -166,7 +166,8 @@ mod fixture {
             self.deciding = true;
             match self.role {
                 RoleType::Echo => {
-                    let decision = Decision::new(ctx.requests.get_by_id(&batch), self.instance);
+                    let decision =
+                        Decision::new(ctx.requests.get_by_id(batch.iter()), self.instance);
                     let proto = FakeProtocol((decision, MockProof::Valid));
                     let pub_key = ctx.config.private_key.public_key();
                     let own_address = ctx.config.replicas.addr_by_public_key(&pub_key).unwrap();
@@ -189,7 +190,7 @@ mod fixture {
                 }
                 RoleType::RegencyChangeCorrectReplica => {
                     let ids = mem::take(&mut self.pending);
-                    let decision = Decision::new(ctx.requests.get_by_id(&ids), instance);
+                    let decision = Decision::new(ctx.requests.get_by_id(ids.iter()), instance);
                     let proto = FakeProtocol((decision, MockProof::Valid));
                     let pub_key = ctx.config.private_key.public_key();
                     let own_address = ctx.config.replicas.addr_by_public_key(&pub_key).unwrap();

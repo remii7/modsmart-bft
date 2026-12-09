@@ -43,8 +43,8 @@ impl RequestLog {
     }
 
     /// Returns the ids of all requests in the `ToOrder` set as an iterator.
-    pub fn ids(&self) -> impl Iterator<Item = RequestId> {
-        self.to_order.keys().copied()
+    pub fn ids(&self) -> impl Iterator<Item = &RequestId> {
+        self.to_order.keys()
     }
 
     /// Returns the last sequence number used by the given client, or 0 if that client has not sent
@@ -56,8 +56,8 @@ impl RequestLog {
 
     /// Clones and returns a list of signed requests given their ids. Unknown ids are ignored.
     #[must_use]
-    pub fn get_by_id(&self, ids: &[RequestId]) -> Vec<Signed<Request>> {
-        ids.iter().filter_map(|id| self.to_order.get(id).cloned()).collect()
+    pub fn get_by_id<'a>(&self, ids: impl Iterator<Item = &'a RequestId>) -> Vec<Signed<Request>> {
+        ids.filter_map(|id| self.to_order.get(id).cloned()).collect()
     }
 
     fn validate_signature(

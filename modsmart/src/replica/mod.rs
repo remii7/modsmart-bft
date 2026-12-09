@@ -36,7 +36,7 @@ use crate::{
         logs::{DecisionLog, RequestLog, RequestsById},
         message::{Forwarded, Synchronization},
         regency::{Regency, RegencyError, StopQuorum, StopQuorumThreshold},
-        timeout::TimeoutManager,
+        timeout::{Timer, TimerManager},
         vpconsensus::{Decision, VPConsensus},
     },
     request::{Reply, Request, RequestId},
@@ -110,7 +110,7 @@ where
     receiver: PR,
     regency: Regency<C::Proof>,
     requests: RequestLog,
-    timer: TimeoutManager,
+    timer: TimerManager,
     decision_log: DecisionLog<C::Proof>,
     pending_decisions: DecisionLog<C::Proof>,
 }
@@ -141,7 +141,7 @@ where
             "This replica's private key has no corresponding public key in the given trusted set",
         );
         let regency = Regency::new(id, config.replicas.addresses().len());
-        let timer = TimeoutManager::new(config.timeout_buffer_size, config.request_timeout);
+        let timer = TimerManager::new(config.timeout_buffer_size, config.request_timeout);
         let (sender, receiver) = peer;
         Self {
             consensus,
@@ -163,8 +163,7 @@ where
         log::info!("r{}: now listening", self.regency.my_id());
 
         let bufsize = self.config.timeout_buffer_size;
-        let mut first_timeouts = Vec::with_capacity(bufsize);
-        let mut second_timeouts = Vec::with_capacity(bufsize);
+        let mut timeouts = Vec::<Timer>::with_capacity(bufsize);
         loop {
             tokio::select! {
                 Some(buffered) = self.regency.recv_buffered() => {
@@ -172,11 +171,12 @@ where
                         self.handle_synchronization_message(message, replica);
                     }
                 },
-                _ = self.timer.rx_first_timeout.recv_many(&mut first_timeouts, bufsize) => {
-                    self.handle_first_timeouts(&mut first_timeouts);
-                },
-                _ = self.timer.rx_second_timeout.recv_many(&mut second_timeouts, bufsize) => {
-                    self.handle_second_timeouts(&mut second_timeouts);
+                _ = self.timer.rx_timeout.recv_many(&mut timeouts, bufsize) => {
+                    let first = timeouts.iter().filter(|t| t.is_first()).map(Timer::id);
+                    let second = timeouts.iter().filter(|t| t.is_second()).map(Timer::id);
+                    self.handle_first_timeouts(first);
+                    self.handle_second_timeouts(second);
+                    timeouts.clear();
                 },
                 Some(msg) = self.receiver.rx().recv() => {
                     if let Ok(request) = deserialize::<Signed<Request>>(&msg.data) {
@@ -212,7 +212,7 @@ where
         if self.regency.is_changing() {
             log::debug!("VP-Propose delayed due to ongoing regency change");
         } else {
-            self.timer.start_first(request_id);
+            self.timer.start(Timer::first(request_id));
             self.try_propose();
         }
     }
@@ -249,7 +249,7 @@ where
         }
 
         let (decision, proof) = entry;
-        self.timer.cancel_all(decision.value().iter().map(|r| *r.data().id()));
+        self.timer.cancel_all(decision.value().iter().map(|r| r.data().id()));
 
         for request in decision.value() {
             let (client, sequence) = (request.data().client(), request.data().sequence());
@@ -275,32 +275,28 @@ where
 
     /// Callback executed when the first timer associated with the given requests has elapsed.
     /// Forwards the given requests to all replicas and starts a second timer for each of them.
-    fn handle_first_timeouts(&mut self, timeouts: &mut Vec<RequestId>) {
-        if timeouts.is_empty() {
-            log::warn!("Called first timeouts handler with no timeouts to process.");
+    fn handle_first_timeouts<'a>(&mut self, timeouts: impl Iterator<Item = &'a RequestId> + Clone) {
+        let to_forward = self.requests.get_by_id(timeouts.clone());
+        if to_forward.is_empty() {
             return;
         }
-        let to_forward = self.requests.get_by_id(timeouts);
         let Ok(msg) = serialize(&Forwarded(to_forward)) else {
             return;
         };
         self.sender.broadcast(self.config.replicas.addresses(), Bytes::from(msg));
-        for id in timeouts.iter() {
-            self.timer.start_second(*id);
+        for id in timeouts {
+            self.timer.start(Timer::second(*id));
         }
-        timeouts.clear();
     }
 
     /// Callback executed when the second timer associated with the given requests has elapsed.
     /// Triggers a leader change.
-    fn handle_second_timeouts(&mut self, timeouts: &mut Vec<RequestId>) {
-        if timeouts.is_empty() {
-            log::warn!("Called second timeouts handler with no timeouts to process.");
+    fn handle_second_timeouts<'a>(&mut self, timeouts: impl Iterator<Item = &'a RequestId>) {
+        let requests: RequestsById =
+            timeouts.map(|id| (*id, self.requests.to_order()[id].clone())).collect();
+        if requests.is_empty() {
             return;
         }
-        let requests =
-            timeouts.iter().map(|id| (*id, self.requests.to_order()[id].clone())).collect();
-        timeouts.clear();
         self.try_start_regency_change(requests);
     }
 
@@ -359,7 +355,7 @@ where
                 }
 
                 for request_id in self.requests.ids() {
-                    self.timer.start_first(request_id);
+                    self.timer.start(Timer::first(*request_id));
                 }
 
                 let key = &self.config.private_key;
