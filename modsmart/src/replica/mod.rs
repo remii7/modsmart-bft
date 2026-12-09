@@ -276,7 +276,7 @@ where
     /// Callback executed when the first timer associated with the given requests has elapsed.
     /// Forwards the given requests to all replicas and starts a second timer for each of them.
     fn handle_first_timeouts<'a>(&mut self, timeouts: impl Iterator<Item = &'a RequestId> + Clone) {
-        let to_forward = self.requests.get_by_id(timeouts.clone());
+        let to_forward = self.requests.clone_by_id(timeouts.clone());
         if to_forward.is_empty() {
             return;
         }
@@ -423,11 +423,11 @@ where
 
         // self.decision_log can be ignored because all of its decisions have obviously already
         // been processed
-        for (_, decision) in mem::take(&mut self.pending_decisions).into() {
+        for (_, decision) in mem::take(&mut self.pending_decisions).into_underlying() {
             largest_sync.insert(decision);
         }
         let declog_highest_instance = self.decision_log.highest_instance();
-        for (instance, decision) in largest_sync.into() {
+        for (instance, decision) in largest_sync.into_underlying() {
             if instance > declog_highest_instance {
                 self.handle_decision(decision);
             }

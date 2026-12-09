@@ -99,7 +99,7 @@ impl ReplicaConfigBuilder {
         self
     }
 
-    /// Sets the [`FairnessPredicate`] implementation.
+    /// Sets the [`Fair`] (fair(V)) implementation.
     #[must_use]
     pub fn fairness_predicate(mut self, predicate: Box<dyn Fair>) -> ReplicaConfigBuilder {
         self.fairness_predicate = Some(predicate);

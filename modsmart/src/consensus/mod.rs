@@ -279,7 +279,7 @@ impl BafometConsensus {
             let message = ConsensusMessage::new(
                 self.instance,
                 ctx.regency.current(),
-                ConsensusMessageKind::PrePrepare(ctx.requests.get_by_id(self.batch.iter())),
+                ConsensusMessageKind::PrePrepare(ctx.requests.clone_by_id(self.batch.iter())),
             );
             if let Ok(message) = serialize(&message) {
                 ctx.sender.broadcast(ctx.config.replicas.addresses(), Bytes::from(message));
@@ -389,12 +389,13 @@ impl BafometConsensus {
         let ConsensusMessageKind::Commit(signed_digest) = message.kind() else { panic!() };
         if self.commits.contains_key(&from) {
             let i = self.instance;
-            log::debug!("Ignoring duplicate Commit from {from} (seq {i})");
+            log::debug!("Ignoring duplicate Commit from {from} (instance {i})");
             return ConsensusStatus::Deciding;
         }
         self.commits.insert(from, signed_digest.clone());
         if self.commits.len() >= commit_quorum(ctx.config.replicas.len()) {
-            let decision = Decision::new(ctx.requests.get_by_id(self.batch.iter()), self.instance);
+            let decision =
+                Decision::new(ctx.requests.clone_by_id(self.batch.iter()), self.instance);
             let proof = CommitProof(self.commits.clone());
             self.phase = ProtoPhase::PostCommitting;
             ConsensusStatus::Decided(decision, proof)

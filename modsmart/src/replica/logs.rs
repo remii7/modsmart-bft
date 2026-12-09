@@ -56,7 +56,9 @@ impl RequestLog {
 
     /// Clones and returns a list of signed requests given their ids. Unknown ids are ignored.
     #[must_use]
-    pub fn get_by_id<'a>(&self, ids: impl Iterator<Item = &'a RequestId>) -> Vec<Signed<Request>> {
+    pub fn clone_by_id<'a>(
+        &self, ids: impl Iterator<Item = &'a RequestId>,
+    ) -> Vec<Signed<Request>> {
         ids.filter_map(|id| self.to_order.get(id).cloned()).collect()
     }
 
@@ -214,8 +216,8 @@ impl<TProof: DecisionProof> DecisionLog<TProof> {
         self.log.insert(instance, entry)
     }
 
-    /// Consumes this `DecisionLog` and gives ownership of the underlying log to the caller.
-    pub(crate) fn into(self) -> BTreeMap<ConsensusInstance, (Decision, TProof)> {
+    /// Gives ownership of this log's underlying data structure.
+    pub(crate) fn into_underlying(self) -> BTreeMap<ConsensusInstance, (Decision, TProof)> {
         self.log
     }
 

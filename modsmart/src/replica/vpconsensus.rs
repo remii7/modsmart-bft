@@ -22,7 +22,7 @@ pub trait DecisionProof: Serialize + DeserializeOwned + Clone + Default {}
 
 /// VP-Consensus primitives from the paper.
 #[cfg_attr(test, automock(type Protocol=test::MockVPProtocol; type Proof=test::MockProof;))]
-// TODO Get rid of automock so I can actually elide all lifetimes
+// Can't elide lifetimes because of automock
 #[allow(clippy::elidable_lifetime_names)]
 pub trait VPConsensus {
     type Protocol: ProtocolMessage;
@@ -43,7 +43,7 @@ pub trait VPConsensus {
     fn finalize_instance_of(&mut self, decision: &Decision);
 
     /// Handles a message that's part of the specific consensus protocol implementing `VPConsensus`.
-    /// Returns a decision alongside its cryptographic proof if the current consensus instance has
+    /// Returns a decision and its cryptographic proof if the current consensus instance has
     /// concluded, `None` otherwise.
     fn handle_message<'a>(
         &mut self, from: NodeId, message: Self::Protocol, ctx: ReplicaContext<'a, Self::Proof>,
