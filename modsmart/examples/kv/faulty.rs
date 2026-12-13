@@ -313,7 +313,7 @@ fn capture<T>(buffer: &mut VecDeque<T>, v: T) {
 
 impl Distribution<Behavior> for StandardUniform {
     fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> Behavior {
-        match rng.random_range(0..7) {
+        match rng.random_range(0..6) {
             0 => Behavior::Replay,
             1 => Behavior::ReplayAltered,
             2 => Behavior::Spam,

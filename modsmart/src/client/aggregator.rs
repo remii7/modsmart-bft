@@ -100,10 +100,7 @@ impl AggregatorActor {
 
         let result = reply.into_result();
         let replies = self.replies.get_mut(&sequence).unwrap();
-        let Some(v) = replies.get(&result) else {
-            replies.insert(result, 1);
-            return;
-        };
+        let v = *replies.get(&result).unwrap_or(&0);
         if v + 1 == self.threshold {
             self.stop_tracking(sequence);
             let _ = self.tx_reply.send((sequence, result));
