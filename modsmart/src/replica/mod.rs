@@ -23,7 +23,7 @@ use std::{mem, net::SocketAddr};
 
 use bytes::Bytes;
 use network::{
-    crypto::signing::{Signed, Verifier},
+    crypto::signing::Signed,
     p2p::peer::{PeerReceiver, PeerSender},
     trust::NodeId,
 };

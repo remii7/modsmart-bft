@@ -7,7 +7,7 @@ use crate::{
     request::Request,
     signing::Signed,
 };
-use network::{crypto::signing::Verifier, trust::NodeId};
+use network::trust::NodeId;
 use serde::{Deserialize, Serialize};
 
 /// Represents a message from the consensus sub-protocol.

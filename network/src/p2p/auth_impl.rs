@@ -5,7 +5,7 @@ use bytes::{Bytes, BytesMut};
 use crate::{
     crypto::{
         auth::{AuthError, Authenticator},
-        signing::{PrivateKey, PublicKey, Signature, Signer, Verifier},
+        signing::{PrivateKey, PublicKey, Signature},
     },
     trust::Trusted,
 };
@@ -110,7 +110,7 @@ mod tests {
         crypto::{
             auth::Authenticator,
             keygen::{derive_private_public_keys, generate_key_pair},
-            signing::{PublicKey, Signer, Verifier},
+            signing::PublicKey,
         },
         p2p::auth_impl::{StandardAuth, extract_components},
         trust::Trusted,

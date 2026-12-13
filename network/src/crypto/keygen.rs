@@ -1,7 +1,6 @@
-use ed25519_dalek::pkcs8::DecodePrivateKey;
 use rcgen::KeyPair;
 
-use crate::crypto::signing::{PrivateKey, PublicKey, Signature, SignatureInner};
+use crate::crypto::signing::{PrivateKey, PublicKey, Signature};
 
 /// Generates a new [`KeyPair`].
 ///
@@ -17,20 +16,16 @@ pub fn generate_key_pair() -> KeyPair {
 ///
 /// # Panics
 ///
-/// See [`ed25519_dalek::SigningKey::from_pkcs8_der`].
+/// See [`PrivateKey::from_pkcs8_der`].
 #[must_use]
 pub fn derive_private_public_keys(pair: &KeyPair) -> (PrivateKey, PublicKey) {
-    let signing_key = ed25519_dalek::SigningKey::from_pkcs8_der(&pair.serialize_der()).unwrap();
-    let verifying_key = signing_key.verifying_key();
-    (PrivateKey(signing_key), PublicKey(verifying_key))
+    let private_key = PrivateKey::from_pkcs8_der(&pair.serialize_der()).unwrap();
+    let public_key = private_key.public_key();
+    (private_key, public_key)
 }
 
 /// Generates an empty signature (a 64-byte array of 0s).
-///
-/// # Panics
-///
-/// See [`SignatureInner::from_slice`].
 #[must_use]
 pub fn empty_signature() -> Signature {
-    Signature(SignatureInner::from_slice(&[0u8; 64]).unwrap())
+    Signature::from_bytes(&[0u8; _])
 }

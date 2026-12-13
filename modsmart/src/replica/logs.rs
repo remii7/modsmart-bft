@@ -5,7 +5,7 @@ use std::{
 
 use itertools::Itertools;
 use network::{
-    crypto::signing::{PublicKey, Signable, Signed, Verifier},
+    crypto::signing::{PublicKey, Signable, Signed},
     trust::Trusted,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};

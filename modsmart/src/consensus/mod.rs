@@ -31,7 +31,7 @@ use crate::{
         vpconsensus::{Decision, DecisionProof, VPConsensus},
     },
     request::RequestId,
-    signing::{Signed, Verifier},
+    signing::Signed,
     trust::Trusted,
 };
 use bytes::Bytes;
