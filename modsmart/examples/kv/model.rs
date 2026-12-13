@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use modsmart::state::{Command, CommandResult, State};
 use serde::{Deserialize, Serialize};
 
-use serde_wrapper::{deserialize, serialize};
+use serialization::{deserialize, serialize};
 
 #[derive(Serialize, Deserialize, Debug)]
 pub enum KVCommand {

@@ -12,7 +12,7 @@ use modsmart::{
     state::CommandResult,
 };
 use network::trust::NodeId;
-use serde_wrapper::{deserialize, serialize};
+use serialization::{deserialize, serialize};
 
 use bytes::{Bytes, BytesMut};
 use rand::{

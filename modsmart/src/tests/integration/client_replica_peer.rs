@@ -113,7 +113,7 @@ mod fixture {
         trust::{NodeId, Trusted},
     };
     use serde::{Deserialize, Serialize};
-    use serde_wrapper::serialize;
+    use serialization::serialize;
 
     pub(crate) enum RoleType {
         // Used in the echo tests

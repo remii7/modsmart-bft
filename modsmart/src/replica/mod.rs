@@ -27,7 +27,7 @@ use network::{
     p2p::peer::{PeerReceiver, PeerSender},
     trust::NodeId,
 };
-use serde_wrapper::{deserialize, serialize};
+use serialization::{deserialize, serialize};
 
 use crate::{
     replica::{
@@ -458,7 +458,7 @@ mod tests {
         trust::{NodeId, Trusted},
     };
     use serde::Serialize;
-    use serde_wrapper::{deserialize, serialize};
+    use serialization::{deserialize, serialize};
     use std::{collections::HashMap, net::SocketAddr, time::Duration};
     use tokio::{sync::mpsc, task::JoinHandle};
 

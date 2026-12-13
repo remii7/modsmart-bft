@@ -9,7 +9,7 @@ use network::{
     crypto::signing::{PublicKey, Signed},
     p2p::peer::{PeerReceiver, PeerSender},
 };
-use serde_wrapper::{deserialize, serialize};
+use serialization::{deserialize, serialize};
 use tokio::sync::mpsc;
 
 use crate::{
@@ -101,7 +101,7 @@ mod tests {
         p2p::peer::*,
         trust::Trusted,
     };
-    use serde_wrapper::serialize;
+    use serialization::serialize;
     use tokio::{sync::mpsc, time::timeout};
 
     use std::time::Duration;

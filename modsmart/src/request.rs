@@ -5,7 +5,7 @@ use network::{
     trust::NodeId,
 };
 use serde::{Deserialize, Serialize};
-use serde_wrapper::serialize_into_writer;
+use serialization::serialize_into_writer;
 use sha2::{Digest, Sha256};
 
 use crate::{

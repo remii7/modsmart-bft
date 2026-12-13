@@ -36,7 +36,7 @@ use crate::{
 };
 use bytes::Bytes;
 use network::trust::NodeId;
-use serde_wrapper::serialize;
+use serialization::serialize;
 
 use serde::{Deserialize, Serialize};
 

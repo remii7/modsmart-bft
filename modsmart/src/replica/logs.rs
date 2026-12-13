@@ -9,7 +9,7 @@ use network::{
     trust::Trusted,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_wrapper::serialize;
+use serialization::serialize;
 
 use crate::{
     common::{ConsensusInstance, Sequence},

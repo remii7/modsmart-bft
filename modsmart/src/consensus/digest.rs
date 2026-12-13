@@ -2,7 +2,7 @@ use std::error::Error;
 
 use crate::{common::ConsensusInstance, request::RequestId, signing::Signable};
 use serde::{Deserialize, Serialize};
-use serde_wrapper::serialize;
+use serialization::serialize;
 use sha2::{Digest, Sha256};
 
 /// Hash of a batch of requests. The 256-bit array is the actual hash, while `ConsensusInstance`

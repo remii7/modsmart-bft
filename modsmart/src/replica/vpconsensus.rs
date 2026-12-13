@@ -100,7 +100,7 @@ pub(crate) mod test {
     };
     use network::crypto::signing::Signable;
     use serde::{Deserialize, Serialize};
-    use serde_wrapper::serialize;
+    use serialization::serialize;
 
     #[derive(Serialize, Deserialize)]
     pub struct MockVPProtocol(pub Vec<RequestId>);

@@ -10,7 +10,7 @@ use network::p2p::{
     auth_impl::StandardAuth,
     tcp::{TcpPeer, TcpSender},
 };
-use serde_wrapper::{deserialize, serialize};
+use serialization::{deserialize, serialize};
 use tokio::time::timeout;
 
 use crate::{

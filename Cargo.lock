@@ -783,7 +783,7 @@ dependencies = [
  "rcgen",
  "rustls",
  "serde",
- "serde-wrapper",
+ "serialization",
  "sha2 0.11.0",
  "tokio",
  "toml",
@@ -1128,15 +1128,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "serde-wrapper"
-version = "0.1.0"
-dependencies = [
- "ciborium",
- "log",
- "serde",
-]
-
-[[package]]
 name = "serde_core"
 version = "1.0.229"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1163,6 +1154,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6662b5879511e06e8999a8a235d848113e942c9124f211511b16466ee2995f26"
 dependencies = [
  "serde_core",
+]
+
+[[package]]
+name = "serialization"
+version = "0.1.0"
+dependencies = [
+ "ciborium",
+ "log",
+ "serde",
 ]
 
 [[package]]

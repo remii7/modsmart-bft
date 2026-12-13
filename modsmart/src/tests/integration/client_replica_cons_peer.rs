@@ -1,4 +1,4 @@
-use serde_wrapper::serialize;
+use serialization::serialize;
 use std::time::Duration;
 use tokio::{task::JoinSet, time::timeout};
 
@@ -64,7 +64,7 @@ mod fixture {
     use crate::state::{Command, CommandResult, State};
 
     use serde::{Deserialize, Serialize};
-    use serde_wrapper::deserialize;
+    use serialization::deserialize;
 
     #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
     pub(crate) enum Op {
