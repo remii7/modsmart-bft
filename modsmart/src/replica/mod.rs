@@ -403,7 +403,7 @@ where
     /// message is valid.
     fn handle_sync(&mut self, sync: Synchronization<C::Proof>, sender: NodeId) {
         let predicate = |from, l: &Signed<DecisionLog<C::Proof>>| is_log_valid!(self, from, l);
-        let (mut largest_sync, _) = match self.regency.try_gather_sync(sync, sender, predicate) {
+        let (largest_sync, _) = match self.regency.try_gather_sync(sync, sender, predicate) {
             Err(RegencyError::WrongLeader) => {
                 let leader = self.regency.leader_id();
                 log::warn!("Invalid Sync from r{sender}: current leader is r{leader}");
@@ -423,11 +423,12 @@ where
 
         // self.decision_log can be ignored because all of its decisions have obviously already
         // been processed
-        for (_, decision) in mem::take(&mut self.pending_decisions).into_underlying() {
-            largest_sync.insert(decision);
-        }
         let declog_highest_instance = self.decision_log.highest_instance();
-        for (instance, decision) in largest_sync.into_underlying() {
+        for (instance, decision) in largest_sync
+            .into_underlying()
+            .into_iter()
+            .chain(mem::take(&mut self.pending_decisions).into_underlying())
+        {
             if instance > declog_highest_instance {
                 self.handle_decision(decision);
             }
