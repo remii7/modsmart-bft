@@ -7,7 +7,10 @@ use crate::{
     request::Request,
     signing::Signed,
 };
-use network::trust::NodeId;
+use network::{
+    crypto::{digest::Digest, signing::Signable},
+    trust::NodeId,
+};
 use serde::{Deserialize, Serialize};
 
 /// Represents a message from the consensus sub-protocol.
@@ -109,5 +112,34 @@ impl ConsensusMessage {
         self.regency() == ctx.regency.current()
             && Some(*signed_digest.data()) == current_digest
             && key.verify(signed_digest.data(), signed_digest.signature()).is_ok()
+    }
+}
+
+impl Signable for ConsensusMessage {
+    fn digest(&self) -> Digest {
+        let tag: u8 = match &self.kind {
+            ConsensusMessageKind::PrePrepare(_) => 0,
+            ConsensusMessageKind::Prepare(_) => 1,
+            ConsensusMessageKind::Commit(_) => 2,
+        };
+
+        let mut maker = Digest::maker()
+            .chain_update(&self.instance.to_be_bytes())
+            .chain_update(&self.regency.to_be_bytes())
+            .chain_update(&[tag]);
+
+        match &self.kind {
+            ConsensusMessageKind::PrePrepare(batch) => {
+                for signed_request in batch {
+                    maker.update(signed_request.digest().as_bytes());
+                }
+            }
+            ConsensusMessageKind::Prepare(signed_digest)
+            | ConsensusMessageKind::Commit(signed_digest) => {
+                maker.update(signed_digest.digest().as_bytes());
+            }
+        }
+
+        maker.finalize()
     }
 }

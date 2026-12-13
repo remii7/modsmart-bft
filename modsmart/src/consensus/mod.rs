@@ -35,6 +35,8 @@ use crate::{
     trust::Trusted,
 };
 use bytes::Bytes;
+use network::crypto::digest::Digest;
+use network::crypto::signing::Signable;
 use network::trust::NodeId;
 use serialization::serialize;
 
@@ -168,7 +170,7 @@ impl VPConsensus for ConsensusManager {
         }
 
         consensus.batch = decision.value().iter().map(|r| *r.data().id()).collect();
-        consensus.batch_digest = BatchDigest::from(consensus.batch.iter(), i).ok();
+        consensus.batch_digest = Some(BatchDigest::new(consensus.batch.iter(), i));
         consensus.phase = ProtoPhase::PostCommitting;
     }
 
@@ -218,10 +220,8 @@ impl VPConsensus for ConsensusManager {
             return Err(format!("Not enough commits: {}/{}", proof.0.len(), quorum).into());
         }
 
-        let expected = BatchDigest::from(
-            decision.value().iter().map(|r| r.data().id()),
-            *decision.instance(),
-        )?;
+        let expected =
+            BatchDigest::new(decision.value().iter().map(|r| r.data().id()), *decision.instance());
         for (from, signed_digest) in &proof.0 {
             let (digest, signature) = (signed_digest.data(), signed_digest.signature());
             if digest != &expected {
@@ -327,10 +327,7 @@ impl BafometConsensus {
 
         let ConsensusMessageKind::PrePrepare(batch) = message.kind() else { panic!() };
         let ids_iter = batch.iter().map(|r| r.data().id());
-        let Ok(digest) = BatchDigest::from(ids_iter.clone(), self.instance) else {
-            log::error!("Failed to generate digest for the current batch!");
-            return ConsensusStatus::Deciding;
-        };
+        let digest = BatchDigest::new(ids_iter.clone(), self.instance);
 
         self.batch = ids_iter.copied().collect();
         self.batch_digest = Some(digest);
@@ -413,8 +410,8 @@ impl BafometConsensus {
             // a former leader before synchronization
             ConsensusMessageKind::PrePrepare(batch) => {
                 let ids = batch.iter().map(|r| r.data().id());
-                if let Ok(digest) = BatchDigest::from(ids, message.instance())
-                    && self.batch_digest == Some(digest)
+                let digest = BatchDigest::new(ids, message.instance());
+                if self.batch_digest == Some(digest)
                     && message.is_valid_preprepare(from, ctx).is_ok()
                 {
                     self.cached_prepare.as_ref()
@@ -460,6 +457,17 @@ fn commit_quorum(n: usize) -> usize {
 }
 
 impl DecisionProof for CommitProof {}
+
+impl Signable for CommitProof {
+    fn digest(&self) -> Digest {
+        let mut maker = Digest::maker();
+        for (id, batch_digest) in &self.0 {
+            maker.update(&id.to_be_bytes());
+            maker.update(batch_digest.digest().as_bytes());
+        }
+        maker.finalize()
+    }
+}
 
 impl WithId for ConsensusMessage {
     type Identifier = ProtoPhase;
@@ -811,7 +819,7 @@ mod tests {
         let request = fixture.mock_request(CLIENT_ID, 1);
         let ids = [*request.id()];
         let signed_request = Signed::with_signer(request, &client_signer).unwrap();
-        let digest = BatchDigest::from(ids.iter(), INSTANCE).unwrap();
+        let digest = BatchDigest::new(ids.iter(), INSTANCE);
 
         let mut manager = ConsensusManager::new();
         manager.propose(INSTANCE, Vec::from(ids), fixture.ctx());
@@ -867,7 +875,7 @@ mod tests {
         let fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
         let instance: ConsensusInstance = 1;
         let batch: Vec<Signed<Request>> = vec![];
-        let digest = BatchDigest::from(batch.iter().map(|r| r.data().id()), instance).unwrap();
+        let digest = BatchDigest::new(batch.iter().map(|r| r.data().id()), instance);
         let decision = Decision::new(batch, instance);
 
         let mut map = HashMap::default();
@@ -911,7 +919,7 @@ mod tests {
         let fixture = Fixture::new(DEFAULT_ID, REPLICA_COUNT);
         let instance: ConsensusInstance = 1;
         let batch: Vec<Signed<Request>> = vec![];
-        let digest = BatchDigest::from(batch.iter().map(|r| r.data().id()), instance).unwrap();
+        let digest = BatchDigest::new(batch.iter().map(|r| r.data().id()), instance);
         let decision = Decision::new(batch, instance);
 
         let mut map = HashMap::default();
@@ -1074,7 +1082,7 @@ mod tests {
     }
 
     fn empty_digest(instance: ConsensusInstance) -> BatchDigest {
-        BatchDigest::from([].iter(), instance).unwrap()
+        BatchDigest::new([].iter(), instance)
     }
 
     fn mock_public_key() -> PublicKey {

@@ -1,12 +1,13 @@
-use std::{error::Error, fmt};
+use std::fmt;
 
 use network::{
-    crypto::signing::{PublicKey, Signable},
+    crypto::{
+        digest::Digest,
+        signing::{PublicKey, Signable},
+    },
     trust::NodeId,
 };
 use serde::{Deserialize, Serialize};
-use serialization::serialize_into_writer;
-use sha2::{Digest, Sha256};
 
 use crate::{
     common::Sequence,
@@ -14,7 +15,7 @@ use crate::{
 };
 
 /// Hash of client ID and sequence number identifying a request.
-pub type RequestId = [u8; 32];
+pub type RequestId = Digest;
 /// Reply identifier made of replica ID and sequence number.
 pub type ReplyId = (NodeId, Sequence);
 
@@ -70,16 +71,15 @@ impl Request {
 
     #[must_use]
     pub fn validate_id(&self) -> bool {
-        let recomputed_id = Self::make_id(self.client, self.sequence, &self.command);
-        recomputed_id == self.id
+        self.id == Self::make_id(self.client, self.sequence, &self.command)
     }
 
     fn make_id(client: PublicKey, sequence: Sequence, command: &Command) -> RequestId {
-        let mut hasher = Sha256::new();
-        hasher.update(client.as_bytes());
-        hasher.update(sequence.to_be_bytes());
-        hasher.update(command);
-        hasher.finalize().into()
+        Digest::maker()
+            .chain_update(client.as_bytes())
+            .chain_update(&sequence.to_be_bytes())
+            .chain_update(command)
+            .finalize()
     }
 
     /// Creates a mock request with an empty command.
@@ -123,27 +123,27 @@ impl Reply {
 }
 
 impl Signable for Request {
-    fn to_bytes(&self) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
-        let mut bytes = Vec::new();
-        serialize_into_writer(&self.command, &mut bytes)?;
-        serialize_into_writer(&self.client.as_bytes(), &mut bytes)?;
-        serialize_into_writer(&self.sequence, &mut bytes)?;
-        Ok(bytes)
+    fn digest(&self) -> Digest {
+        Digest::maker()
+            .chain_update(&self.command)
+            .chain_update(self.client.as_bytes())
+            .chain_update(&self.sequence.to_be_bytes())
+            .finalize()
     }
 }
 
 impl Signable for Reply {
-    fn to_bytes(&self) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
-        let mut bytes = Vec::new();
-        serialize_into_writer(&self.result, &mut bytes)?;
-        serialize_into_writer(&self.replica(), &mut bytes)?;
-        serialize_into_writer(&self.sequence(), &mut bytes)?;
-        Ok(bytes)
+    fn digest(&self) -> Digest {
+        Digest::maker()
+            .chain_update(&self.result)
+            .chain_update(&self.replica().to_be_bytes())
+            .chain_update(&self.sequence().to_be_bytes())
+            .finalize()
     }
 }
 
 impl fmt::Display for Request {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", hex::encode(self.id))
+        write!(f, "{}", self.id)
     }
 }

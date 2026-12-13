@@ -12,9 +12,7 @@ tokio = { version = "1.52.3", features = ["sync", "time"] }
 serde = { version = "1.0.228", features = ["derive"] }
 bytes = "1.12.1"
 log = "0.4.29"
-sha2 = "0.11.0"
 itertools = "0.15.0"
-hex = "0.4.3"
 
 network = { path = "../network/" }
 serialization = { path = "../serialization/" }

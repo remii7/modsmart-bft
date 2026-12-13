@@ -1,7 +1,10 @@
 use std::error::Error;
 
 use network::{
-    crypto::signing::{Signable, Signed},
+    crypto::{
+        digest::Digest,
+        signing::{Signable, Signed},
+    },
     trust::{NodeId, Trusted},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -16,9 +19,10 @@ use crate::{
 use mockall::automock;
 
 /// Consensus protocol message.
-pub trait ProtocolMessage: Serialize + DeserializeOwned {}
+pub trait ProtocolMessage: Serialize + DeserializeOwned + Signable {}
+
 /// Cryptographic proof associated with a [`Decision`] made by the consensus protocol.
-pub trait DecisionProof: Serialize + DeserializeOwned + Clone + Default {}
+pub trait DecisionProof: Serialize + DeserializeOwned + Signable + Clone + Default {}
 
 /// VP-Consensus primitives from the paper.
 #[cfg_attr(test, automock(type Protocol=test::MockVPProtocol; type Proof=test::MockProof;))]
@@ -89,7 +93,15 @@ impl Decision {
     }
 }
 
-impl<T: Signable + Serialize + DeserializeOwned> ProtocolMessage for Signed<T> {}
+impl Signable for Decision {
+    fn digest(&self) -> Digest {
+        let mut maker = Digest::maker().chain_update(&self.instance.to_be_bytes());
+        for signed_request in &self.value {
+            maker.update(signed_request.digest().as_bytes());
+        }
+        maker.finalize()
+    }
+}
 
 // automock forces me to define this stuff here
 #[cfg(test)]
@@ -98,9 +110,8 @@ pub(crate) mod test {
         replica::vpconsensus::{DecisionProof, ProtocolMessage},
         request::RequestId,
     };
-    use network::crypto::signing::Signable;
+    use network::crypto::{digest::Digest, signing::Signable};
     use serde::{Deserialize, Serialize};
-    use serialization::serialize;
 
     #[derive(Serialize, Deserialize)]
     pub struct MockVPProtocol(pub Vec<RequestId>);
@@ -114,10 +125,23 @@ pub(crate) mod test {
 
     impl ProtocolMessage for MockVPProtocol {}
     impl Signable for MockVPProtocol {
-        fn to_bytes(&self) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
-            serialize(&self)
+        fn digest(&self) -> Digest {
+            let mut maker = Digest::maker();
+            for id in &self.0 {
+                maker.update(id.as_bytes());
+            }
+            maker.finalize()
         }
     }
 
     impl DecisionProof for MockProof {}
+    impl Signable for MockProof {
+        fn digest(&self) -> Digest {
+            let tag: u8 = match self {
+                MockProof::Valid => 0,
+                MockProof::Invalid => 1,
+            };
+            Digest::maker().chain_update(&[tag]).finalize()
+        }
+    }
 }

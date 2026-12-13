@@ -3,6 +3,8 @@ use std::error::Error;
 use ed25519_dalek::pkcs8::{DecodePrivateKey, DecodePublicKey};
 use serde::{Deserialize, Serialize};
 
+use crate::crypto::digest::Digest;
+
 /// Type that can generate cryptographic signatures for any `Signable` type.
 #[derive(Clone)]
 pub struct PrivateKey(ed25519_dalek::SigningKey);
@@ -23,14 +25,10 @@ pub struct Signed<T> {
     signature: Signature,
 }
 
-/// Type that can be converted to a sequence of bytes for cryptographic signing.
+/// Type from which a [`Digest`] can be computed for cryptographic signing.
 pub trait Signable {
-    /// Converts this value to a sequence of bytes.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the conversion fails. Depends on the implementation.
-    fn to_bytes(&self) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>>;
+    /// Computes a [`Digest`] from the contents of this value.
+    fn digest(&self) -> Digest;
 }
 
 impl<T: Signable> Signed<T> {
@@ -81,8 +79,7 @@ impl PublicKey {
     pub fn verify(
         &self, signable: &impl Signable, signature: &Signature,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let bytes = signable.to_bytes()?;
-        self.verify_bytes(&bytes, signature)
+        self.verify_bytes(signable.digest().as_bytes(), signature)
     }
 
     /// Verifies the validity of the given signature with respect to the given sequence of bytes.
@@ -130,8 +127,7 @@ impl PrivateKey {
     pub fn sign(
         &self, signable: &impl Signable,
     ) -> Result<Signature, Box<dyn Error + Send + Sync>> {
-        let bytes = signable.to_bytes()?;
-        self.sign_bytes(&bytes)
+        self.sign_bytes(signable.digest().as_bytes())
     }
 
     /// Produces a cryptographic signature for a sequence of bytes.
@@ -200,5 +196,14 @@ impl Ord for PublicKey {
 impl PartialOrd for PublicKey {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
+    }
+}
+
+impl<T: Signable> Signable for Signed<T> {
+    fn digest(&self) -> Digest {
+        Digest::maker()
+            .chain_update(self.data().digest().as_bytes())
+            .chain_update(&self.signature().to_bytes())
+            .finalize()
     }
 }

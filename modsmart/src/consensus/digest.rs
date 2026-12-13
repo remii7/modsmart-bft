@@ -1,14 +1,11 @@
-use std::error::Error;
-
 use crate::{common::ConsensusInstance, request::RequestId, signing::Signable};
+use network::crypto::digest::Digest;
 use serde::{Deserialize, Serialize};
-use serialization::serialize;
-use sha2::{Digest, Sha256};
 
 /// Hash of a batch of requests. The 256-bit array is the actual hash, while `ConsensusInstance`
 /// is the instance number the batch was proposed in.
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq)]
-pub struct BatchDigest([u8; 32], ConsensusInstance);
+pub struct BatchDigest(Digest, ConsensusInstance);
 
 impl BatchDigest {
     /// Calculates a digest from the given request IDs and consensus instance.
@@ -16,20 +13,17 @@ impl BatchDigest {
     /// # Errors
     ///
     /// Will return an error if hashing fails.
-    pub fn from<'a>(
-        ids: impl Iterator<Item = &'a RequestId>, instance: ConsensusInstance,
-    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
-        let mut hasher = Sha256::new();
-        hasher.update(serialize(&instance)?);
+    pub fn new<'a>(ids: impl Iterator<Item = &'a RequestId>, instance: ConsensusInstance) -> Self {
+        let mut maker = Digest::maker().chain_update(&instance.to_be_bytes());
         for id in ids {
-            hasher.update(id);
+            maker.update(id.as_bytes());
         }
-        Ok(Self(hasher.finalize().into(), instance))
+        Self(maker.finalize(), instance)
     }
 }
 
 impl Signable for BatchDigest {
-    fn to_bytes(&self) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
-        serialize(self)
+    fn digest(&self) -> Digest {
+        self.0
     }
 }

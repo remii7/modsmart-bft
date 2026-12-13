@@ -66,7 +66,7 @@ impl TimerManager {
             }));
             log::trace!("Started timer: {timer}");
         } else {
-            log::warn!("A timer is already active for request {}", hex::encode(id));
+            log::warn!("A timer is already active for request {id}");
         }
     }
 
@@ -126,6 +126,6 @@ impl std::fmt::Display for Timer {
             TimerKind::First => ("first", self.id),
             TimerKind::Second => ("second", self.id),
         };
-        write!(f, "{name} ({})", hex::encode(id))
+        write!(f, "{name} ({id})")
     }
 }

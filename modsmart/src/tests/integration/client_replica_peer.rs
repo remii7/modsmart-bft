@@ -109,7 +109,7 @@ mod fixture {
 
     use bytes::Bytes;
     use network::{
-        crypto::signing::Signable,
+        crypto::{digest::Digest, signing::Signable},
         trust::{NodeId, Trusted},
     };
     use serde::{Deserialize, Serialize};
@@ -210,8 +210,11 @@ mod fixture {
     pub(crate) struct FakeProtocol((Decision, MockProof));
     impl ProtocolMessage for FakeProtocol {}
     impl Signable for FakeProtocol {
-        fn to_bytes(&self) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
-            serialize(&self.0)
+        fn digest(&self) -> Digest {
+            Digest::maker()
+                .chain_update(self.0.0.digest().as_bytes())
+                .chain_update(self.0.1.digest().as_bytes())
+                .finalize()
         }
     }
 }

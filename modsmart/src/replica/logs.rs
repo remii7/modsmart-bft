@@ -5,11 +5,13 @@ use std::{
 
 use itertools::Itertools;
 use network::{
-    crypto::signing::{PublicKey, Signable, Signed},
+    crypto::{
+        digest::Digest,
+        signing::{PublicKey, Signable, Signed},
+    },
     trust::Trusted,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serialization::serialize;
 
 use crate::{
     common::{ConsensusInstance, Sequence},
@@ -248,7 +250,14 @@ impl<TProof: DecisionProof> DecisionLog<TProof> {
 }
 
 impl<TProof: DecisionProof> Signable for DecisionLog<TProof> {
-    fn to_bytes(&self) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
-        serialize(self)
+    fn digest(&self) -> Digest {
+        let mut maker = Digest::maker();
+        for (instance, (decision, proof)) in &self.log {
+            maker = maker
+                .chain_update(&instance.to_be_bytes())
+                .chain_update(decision.digest().as_bytes())
+                .chain_update(proof.digest().as_bytes());
+        }
+        maker.finalize()
     }
 }
