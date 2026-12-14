@@ -13,10 +13,9 @@ use futures::{SinkExt, StreamExt};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{
-        mpsc::{self, error::SendError},
+        mpsc::{self},
         oneshot,
     },
-    time::timeout,
 };
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
@@ -29,9 +28,14 @@ struct Connection {
 }
 
 impl Connection {
-    /// Creates a `Connection` by wrapping the given `TcpStream` in a [`Framed`] value.
-    fn from(stream: TcpStream) -> Self {
-        Self { stream: Framed::new(stream, LengthDelimitedCodec::new()) }
+    /// Attempts connecting to the given address.
+    ///
+    /// # Errors
+    ///
+    /// Will return an error if connection fails or times out.
+    async fn try_establish(addr: SocketAddr, timeout: Duration) -> Result<Self, DynError> {
+        let stream = tokio::time::timeout(timeout, TcpStream::connect(addr)).await??;
+        Ok(Self::from(stream))
     }
 
     /// Sends the given message to the other peer.
@@ -50,6 +54,13 @@ impl Connection {
     /// Will relay any errors from [`StreamExt::next`].
     async fn receive(&mut self) -> Option<Result<BytesMut, DynError>> {
         self.stream.next().await.map(|r| r.map_err(DynError::from))
+    }
+}
+
+impl From<TcpStream> for Connection {
+    /// Creates a `Connection` by wrapping the given `TcpStream` in a [`Framed`] value.
+    fn from(stream: TcpStream) -> Self {
+        Self { stream: Framed::new(stream, LengthDelimitedCodec::new()) }
     }
 }
 
@@ -79,7 +90,7 @@ impl<A: Authenticator> TcpPeer<A> {
     ///
     /// Two async tasks will be spawned: a receiver task that listens for incoming connections
     /// and routes received messages to `to_handle`, and a sender task for transmitting messages
-    /// to other peers. The receiver will also spawn a new task for each incoming connection.
+    /// to other peers. Both sender and receiver will spawn a new task for each new connection.
     ///
     /// # Errors
     ///
@@ -141,28 +152,23 @@ impl PeerReceiver for TcpReceiver {
 
 impl<A: Authenticator> PeerSender for TcpSender<A> {
     fn send(&self, address: SocketAddr, data: Bytes) -> SendResultHandle {
-        use SenderProtocol::{AddConnection, IsConnected, Send};
-
-        let tx_command = self.tx_sender.clone();
-        let auth = self.auth.clone();
+        let (tx_send_result, rx_send_result) = oneshot::channel();
+        let signing_result: Result<(), DynError> = {
+            if self.auth.is_trusted(address) {
+                match self.auth.sign_message(data) {
+                    Err(e) => Err(e.into()),
+                    Ok(data) => self
+                        .tx_sender
+                        .try_send(SenderProtocol::Send { address, data, tx_result: tx_send_result })
+                        .map_err(DynError::from),
+                }
+            } else {
+                Err(PeerError::UnknownPeer(address).into())
+            }
+        };
 
         tokio::spawn(async move {
-            if !auth.is_trusted(address) {
-                return Err(DynError::from(PeerError::UnknownPeer(address)));
-            }
-
-            let (tx_connected, rx_connected) = oneshot::channel();
-            let () = tx_command.send(IsConnected { address, tx_result: tx_connected }).await?;
-            if !rx_connected.await? {
-                let Ok(connection) = try_connect(address).await else {
-                    return Err(DynError::from(PeerError::ConnectionFailed(address)));
-                };
-                let () = tx_command.send(AddConnection { address, connection }).await?;
-            }
-
-            let data = auth.sign_message(data)?;
-            let (tx_send_result, rx_send_result) = oneshot::channel();
-            let () = tx_command.send(Send { address, data, tx_result: tx_send_result }).await?;
+            signing_result?;
             rx_send_result.await?
         })
     }
@@ -176,20 +182,12 @@ impl<A: Authenticator> PeerSender for TcpSender<A> {
     }
 }
 
-#[inline]
-async fn try_connect(to: SocketAddr) -> Result<Connection, DynError> {
-    let stream = timeout(CONNECTION_TIMEOUT, TcpStream::connect(to)).await??;
-    Ok(Connection::from(stream))
-}
-
 enum SenderProtocol {
-    IsConnected { address: SocketAddr, tx_result: oneshot::Sender<bool> },
-    AddConnection { address: SocketAddr, connection: Connection },
     Send { address: SocketAddr, data: Bytes, tx_result: oneshot::Sender<Result<(), DynError>> },
 }
 
 struct SenderActor {
-    connections: HashMap<SocketAddr, Connection>,
+    connections: HashMap<SocketAddr, mpsc::UnboundedSender<SenderProtocol>>,
     rx_handle: mpsc::Receiver<SenderProtocol>,
 }
 
@@ -200,28 +198,37 @@ impl SenderActor {
 
     async fn run(&mut self) {
         while let Some(msg) = self.rx_handle.recv().await {
-            self.handle_message(msg).await;
+            self.handle_message(msg);
         }
     }
 
     #[inline]
-    async fn handle_message(&mut self, msg: SenderProtocol) {
+    fn handle_message(&mut self, msg: SenderProtocol) {
         match msg {
-            SenderProtocol::IsConnected { address, tx_result } => {
-                let _ = tx_result.send(self.connections.contains_key(&address));
+            SenderProtocol::Send { address, .. } => {
+                let tx_conn = self.connections.entry(address).or_insert_with(|| {
+                    let (tx, rx) = mpsc::unbounded_channel();
+                    tokio::spawn(on_outbound_connection(rx));
+                    tx
+                });
+                let _ = tx_conn.send(msg);
             }
-            SenderProtocol::AddConnection { address, connection } => {
-                self.connections.insert(address, connection);
-            }
+        }
+    }
+}
+
+async fn on_outbound_connection(mut rx: mpsc::UnboundedReceiver<SenderProtocol>) {
+    let mut conn: Option<Connection> = None;
+    while let Some(msg) = rx.recv().await {
+        match msg {
             SenderProtocol::Send { address, data, tx_result } => {
-                let Some(conn) = self.connections.get_mut(&address) else {
-                    let _ = tx_result.send(Err(DynError::from(SendError(address))));
-                    return;
-                };
-                let send_result = conn.send(data).await;
-                if send_result.is_err() {
-                    self.connections.remove(&address);
+                if conn.is_none() {
+                    conn = Connection::try_establish(address, CONNECTION_TIMEOUT).await.ok();
                 }
+                let send_result = match &mut conn {
+                    None => Err(PeerError::ConnectionFailed(address).into()),
+                    Some(c) => c.send(data).await.inspect_err(|_| conn = None),
+                };
                 let _ = tx_result.send(send_result);
             }
         }
@@ -243,14 +250,18 @@ impl ReceiverActor {
                 log::debug!("Connection attempt from {addr}");
                 let tx_handle = tx_handle.clone();
                 let auth = auth.clone();
-                tokio::spawn(on_connection(Connection::from(stream), addr, tx_handle, auth));
+                tokio::spawn(on_inbound_connection(
+                    Connection::from(stream),
+                    addr,
+                    tx_handle,
+                    auth,
+                ));
             }
         }
     }
 }
 
-#[inline]
-async fn on_connection<A: Authenticator>(
+async fn on_inbound_connection<A: Authenticator>(
     mut connection: Connection, from: SocketAddr, tx_handle: mpsc::Sender<Message>, auth: Arc<A>,
 ) {
     let _: Result<(), DynError> = async move {
@@ -309,7 +320,7 @@ mod tests {
         let ips = ips(&["127.0.0.1:5000", "127.0.0.1:5001"]);
         let mut auth = MockAuthenticator::new();
         auth.expect_is_trusted().return_const(true);
-        auth.expect_sign_message().never();
+        auth.expect_sign_message().returning(Ok);
         auth.expect_verify_message().never();
 
         let peer1 = make_peer(ips[0], auth).unwrap();
@@ -370,7 +381,7 @@ mod tests {
         let others = ips(&["127.0.0.1:5001", "127.0.0.1:6000"]);
         let mut auth = MockAuthenticator::new();
         auth.expect_is_trusted().return_const(true);
-        auth.expect_sign_message().never();
+        auth.expect_sign_message().returning(Ok);
         auth.expect_verify_message().never();
 
         let peer1 = make_peer(my_ip.parse().unwrap(), auth).unwrap();

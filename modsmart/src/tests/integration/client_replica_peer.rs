@@ -17,7 +17,7 @@ const DEFAULT_CLIENT_COUNT: usize = 1;
 const DEFAULT_REPLICA_COUNT: usize = 4;
 const DEFAULT_ASSERT_WAIT: Duration = Duration::from_millis(750);
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn receive_expected_reply_using_only_correct_replicas() {
     let (mut fixture, tasks) = setup_correct_replicas_for_echo(DEFAULT_REPLICA_COUNT);
     let mut client = fixture.create_client();
@@ -32,7 +32,7 @@ async fn receive_expected_reply_using_only_correct_replicas() {
     assert_tasks_do_not_panic(tasks, DEFAULT_ASSERT_WAIT).await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn cannot_reach_reply_quorum_with_1_correct_replica_and_3_unresponsive() {
     // Pretending the other 3 are dead
     let (mut fixture, tasks) = setup_correct_replicas_for_echo(1);
@@ -45,7 +45,7 @@ async fn cannot_reach_reply_quorum_with_1_correct_replica_and_3_unresponsive() {
     assert_tasks_do_not_panic(tasks, DEFAULT_ASSERT_WAIT).await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn faulty_leader_triggers_a_regency_change_with_3_correct_replicas() {
     let mut fixture = Fixture::new(DEFAULT_CLIENT_COUNT, DEFAULT_REPLICA_COUNT);
     let mut client = fixture.create_client();

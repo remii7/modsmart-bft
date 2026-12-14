@@ -33,9 +33,6 @@ async fn total_order_is_satisfied_across_all_replicas() {
         });
     }
 
-    // Wait for replicas to start listening
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    tokio::task::yield_now().await;
     let mut client = fixture.create_client();
 
     let ops = (0..i64::try_from(REQUEST_COUNT).unwrap()).map(Op::Nop);
