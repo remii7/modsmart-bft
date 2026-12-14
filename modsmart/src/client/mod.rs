@@ -74,7 +74,7 @@ impl<S: PeerSender> Client<S> {
     /// potentially count them towards the reply quorum of the request that shares their sequence
     /// number.
     async fn listen(mut receiver: impl PeerReceiver, aggregator: Arc<Aggregator>) {
-        while let Some(msg) = receiver.rx().recv().await {
+        while let Some(msg) = receiver.recv().await {
             match deserialize::<Reply>(&msg.data) {
                 Ok(reply) => aggregator.process(reply),
                 Err(e) => log::warn!("Invalid reply: {e}"),
@@ -205,8 +205,7 @@ mod tests {
         let (mut sender, mut receiver) = (MockSender::new(), MockReceiver::new());
         sender.expect_send().returning(|_, _| tokio::spawn(async { Ok(()) }));
         sender.expect_broadcast().returning(|_, _| vec![]);
-        let (tx, rx) = mpsc::channel(32);
-        receiver.expect_rx().return_var(rx);
+        let tx = receiver.configure_mock_recv(32);
 
         let (client_privkey, _) = derive_private_public_keys(&generate_key_pair());
         let replica_pairs: Vec<_> = (0..replica_count).map(|_| generate_key_pair()).collect();

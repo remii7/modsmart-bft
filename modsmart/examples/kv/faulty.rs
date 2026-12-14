@@ -90,7 +90,7 @@ where
 
         loop {
             tokio::select! {
-                Some(msg) = self.receiver.rx().recv() => self.on_message(msg),
+                Some(msg) = self.receiver.recv() => self.on_message(msg),
                 _ = timer.tick() => self.do_something_byzantine(),
             }
         }

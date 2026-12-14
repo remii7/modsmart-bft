@@ -178,7 +178,7 @@ where
                     self.handle_second_timeouts(second);
                     timeouts.clear();
                 },
-                Some(msg) = self.receiver.rx().recv() => {
+                Some(msg) = self.receiver.recv() => {
                     if let Ok(request) = deserialize::<Signed<Request>>(&msg.data) {
                         self.handle_request(request);
                         continue;
@@ -527,8 +527,7 @@ mod tests {
         let mut replica = fixture.create_default_replica(MY_ID);
         set_default_consensus_expectations(&mut replica);
 
-        let (replica_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
-        replica.receiver.expect_rx().return_var(rx);
+        let replica_to_replica = replica.receiver.configure_mock_recv(CHANNEL_SIZE);
         // Expected to execute once upon reaching the Stop quorum.
         replica.sender.expect_send().return_once(|_, msg| {
             assert!(deserialize::<Reply>(&msg).is_err(), "Made it past the sync phase");
@@ -594,8 +593,7 @@ mod tests {
         let mut replica = fixture.create_default_replica(MY_ID);
         set_default_consensus_expectations(&mut replica);
 
-        let (replica_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
-        replica.receiver.expect_rx().return_var(rx);
+        let replica_to_replica = replica.receiver.configure_mock_recv(CHANNEL_SIZE);
         // Executed once upon reaching the quorum
         replica.sender.expect_send().return_once(|_, _| tokio::spawn(async { Ok(()) }));
         // Should never be executed when rejecting StopData
@@ -1043,10 +1041,8 @@ mod tests {
     fn run_replica(
         mut replica: Replica<MockState, MockSender, MockReceiver, MockVPConsensus>,
     ) -> (mpsc::Sender<Message>, JoinHandle<()>) {
-        let (client_to_replica, rx) = mpsc::channel(CHANNEL_SIZE);
-        replica.receiver.expect_rx().return_var(rx);
         (
-            client_to_replica,
+            replica.receiver.configure_mock_recv(CHANNEL_SIZE),
             tokio::spawn(async move {
                 replica.listen().await;
             }),

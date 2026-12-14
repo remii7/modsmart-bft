@@ -124,11 +124,7 @@ impl Reply {
 
 impl Signable for Request {
     fn digest(&self) -> Digest {
-        Digest::maker()
-            .chain_update(&self.command)
-            .chain_update(self.client.as_bytes())
-            .chain_update(&self.sequence.to_be_bytes())
-            .finalize()
+        self.id
     }
 }
 

@@ -4,7 +4,7 @@ use core::fmt;
 use std::{error::Error, net::SocketAddr};
 
 use bytes::Bytes;
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::task::JoinHandle;
 
 use crate::common::DynError;
 
@@ -28,8 +28,8 @@ pub trait PeerSender {
 
 /// Network node that can receive messages from the network.
 pub trait PeerReceiver {
-    /// Returns the receiver channel on which other peers' incoming messages will be routed to.
-    fn rx(&mut self) -> &mut mpsc::Receiver<Message>;
+    /// Waits for incoming messages from other peers.
+    fn recv(&mut self) -> impl Future<Output = Option<Message>> + Send;
 }
 
 /// Message received from a peer. Its contents are in a serialized format established by the

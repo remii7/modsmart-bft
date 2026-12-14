@@ -1,10 +1,9 @@
-use std::{net::SocketAddr, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use bytes::Bytes;
-use tokio::sync::mpsc;
-
 use mockall::mock;
 use network::peer::{BroadcastResultHandle, Message, PeerReceiver, PeerSender, SendResultHandle};
+use tokio::sync::{Mutex, mpsc};
 
 use crate::replica::{fair::Fair, logs::RequestsById};
 
@@ -18,7 +17,19 @@ mock! {
 mock! {
     pub Receiver {}
     impl PeerReceiver for Receiver {
-        fn rx(&mut self) -> &mut mpsc::Receiver<Message>;
+        fn recv(&mut self) -> impl Future<Output = Option<Message>> + Send;
+    }
+}
+
+impl MockReceiver {
+    pub(crate) fn configure_mock_recv(&mut self, buffer: usize) -> mpsc::Sender<Message> {
+        let (tx, rx) = mpsc::channel(buffer);
+        let rx = Arc::new(Mutex::new(rx));
+        self.expect_recv().returning(move || {
+            let rx = rx.clone();
+            Box::pin(async move { rx.lock().await.recv().await })
+        });
+        tx
     }
 }
 

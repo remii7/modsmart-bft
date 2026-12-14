@@ -125,8 +125,8 @@ impl<A: Authenticator> From<TcpPeer<A>> for (TcpSender<A>, TcpReceiver) {
 
 impl<A: Authenticator> PeerReceiver for TcpPeer<A> {
     #[inline]
-    fn rx(&mut self) -> &mut mpsc::Receiver<Message> {
-        self.receiver.rx()
+    async fn recv(&mut self) -> Option<Message> {
+        self.receiver.recv().await
     }
 }
 
@@ -143,8 +143,8 @@ impl<A: Authenticator> PeerSender for TcpPeer<A> {
 }
 
 impl PeerReceiver for TcpReceiver {
-    fn rx(&mut self) -> &mut mpsc::Receiver<Message> {
-        &mut self.rx_handle
+    async fn recv(&mut self) -> Option<Message> {
+        self.rx_handle.recv().await
     }
 }
 
@@ -363,7 +363,7 @@ mod tests {
 
         tokio::task::yield_now().await;
         peer1.send(ips[1], Bytes::from(TEST_STRING));
-        let res = match timeout(Duration::from_millis(250), peer2.rx().recv()).await {
+        let res = match timeout(Duration::from_millis(250), peer2.recv()).await {
             Ok(r) => String::from_utf8(r.unwrap().data.to_vec()).unwrap(),
             Err(e) => panic!("{e}"),
         };
@@ -431,7 +431,7 @@ mod tests {
             assert!(r.await.unwrap().is_ok());
         }
         for mut p in [peer1, peer2] {
-            let res = match timeout(Duration::from_millis(250), p.rx().recv()).await {
+            let res = match timeout(Duration::from_millis(250), p.recv()).await {
                 Ok(r) => String::from_utf8(r.unwrap().data.to_vec()).unwrap(),
                 Err(e) => panic!("{e}"),
             };
@@ -448,7 +448,7 @@ mod tests {
         auth.expect_verify_message().never();
 
         let mut peer1 = make_peer(ip.parse().unwrap(), auth).unwrap();
-        assert!(timeout(Duration::from_millis(250), peer1.rx().recv()).await.is_err());
+        assert!(timeout(Duration::from_millis(250), peer1.recv()).await.is_err());
     }
 
     mod helpers {
