@@ -112,16 +112,16 @@ where
         if let Ok(sync) = deserialize::<Synchronization<C::Proof>>(&msg.data) {
             match sync {
                 Synchronization::Stop(reg, _) => {
-                    log::info!("Captured Stop from {}", id);
+                    log::info!("Captured Stop from {id}");
                     self.last_regency = self.last_regency.max(reg);
                 }
                 Synchronization::StopData(reg, log) => {
-                    log::info!("Captured StopData + log from {}", id);
+                    log::info!("Captured StopData + log from {id}");
                     self.last_regency = self.last_regency.max(reg);
                     self.captured_logs.insert(id, log);
                 }
                 Synchronization::Sync(reg, logs) => {
-                    log::info!("Captured Sync + logs from {}", id);
+                    log::info!("Captured Sync + logs from {id}");
                     self.last_regency = self.last_regency.max(reg);
                     self.captured_logs.extend(logs);
                 }

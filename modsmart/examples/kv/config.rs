@@ -48,7 +48,7 @@ impl IntermediateData {
                 let addr = format!("{}:{}", u.address, u.port).parse().unwrap();
                 let key_file = format!("{}.pem", u.public_key);
                 let key = read_public_key(&config_path.join(public_dir).join(key_file.as_str()))
-                    .expect(format!("Failed to read public key {key_file}").as_str());
+                    .unwrap_or_else(|_| panic!("Failed to read public key {key_file}"));
                 (addr, key)
             })
             .collect();

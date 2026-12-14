@@ -15,8 +15,8 @@ use network::{
 const MAX_BATCH: usize = 10;
 
 enum ReplicaType {
-    Correct(Replica<StateWrapper, TcpSender<StandardAuth>, TcpReceiver, ConsensusManager>),
-    Faulty(FaultyReplica<TcpSender<StandardAuth>, TcpReceiver, ConsensusManager>),
+    Correct(Box<Replica<StateWrapper, TcpSender<StandardAuth>, TcpReceiver, ConsensusManager>>),
+    Faulty(Box<FaultyReplica<TcpSender<StandardAuth>, TcpReceiver, ConsensusManager>>),
 }
 
 pub struct KVBackend {
@@ -44,13 +44,15 @@ impl KVBackend {
             .expect("Failed to build replica config");
 
         let stub = match replica_type {
-            "replica" => ReplicaType::Correct(Replica::new(
+            "replica" => ReplicaType::Correct(Box::new(Replica::new(
                 ConsensusManager::new(),
                 config,
                 StateWrapper::new(),
                 peer.into(),
-            )),
-            "faulty-replica" => ReplicaType::Faulty(FaultyReplica::new(config, peer.into())),
+            ))),
+            "faulty-replica" => {
+                ReplicaType::Faulty(Box::new(FaultyReplica::new(config, peer.into())))
+            }
             _ => panic!("Unexpected replica type"),
         };
 
