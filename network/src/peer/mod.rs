@@ -1,3 +1,5 @@
+pub mod tcp;
+
 use core::fmt;
 use std::{error::Error, net::SocketAddr};
 

@@ -7,7 +7,7 @@ use std::{error::Error, sync::Arc};
 use bytes::Bytes;
 use network::{
     crypto::signing::{PublicKey, Signed},
-    p2p::peer::{PeerReceiver, PeerSender},
+    peer::{PeerReceiver, PeerSender},
 };
 use serialization::{deserialize, serialize};
 use tokio::sync::mpsc;
@@ -98,7 +98,7 @@ mod tests {
     use bytes::Bytes;
     use network::{
         crypto::keygen::{derive_private_public_keys, generate_key_pair},
-        p2p::peer::*,
+        peer::*,
         trust::Trusted,
     };
     use serialization::serialize;

@@ -1,6 +1,6 @@
 use modsmart::{
     common::{self, RegencyNumber},
-    p2p::peer::{Message, PeerReceiver, PeerSender},
+    peer::{Message, PeerReceiver, PeerSender},
     replica::{
         config::ReplicaConfig,
         logs::{DecisionLog, RequestsById},

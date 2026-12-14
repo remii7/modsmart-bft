@@ -2,5 +2,5 @@
 
 pub mod common;
 pub mod crypto;
-pub mod p2p;
+pub mod peer;
 pub mod trust;

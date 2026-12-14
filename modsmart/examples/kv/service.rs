@@ -7,9 +7,9 @@ use modsmart::{
 };
 
 use crate::{config::SetupParams, faulty::FaultyReplica, model::StateWrapper};
-use network::p2p::{
-    auth_impl::StandardAuth,
-    tcp::{TcpPeer, TcpReceiver, TcpSender},
+use network::{
+    crypto::auth::standard_auth::StandardAuth,
+    peer::tcp::{TcpPeer, TcpReceiver, TcpSender},
 };
 
 const MAX_BATCH: usize = 10;

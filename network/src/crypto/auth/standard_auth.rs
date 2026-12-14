@@ -108,11 +108,13 @@ mod tests {
 
     use crate::{
         crypto::{
-            auth::Authenticator,
+            auth::{
+                Authenticator,
+                standard_auth::{StandardAuth, extract_components},
+            },
             keygen::{derive_private_public_keys, generate_key_pair},
             signing::PublicKey,
         },
-        p2p::auth_impl::{StandardAuth, extract_components},
         trust::Trusted,
     };
 

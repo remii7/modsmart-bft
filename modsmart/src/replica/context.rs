@@ -1,4 +1,4 @@
-use network::p2p::peer::PeerSender;
+use network::peer::PeerSender;
 
 use crate::{
     replica::{

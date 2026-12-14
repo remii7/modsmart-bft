@@ -492,7 +492,7 @@ mod tests {
             message::{ConsensusMessage, ConsensusMessageKind},
             prepare_quorum,
         },
-        p2p::peer::{BroadcastResultHandle, PeerSender, SendResultHandle},
+        peer::{BroadcastResultHandle, PeerSender, SendResultHandle},
         replica::{
             config::ReplicaConfig,
             context::ReplicaContext,

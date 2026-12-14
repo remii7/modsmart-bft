@@ -6,9 +6,9 @@ use modsmart::{
     state::CommandResult,
 };
 
-use network::p2p::{
-    auth_impl::StandardAuth,
-    tcp::{TcpPeer, TcpSender},
+use network::{
+    crypto::auth::standard_auth::StandardAuth,
+    peer::tcp::{TcpPeer, TcpSender},
 };
 use serialization::{deserialize, serialize};
 use tokio::time::timeout;

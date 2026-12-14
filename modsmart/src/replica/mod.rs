@@ -24,7 +24,7 @@ use std::{mem, net::SocketAddr};
 use bytes::Bytes;
 use network::{
     crypto::signing::Signed,
-    p2p::peer::{PeerReceiver, PeerSender},
+    peer::{PeerReceiver, PeerSender},
     trust::NodeId,
 };
 use serialization::{deserialize, serialize};
@@ -454,7 +454,7 @@ mod tests {
             keygen::{derive_private_public_keys, generate_key_pair},
             signing::{PrivateKey, PublicKey, Signed},
         },
-        p2p::peer::*,
+        peer::*,
         trust::{NodeId, Trusted},
     };
     use serde::Serialize;

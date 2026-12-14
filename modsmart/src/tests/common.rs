@@ -4,9 +4,7 @@ use bytes::Bytes;
 use tokio::sync::mpsc;
 
 use mockall::mock;
-use network::p2p::peer::{
-    BroadcastResultHandle, Message, PeerReceiver, PeerSender, SendResultHandle,
-};
+use network::peer::{BroadcastResultHandle, Message, PeerReceiver, PeerSender, SendResultHandle};
 
 use crate::replica::{fair::Fair, logs::RequestsById};
 

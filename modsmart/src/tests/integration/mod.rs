@@ -6,13 +6,11 @@ use std::{sync::Arc, time::Duration};
 use itertools::Itertools;
 use network::{
     crypto::{
+        auth::standard_auth::StandardAuth,
         keygen::{derive_private_public_keys, generate_key_pair},
         signing::PrivateKey,
     },
-    p2p::{
-        auth_impl::StandardAuth,
-        tcp::{TcpPeer, TcpReceiver, TcpSender},
-    },
+    peer::tcp::{TcpPeer, TcpReceiver, TcpSender},
     trust::{NodeId, Trusted},
 };
 

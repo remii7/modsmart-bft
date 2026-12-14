@@ -1,9 +1,7 @@
 use crate::{
     common::DynError,
     crypto::auth::Authenticator,
-    p2p::peer::{
-        BroadcastResultHandle, Message, PeerError, PeerReceiver, PeerSender, SendResultHandle,
-    },
+    peer::{BroadcastResultHandle, Message, PeerError, PeerReceiver, PeerSender, SendResultHandle},
 };
 
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
@@ -299,10 +297,7 @@ mod tests {
 
     use crate::{
         crypto::auth::MockAuthenticator,
-        p2p::{
-            peer::{PeerReceiver, PeerSender},
-            tcp::tests::helpers::*,
-        },
+        peer::{PeerReceiver, PeerSender, tcp::tests::helpers::*},
     };
 
     const TEST_STRING: &str = "test";
@@ -459,12 +454,10 @@ mod tests {
     mod helpers {
         use std::{net::SocketAddr, sync::Arc};
 
-        use crate::common::DynError;
-        use crate::crypto::auth::Authenticator;
-
-        use crate::p2p::{
-            peer::{PeerReceiver, PeerSender},
-            tcp::TcpPeer,
+        use crate::{
+            common::DynError,
+            crypto::auth::Authenticator,
+            peer::{PeerReceiver, PeerSender, tcp::TcpPeer},
         };
 
         pub(crate) fn ips(addrs: &[&str]) -> Vec<SocketAddr> {

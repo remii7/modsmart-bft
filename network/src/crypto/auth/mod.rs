@@ -1,3 +1,5 @@
+pub mod standard_auth;
+
 use std::{error::Error, fmt, net::SocketAddr};
 
 use crate::common::DynError;
