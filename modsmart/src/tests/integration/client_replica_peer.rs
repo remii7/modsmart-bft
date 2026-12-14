@@ -13,15 +13,18 @@ use crate::{
     },
 };
 
+const DEFAULT_CLIENT_COUNT: usize = 1;
 const DEFAULT_REPLICA_COUNT: usize = 4;
 const DEFAULT_ASSERT_WAIT: Duration = Duration::from_millis(750);
 
 #[tokio::test]
 async fn receive_expected_reply_using_only_correct_replicas() {
     let (mut fixture, tasks) = setup_correct_replicas_for_echo(DEFAULT_REPLICA_COUNT);
+    let mut client = fixture.create_client();
     let echo_string = b"hi";
-    fixture.client.invoke(echo_string.to_vec()).expect("Invoke failed");
-    let (_, result) = timeout(Duration::from_secs(5), fixture.client.recv_result())
+
+    client.invoke(echo_string.to_vec()).expect("Invoke failed");
+    let (_, result) = timeout(Duration::from_secs(5), client.recv_result())
         .await
         .expect("Elapsed")
         .expect("Failed to receive reply");
@@ -33,16 +36,19 @@ async fn receive_expected_reply_using_only_correct_replicas() {
 async fn cannot_reach_reply_quorum_with_1_correct_replica_and_3_unresponsive() {
     // Pretending the other 3 are dead
     let (mut fixture, tasks) = setup_correct_replicas_for_echo(1);
+    let mut client = fixture.create_client();
     let echo_string = b"hi";
-    fixture.client.invoke(echo_string.to_vec()).expect("Invoke failed");
-    let res = timeout(Duration::from_millis(500), fixture.client.recv_result()).await;
+
+    client.invoke(echo_string.to_vec()).expect("Invoke failed");
+    let res = timeout(Duration::from_millis(500), client.recv_result()).await;
     assert!(res.is_err());
     assert_tasks_do_not_panic(tasks, DEFAULT_ASSERT_WAIT).await;
 }
 
 #[tokio::test]
 async fn faulty_leader_triggers_a_regency_change_with_3_correct_replicas() {
-    let mut fixture = Fixture::new(DEFAULT_REPLICA_COUNT);
+    let mut fixture = Fixture::new(DEFAULT_CLIENT_COUNT, DEFAULT_REPLICA_COUNT);
+    let mut client = fixture.create_client();
     let mut set = JoinSet::new();
 
     // Spawning a faulty leader that prevents all replicas from reaching a consensus
@@ -70,8 +76,8 @@ async fn faulty_leader_triggers_a_regency_change_with_3_correct_replicas() {
     }
 
     let echo_string = b"hi";
-    fixture.client.invoke(echo_string.to_vec()).expect("Invoke failed");
-    let (_, result) = timeout(Duration::from_secs(5), fixture.client.recv_result())
+    client.invoke(echo_string.to_vec()).expect("Invoke failed");
+    let (_, result) = timeout(Duration::from_secs(5), client.recv_result())
         .await
         .expect("Elapsed")
         .expect("Failed to receive reply");
@@ -80,7 +86,7 @@ async fn faulty_leader_triggers_a_regency_change_with_3_correct_replicas() {
 }
 
 fn setup_correct_replicas_for_echo(correct: usize) -> (Fixture, JoinSet<()>) {
-    let mut fixture = Fixture::new(DEFAULT_REPLICA_COUNT);
+    let mut fixture = Fixture::new(DEFAULT_CLIENT_COUNT, DEFAULT_REPLICA_COUNT);
     let mut set = JoinSet::new();
 
     for _ in 0..correct {

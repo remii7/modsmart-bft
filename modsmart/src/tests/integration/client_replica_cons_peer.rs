@@ -7,15 +7,16 @@ use crate::{
     tests::{common::assert_tasks_do_not_panic, integration::Fixture},
 };
 
+const DEFAULT_CLIENT_COUNT: usize = 1;
 const DEFAULT_REPLICA_COUNT: usize = 4;
 const DEFAULT_ASSERT_WAIT: Duration = Duration::from_millis(750);
 const REQUEST_COUNT: usize = 100;
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn total_order_is_satisfied_across_all_replicas() {
     use fixture::{Op, OpTracker, ReplicaResult};
 
-    let mut fixture = Fixture::new(DEFAULT_REPLICA_COUNT);
+    let mut fixture = Fixture::new(DEFAULT_CLIENT_COUNT, DEFAULT_REPLICA_COUNT);
     let mut set = JoinSet::new();
     let mut results = Vec::new();
 
@@ -35,11 +36,12 @@ async fn total_order_is_satisfied_across_all_replicas() {
     // Wait for replicas to start listening
     tokio::time::sleep(Duration::from_secs(1)).await;
     tokio::task::yield_now().await;
+    let mut client = fixture.create_client();
 
     let ops = (0..i64::try_from(REQUEST_COUNT).unwrap()).map(Op::Nop);
     for op in ops.clone() {
         let cmd = serialize(&op).unwrap();
-        fixture.client.invoke(cmd).expect("Invoke failed");
+        client.invoke(cmd).expect("Invoke failed");
     }
 
     timeout(Duration::from_secs(20), async {
