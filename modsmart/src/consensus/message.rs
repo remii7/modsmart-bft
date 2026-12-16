@@ -81,7 +81,7 @@ impl ConsensusMessage {
         if self.regency() != ctx.regency.current() || from != ctx.regency.leader_id() {
             return Err("Invalid regency or leader".into());
         }
-        ctx.requests.validate_proposed_batch(batch.iter(), ctx.state, &ctx.config.clients)
+        ctx.requests.validate_proposed_batch(batch.iter(), ctx.state, ctx.auth.clients())
     }
 
     pub(crate) fn is_valid_prepare(
@@ -91,7 +91,7 @@ impl ConsensusMessage {
         let ConsensusMessageKind::Prepare(signed_digest) = self.kind() else {
             return false;
         };
-        let Some(key) = ctx.config.replicas.public_key_by_id(from) else {
+        let Some(key) = ctx.auth.replicas().public_key_by_id(from) else {
             return false;
         };
         self.regency() == ctx.regency.current()
@@ -106,7 +106,7 @@ impl ConsensusMessage {
         let ConsensusMessageKind::Commit(signed_digest) = self.kind() else {
             return false;
         };
-        let Some(key) = ctx.config.replicas.public_key_by_id(from) else {
+        let Some(key) = ctx.auth.replicas().public_key_by_id(from) else {
             return false;
         };
         self.regency() == ctx.regency.current()

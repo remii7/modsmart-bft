@@ -65,8 +65,7 @@ impl From<TcpStream> for Connection {
 /// [`PeerSender`] implementation that uses a user-defined authentication model and is based on
 /// TCP sockets.
 #[derive(Clone)]
-pub struct TcpSender<A: Authenticator> {
-    auth: Arc<A>,
+pub struct TcpSender {
     tx_sender: mpsc::Sender<SenderProtocol>,
 }
 
@@ -76,12 +75,12 @@ pub struct TcpReceiver {
 }
 
 /// Combines [`TcpSender`] and [`TcpReceiver`].
-pub struct TcpPeer<A: Authenticator> {
-    sender: TcpSender<A>,
+pub struct TcpPeer {
+    sender: TcpSender,
     receiver: TcpReceiver,
 }
 
-impl<A: Authenticator> TcpPeer<A> {
+impl TcpPeer {
     /// Creates a new [`TcpPeer`] instance whose listening socket will be bound to `bind_addr`. It
     /// will use the given [`Authenticator`] to validate incoming and outgoing connections.
     /// Needs to be called inside a Tokio runtime.
@@ -93,7 +92,9 @@ impl<A: Authenticator> TcpPeer<A> {
     /// # Errors
     ///
     /// This function will return an error if the socket configuration fails.
-    pub fn new(bind_addr: SocketAddr, auth_model: Arc<A>) -> Result<Self, DynError> {
+    pub fn new<A: Authenticator>(
+        bind_addr: SocketAddr, auth_model: &Arc<A>,
+    ) -> Result<Self, DynError> {
         let (tx_handle, rx_handle) = mpsc::channel(PEER_CHANNEL_BUFFER);
         let (tx_sender, rx_sender) = mpsc::channel(PEER_CHANNEL_BUFFER);
 
@@ -106,31 +107,29 @@ impl<A: Authenticator> TcpPeer<A> {
             ReceiverActor::new().run(listener, auth, tx_handle).await;
         });
 
+        let auth = auth_model.clone();
         tokio::spawn(async move {
-            SenderActor::new(rx_sender).run().await;
+            SenderActor::new().run(rx_sender, HashMap::new(), auth).await;
         });
 
-        Ok(TcpPeer {
-            sender: TcpSender { tx_sender, auth: auth_model },
-            receiver: TcpReceiver { rx_handle },
-        })
+        Ok(TcpPeer { sender: TcpSender { tx_sender }, receiver: TcpReceiver { rx_handle } })
     }
 }
 
-impl<A: Authenticator> From<TcpPeer<A>> for (TcpSender<A>, TcpReceiver) {
-    fn from(value: TcpPeer<A>) -> Self {
+impl From<TcpPeer> for (TcpSender, TcpReceiver) {
+    fn from(value: TcpPeer) -> Self {
         (value.sender, value.receiver)
     }
 }
 
-impl<A: Authenticator> PeerReceiver for TcpPeer<A> {
+impl PeerReceiver for TcpPeer {
     #[inline]
     async fn recv(&mut self) -> Option<Message> {
         self.receiver.recv().await
     }
 }
 
-impl<A: Authenticator> PeerSender for TcpPeer<A> {
+impl PeerSender for TcpPeer {
     #[inline]
     fn send(&self, to: SocketAddr, data: Bytes) -> SendResultHandle {
         self.sender.send(to, data)
@@ -148,25 +147,17 @@ impl PeerReceiver for TcpReceiver {
     }
 }
 
-impl<A: Authenticator> PeerSender for TcpSender<A> {
+impl PeerSender for TcpSender {
     fn send(&self, address: SocketAddr, data: Bytes) -> SendResultHandle {
         let (tx_send_result, rx_send_result) = oneshot::channel();
-        let signing_result: Result<(), DynError> = {
-            if self.auth.is_trusted(address) {
-                match self.auth.sign_message(data) {
-                    Err(e) => Err(e.into()),
-                    Ok(data) => self
-                        .tx_sender
-                        .try_send(SenderProtocol::Send { address, data, tx_result: tx_send_result })
-                        .map_err(DynError::from),
-                }
-            } else {
-                Err(PeerError::UnknownPeer(address).into())
-            }
+        let send_command_result: Result<(), DynError> = {
+            self.tx_sender
+                .try_send(SenderProtocol::Send { address, data, tx_result: tx_send_result })
+                .map_err(DynError::from)
         };
 
         tokio::spawn(async move {
-            signing_result?;
+            send_command_result?;
             rx_send_result.await?
         })
     }
@@ -184,42 +175,50 @@ enum SenderProtocol {
     Send { address: SocketAddr, data: Bytes, tx_result: oneshot::Sender<Result<(), DynError>> },
 }
 
-struct SenderActor {
-    connections: HashMap<SocketAddr, mpsc::UnboundedSender<SenderProtocol>>,
-    rx_handle: mpsc::Receiver<SenderProtocol>,
-}
+struct SenderActor {}
 
 impl SenderActor {
-    fn new(rx_handle: mpsc::Receiver<SenderProtocol>) -> Self {
-        SenderActor { rx_handle, connections: HashMap::new() }
+    fn new() -> Self {
+        SenderActor {}
     }
 
-    async fn run(&mut self) {
-        while let Some(msg) = self.rx_handle.recv().await {
-            self.handle_message(msg);
-        }
-    }
-
-    #[inline]
-    fn handle_message(&mut self, msg: SenderProtocol) {
-        match msg {
-            SenderProtocol::Send { address, .. } => {
-                let tx_conn = self.connections.entry(address).or_insert_with(|| {
-                    let (tx, rx) = mpsc::unbounded_channel();
-                    tokio::spawn(on_outbound_connection(rx));
-                    tx
-                });
-                let _ = tx_conn.send(msg);
+    async fn run<A: Authenticator>(
+        &mut self, mut rx_handle: mpsc::Receiver<SenderProtocol>,
+        mut connections: HashMap<SocketAddr, mpsc::UnboundedSender<SenderProtocol>>, auth: Arc<A>,
+    ) {
+        while let Some(msg) = rx_handle.recv().await {
+            match msg {
+                SenderProtocol::Send { address, data, tx_result } => {
+                    if !auth.is_trusted(address) {
+                        let _ = tx_result.send(Err(PeerError::UnknownPeer(address).into()));
+                        continue;
+                    }
+                    let tx_conn = connections.entry(address).or_insert_with(|| {
+                        let (tx, rx) = mpsc::unbounded_channel();
+                        tokio::spawn(on_outbound_connection(rx, auth.clone()));
+                        tx
+                    });
+                    let _ = tx_conn.send(SenderProtocol::Send { address, data, tx_result });
+                }
             }
         }
     }
 }
 
-async fn on_outbound_connection(mut rx: mpsc::UnboundedReceiver<SenderProtocol>) {
+async fn on_outbound_connection<A: Authenticator>(
+    mut rx: mpsc::UnboundedReceiver<SenderProtocol>, auth: Arc<A>,
+) {
     let mut conn: Option<Connection> = None;
     while let Some(msg) = rx.recv().await {
         match msg {
             SenderProtocol::Send { address, data, tx_result } => {
+                let data = match auth.sign_message(data) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        let _ = tx_result.send(Err(e.into()));
+                        continue;
+                    }
+                };
                 if conn.is_none() {
                     conn = Connection::try_establish(address, CONNECTION_TIMEOUT).await.ok();
                 }
@@ -469,7 +468,7 @@ mod tests {
         ) -> Result<impl PeerSender + PeerReceiver, DynError> {
             let _ =
                 env_logger::builder().filter_level(log::LevelFilter::Info).is_test(true).try_init();
-            TcpPeer::new(addr, Arc::new(auth))
+            TcpPeer::new(addr, &Arc::new(auth))
         }
     }
 }

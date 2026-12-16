@@ -6,7 +6,7 @@ pub type NodeId = usize;
 
 /// Set of trusted nodes that stores their addresses and public keys.
 /// Addresses are used for communication between nodes, while public keys are needed for signature
-/// verification of [`Signed`] messages by replicas and node authentication by [`AuthModel`].
+/// verification of [`Signed`] messages by replicas and node authentication via [`Authenticator`].
 #[derive(Clone)]
 pub struct Trusted {
     addresses: Vec<SocketAddr>,
@@ -36,6 +36,12 @@ impl Trusted {
         }
 
         Self { addresses, keys }
+    }
+
+    /// Creates an empty `Trusted` set.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self { addresses: vec![], keys: vec![] }
     }
 
     #[must_use]

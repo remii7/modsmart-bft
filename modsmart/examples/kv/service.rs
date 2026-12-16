@@ -15,8 +15,8 @@ use network::{
 const MAX_BATCH: usize = 10;
 
 enum ReplicaType {
-    Correct(Box<Replica<StateWrapper, TcpSender<StandardAuth>, TcpReceiver, ConsensusManager>>),
-    Faulty(Box<FaultyReplica<TcpSender<StandardAuth>, TcpReceiver, ConsensusManager>>),
+    Correct(Box<Replica<StandardAuth, StateWrapper, TcpSender, TcpReceiver, ConsensusManager>>),
+    Faulty(Box<FaultyReplica<StandardAuth, TcpSender, TcpReceiver, ConsensusManager>>),
 }
 
 pub struct KVBackend {
@@ -25,23 +25,23 @@ pub struct KVBackend {
 
 impl KVBackend {
     #[must_use]
-    pub fn new(params: SetupParams, replica_type: &str) -> Self {
+    pub fn new(params: &SetupParams, replica_type: &str) -> Self {
         let auth = StandardAuth::new(
             params.private_key.clone(),
-            vec![params.trusted_clients.clone(), params.trusted_replicas.clone()],
+            params.trusted_clients.clone(),
+            params.trusted_replicas.clone(),
         );
+        let auth = Arc::new(auth);
         let public_key = params.private_key.public_key();
         let bind_addr = params.trusted_replicas.addr_by_public_key(&public_key).unwrap();
-        let peer = TcpPeer::new(bind_addr, Arc::new(auth)).expect("Failed to create peer");
+        let peer = TcpPeer::new(bind_addr, &auth).unwrap_or_else(|e| panic!("{e}"));
 
         let config = ReplicaConfig::builder()
-            .private_key(params.private_key)
-            .trusted_replicas(params.trusted_replicas)
-            .trusted_clients(params.trusted_clients)
+            .authenticator(auth)
             .fairness_predicate(Box::new(Uniform::new(MAX_BATCH)))
             .request_timeout(Duration::from_millis(600))
             .build()
-            .expect("Failed to build replica config");
+            .unwrap_or_else(|e| panic!("{e}"));
 
         let stub = match replica_type {
             "replica" => ReplicaType::Correct(Box::new(Replica::new(

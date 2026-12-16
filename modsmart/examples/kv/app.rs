@@ -15,8 +15,8 @@ pub async fn run(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
     let setup = SetupParams::read(config_path, privkey_path)?;
 
     match role.as_str() {
-        "client" => start_cli(KVClient::new(setup)).await,
-        r @ ("replica" | "faulty-replica") => KVBackend::new(setup, r).run().await,
+        "client" => start_cli(KVClient::new(&setup)).await,
+        r @ ("replica" | "faulty-replica") => KVBackend::new(&setup, r).run().await,
         _ => return Err(USAGE.into()),
     }
 

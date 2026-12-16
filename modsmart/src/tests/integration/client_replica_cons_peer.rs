@@ -26,7 +26,7 @@ async fn total_order_is_satisfied_across_all_replicas() {
         let mut replica = fixture.create_replica_with_config(
             OpTracker(result),
             ConsensusManager::new(),
-            fixture.base_config().request_timeout(Duration::from_secs(5)),
+            Fixture::base_config().request_timeout(Duration::from_secs(5)),
         );
         set.spawn(async move {
             replica.listen().await;

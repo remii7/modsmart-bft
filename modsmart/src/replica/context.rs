@@ -1,9 +1,7 @@
-use network::peer::PeerSender;
+use network::{crypto::auth::Authenticator, peer::PeerSender};
 
 use crate::{
-    replica::{
-        config::ReplicaConfig, logs::RequestLog, regency::Regency, vpconsensus::DecisionProof,
-    },
+    replica::{logs::RequestLog, regency::Regency, vpconsensus::DecisionProof},
     state::State,
 };
 
@@ -14,7 +12,7 @@ pub struct ReplicaContext<'a, P: DecisionProof> {
     pub regency: &'a Regency<P>,
     pub requests: &'a mut RequestLog,
     pub state: &'a dyn State,
-    pub config: &'a ReplicaConfig,
+    pub auth: &'a dyn Authenticator,
     pub sender: &'a dyn PeerSender,
 }
 
@@ -22,8 +20,8 @@ impl<'a, P: DecisionProof> ReplicaContext<'a, P> {
     /// Creates a new `ReplicaContext` with the given references.
     pub(crate) fn new(
         regency: &'a Regency<P>, requests: &'a mut RequestLog, state: &'a dyn State,
-        config: &'a ReplicaConfig, sender: &'a dyn PeerSender,
+        auth: &'a dyn Authenticator, sender: &'a dyn PeerSender,
     ) -> Self {
-        Self { regency, requests, state, config, sender }
+        Self { regency, requests, state, auth, sender }
     }
 }

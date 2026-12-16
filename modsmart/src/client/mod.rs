@@ -6,7 +6,10 @@ use std::{error::Error, sync::Arc};
 
 use bytes::Bytes;
 use network::{
-    crypto::signing::{PublicKey, Signed},
+    crypto::{
+        auth::Authenticator,
+        signing::{PublicKey, Signed},
+    },
     peer::{PeerReceiver, PeerSender},
 };
 use serialization::{deserialize, serialize};
@@ -21,24 +24,24 @@ use crate::{
 
 /// Models a client as described in the Mod-SMaRt paper. Can be used to send a command to all known
 /// replicas via [`Client<S>::invoke`]. Results can be received via [`Client<S>::recv_result`].
-pub struct Client<S: PeerSender> {
+pub struct Client<A: Authenticator, S: PeerSender> {
     id: PublicKey,
     next_sequence: Sequence,
     sender: S,
-    config: ClientConfig,
+    config: ClientConfig<A>,
     aggregator: Arc<Aggregator>,
     rx_reply: mpsc::UnboundedReceiver<(Sequence, CommandResult)>,
 }
 
-impl<S: PeerSender> Client<S> {
+impl<A: Authenticator, S: PeerSender> Client<A, S> {
     /// Creates a new [`Client`].
     ///
     /// For the system to work correctly, all clients must be provided with an identical set of
     /// trusted replicas via [`ClientConfig`], which must also carry a valid private key belonging
     /// to the same pair as this client's public key from the trusted client set passed to all
     /// replicas.
-    pub fn new(peer: (S, impl PeerReceiver + Send + 'static), config: ClientConfig) -> Self {
-        let reply_threshold = reply_threshold(config.replicas.addresses().len());
+    pub fn new(peer: (S, impl PeerReceiver + Send + 'static), config: ClientConfig<A>) -> Self {
+        let reply_threshold = reply_threshold(config.auth.replicas().addresses().len());
         let (sender, receiver) = peer;
         let (tx_reply, rx_reply) = mpsc::unbounded_channel();
         let aggregator = Arc::new(Aggregator::new(reply_threshold, tx_reply));
@@ -48,7 +51,7 @@ impl<S: PeerSender> Client<S> {
             Self::listen(receiver, aggregator_).await;
         });
 
-        let id = config.private_key.public_key();
+        let id = config.auth.private_key().public_key();
 
         Client { id, next_sequence: 0, sender, config, aggregator, rx_reply }
     }
@@ -63,9 +66,11 @@ impl<S: PeerSender> Client<S> {
     pub fn invoke(&mut self, cmd: Command) -> Result<(), Box<dyn Error + Send + Sync>> {
         self.next_sequence += 1;
         let request = Request::new(self.id, self.next_sequence, cmd);
-        let request = Signed::<Request>::with_signer(request, &self.config.private_key)?;
-        log::info!("Broadcasting to {} replicas", self.config.replicas.addresses().len());
-        self.sender.broadcast(self.config.replicas.addresses(), Bytes::from(serialize(&request)?));
+        let request = Signed::<Request>::with_signer(request, self.config.auth.private_key())?;
+        let replicas = self.config.auth.replicas();
+
+        log::info!("Broadcasting to {} replicas", replicas.len());
+        self.sender.broadcast(replicas.addresses(), Bytes::from(serialize(&request)?));
         self.aggregator.track(self.next_sequence);
         Ok(())
     }
@@ -97,20 +102,23 @@ fn reply_threshold(n: usize) -> usize {
 mod tests {
     use bytes::Bytes;
     use network::{
-        crypto::keygen::{derive_private_public_keys, generate_key_pair},
+        crypto::{
+            auth::Authenticator,
+            keygen::{derive_private_public_keys, generate_key_pair},
+        },
         peer::*,
         trust::Trusted,
     };
     use serialization::serialize;
     use tokio::{sync::mpsc, time::timeout};
 
-    use std::time::Duration;
+    use std::{sync::Arc, time::Duration};
 
     use crate::{
         client::{Client, config::ClientConfig},
         common::Sequence,
         request::Reply,
-        tests::common::{MockReceiver, MockSender},
+        tests::common::{MockAuthenticator, MockReceiver, MockSender},
     };
 
     const RECV_TIMEOUT: Duration = Duration::from_millis(250);
@@ -121,7 +129,7 @@ mod tests {
     async fn receive_f_plus_1_replies_from_different_replicas() {
         const SEQ: Sequence = 1;
         let (mut client, tx) = fixture(REPLICA_COUNT);
-        for (id, addr) in client.config.replicas.addresses().iter().enumerate() {
+        for (id, addr) in client.config.auth.replicas().addresses().iter().enumerate() {
             let reply = Reply::new(id, SEQ, TEST_RESULT.as_bytes().to_vec());
             let reply = Bytes::from(serialize(&reply).unwrap());
             tx.send(Message::new(reply, *addr)).await.unwrap();
@@ -136,7 +144,7 @@ mod tests {
         const SEQ: Sequence = 1;
         let (mut client, tx) = fixture(REPLICA_COUNT);
         // r0 and r1 send their replies
-        for (id, addr) in client.config.replicas.addresses().iter().take(2).enumerate() {
+        for (id, addr) in client.config.auth.replicas().addresses().iter().take(2).enumerate() {
             let reply = Reply::new(id, SEQ, TEST_RESULT.as_bytes().to_vec());
             let reply = Bytes::from(serialize(&reply).unwrap());
             tx.send(Message::new(reply, *addr)).await.unwrap();
@@ -145,7 +153,7 @@ mod tests {
         let _ = timeout(RECV_TIMEOUT, client.recv_result()).await.unwrap().unwrap();
 
         // r2 and r3 send their replies too late
-        for (id, addr) in client.config.replicas.addresses().iter().skip(2).enumerate() {
+        for (id, addr) in client.config.auth.replicas().addresses().iter().skip(2).enumerate() {
             let reply = Reply::new(id, SEQ, TEST_RESULT.as_bytes().to_vec());
             let reply = Bytes::from(serialize(&reply).unwrap());
             tx.send(Message::new(reply, *addr)).await.unwrap();
@@ -157,7 +165,7 @@ mod tests {
     async fn discard_replies_with_unexpected_sequence() {
         const WRONG_SEQUENCE: Sequence = 10;
         let (mut client, tx) = fixture(REPLICA_COUNT);
-        for (id, addr) in client.config.replicas.addresses().iter().enumerate() {
+        for (id, addr) in client.config.auth.replicas().addresses().iter().enumerate() {
             let reply = Reply::new(id, WRONG_SEQUENCE, TEST_RESULT.as_bytes().to_vec());
             let reply = Bytes::from(serialize(&reply).unwrap());
             tx.send(Message::new(reply, *addr)).await.unwrap();
@@ -172,7 +180,7 @@ mod tests {
         let (mut client, tx) = fixture(REPLICA_COUNT);
         let reply = Reply::new(0, SEQ, TEST_RESULT.as_bytes().to_vec());
         let reply = Bytes::from(serialize(&reply).unwrap());
-        let source = client.config.replicas.addr_by_id(0).unwrap();
+        let source = client.config.auth.replicas().addr_by_id(0).unwrap();
 
         for _ in 0..REPLICA_COUNT {
             tx.send(Message::new(reply.clone(), source)).await.unwrap();
@@ -185,7 +193,7 @@ mod tests {
     async fn discard_replies_if_they_cannot_be_deserialized() {
         let (mut client, tx) = fixture(REPLICA_COUNT);
         let wrong_format = Bytes::from(TEST_RESULT.as_bytes().to_vec());
-        for addr in client.config.replicas.addresses() {
+        for addr in client.config.auth.replicas().addresses() {
             tx.send(Message::new(wrong_format.clone(), *addr)).await.unwrap();
         }
         client.invoke(Vec::new()).unwrap();
@@ -199,7 +207,9 @@ mod tests {
         assert!(timeout(RECV_TIMEOUT, client.recv_result()).await.is_err());
     }
 
-    fn fixture(replica_count: usize) -> (Client<MockSender>, mpsc::Sender<Message>) {
+    fn fixture(
+        replica_count: usize,
+    ) -> (Client<MockAuthenticator, MockSender>, mpsc::Sender<Message>) {
         let _ = env_logger::builder().filter_level(log::LevelFilter::Info).is_test(true).try_init();
 
         let (mut sender, mut receiver) = (MockSender::new(), MockReceiver::new());
@@ -214,11 +224,12 @@ mod tests {
         let replicas_info: Vec<_> = (0..replica_count)
             .map(|i| (format!("127.0.0.1:{}", 5000 + i).parse().unwrap(), replica_keys[i].1))
             .collect();
-        let config = ClientConfig::builder()
-            .private_key(client_privkey)
-            .trusted_replicas(Trusted::new(replicas_info))
-            .build()
-            .unwrap();
+
+        let mut auth = MockAuthenticator::new();
+        auth.expect_private_key().return_const(client_privkey);
+        auth.expect_replicas().return_const(Trusted::new(replicas_info));
+
+        let config = ClientConfig::builder().authenticator(Arc::new(auth)).build().unwrap();
         let client = Client::new((sender, receiver), config);
         (client, tx)
     }

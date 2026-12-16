@@ -175,8 +175,8 @@ mod fixture {
                     let decision =
                         Decision::new(ctx.requests.clone_by_id(batch.iter()), self.instance);
                     let proto = FakeProtocol((decision, MockProof::Valid));
-                    let pub_key = ctx.config.private_key.public_key();
-                    let own_address = ctx.config.replicas.addr_by_public_key(&pub_key).unwrap();
+                    let pub_key = ctx.auth.private_key().public_key();
+                    let own_address = ctx.auth.replicas().addr_by_public_key(&pub_key).unwrap();
                     ctx.sender.send(own_address, Bytes::from(serialize(&proto).unwrap()));
                 }
                 RoleType::RegencyChangeFaultyLeader => {
@@ -198,8 +198,8 @@ mod fixture {
                     let ids = mem::take(&mut self.pending);
                     let decision = Decision::new(ctx.requests.clone_by_id(ids.iter()), instance);
                     let proto = FakeProtocol((decision, MockProof::Valid));
-                    let pub_key = ctx.config.private_key.public_key();
-                    let own_address = ctx.config.replicas.addr_by_public_key(&pub_key).unwrap();
+                    let pub_key = ctx.auth.private_key().public_key();
+                    let own_address = ctx.auth.replicas().addr_by_public_key(&pub_key).unwrap();
                     ctx.sender.send(own_address, Bytes::from(serialize(&proto).unwrap()));
                 }
             }

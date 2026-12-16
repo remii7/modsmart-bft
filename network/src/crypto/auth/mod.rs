@@ -2,13 +2,14 @@ pub mod standard_auth;
 
 use std::{error::Error, fmt, net::SocketAddr};
 
-use crate::common::DynError;
+use crate::{common::DynError, crypto::signing::PrivateKey, trust::Trusted};
 
 use bytes::Bytes;
 #[cfg(test)]
 use mockall::automock;
 
-/// Authentication model that ensures a peer can only communicate with other trusted peers.
+/// Authentication model that ensures a peer can only communicate with other trusted peers via
+/// digital signatures.
 /// How authentication is enforced depends on the specific implementation of this trait.
 #[cfg_attr(test, automock)]
 pub trait Authenticator: Send + Sync + 'static {
@@ -32,6 +33,15 @@ pub trait Authenticator: Send + Sync + 'static {
     ///
     /// Will return an error if the given message does not include a valid signature.
     fn verify_message(&self, data: Bytes) -> Result<(Bytes, SocketAddr), AuthError>;
+
+    /// Returns the set of trusted clients known to this `Authenticator`.
+    fn clients(&self) -> &Trusted;
+
+    /// Returns the set of trusted replicas known to this `Authenticator`.
+    fn replicas(&self) -> &Trusted;
+
+    /// Returns the private key used by this `Authenticator` for signing messages.
+    fn private_key(&self) -> &PrivateKey;
 }
 
 #[derive(Debug)]

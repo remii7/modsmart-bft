@@ -9,6 +9,7 @@ use modsmart::{
 use network::{
     crypto::auth::standard_auth::StandardAuth,
     peer::tcp::{TcpPeer, TcpSender},
+    trust::Trusted,
 };
 use serialization::{deserialize, serialize};
 use tokio::time::timeout;
@@ -21,23 +22,24 @@ use crate::{
 const RECV_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub struct KVClient {
-    stub: Client<TcpSender<StandardAuth>>,
+    stub: Client<StandardAuth, TcpSender>,
 }
 
 impl KVClient {
     #[must_use]
-    pub fn new(params: SetupParams) -> Self {
-        let auth =
-            StandardAuth::new(params.private_key.clone(), vec![params.trusted_replicas.clone()]);
+    pub fn new(params: &SetupParams) -> Self {
+        let auth = StandardAuth::new(
+            params.private_key.clone(),
+            Trusted::empty(),
+            params.trusted_replicas.clone(),
+        );
+        let auth = Arc::new(auth);
         let public_key = params.private_key.public_key();
         let bind_addr = params.trusted_clients.addr_by_public_key(&public_key).unwrap();
-        let peer = TcpPeer::new(bind_addr, Arc::new(auth)).expect("Failed to create peer");
+        let peer = TcpPeer::new(bind_addr, &auth).unwrap_or_else(|e| panic!("{e}"));
 
-        let client_config = ClientConfig::builder()
-            .private_key(params.private_key)
-            .trusted_replicas(params.trusted_replicas)
-            .build()
-            .expect("Failed to create client config");
+        let client_config =
+            ClientConfig::builder().authenticator(auth).build().unwrap_or_else(|e| panic!("{e}"));
 
         Self { stub: Client::new(peer.into(), client_config) }
     }

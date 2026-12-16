@@ -11,7 +11,7 @@ use modsmart::{
     signing::Signed,
     state::CommandResult,
 };
-use network::trust::NodeId;
+use network::{crypto::auth::Authenticator, trust::NodeId};
 use serialization::{deserialize, serialize};
 
 use bytes::{Bytes, BytesMut};
@@ -43,14 +43,15 @@ pub enum Behavior {
     ForgeSync,
 }
 
-pub struct FaultyReplica<PS, PR, C>
+pub struct FaultyReplica<A, PS, PR, C>
 where
+    A: Authenticator,
     PS: PeerSender,
     PR: PeerReceiver,
     C: VPConsensus,
 {
     id: NodeId,
-    config: ReplicaConfig,
+    config: ReplicaConfig<A>,
     sender: PS,
     receiver: PR,
     captured_messages: VecDeque<Message>,
@@ -60,14 +61,19 @@ where
     rand: ThreadRng,
 }
 
-impl<PS, PR, C> FaultyReplica<PS, PR, C>
+impl<A, PS, PR, C> FaultyReplica<A, PS, PR, C>
 where
+    A: Authenticator,
     PS: PeerSender,
     PR: PeerReceiver,
     C: VPConsensus,
 {
-    pub fn new(config: ReplicaConfig, peer: (PS, PR)) -> Self {
-        let id = config.replicas.id_by_public_key(&config.private_key.public_key()).unwrap();
+    pub fn new(config: ReplicaConfig<A>, peer: (PS, PR)) -> Self {
+        let id = config
+            .auth
+            .replicas()
+            .id_by_public_key(&config.auth.private_key().public_key())
+            .unwrap();
         let (sender, receiver) = peer;
         Self {
             id,
@@ -104,7 +110,7 @@ where
             return;
         }
 
-        let Some(id) = self.config.replicas.id_by_addr(msg.source) else { return };
+        let Some(id) = self.config.auth.replicas().id_by_addr(msg.source) else { return };
         if id == self.id {
             return;
         }
@@ -134,28 +140,29 @@ where
         match self.rand.random::<Behavior>() {
             Behavior::Replay => {
                 if let Some(m) = self.random_captured_message() {
-                    self.sender.broadcast(self.config.replicas.addresses(), m.data);
+                    self.sender.broadcast(self.config.auth.replicas().addresses(), m.data);
                 }
             }
             Behavior::ReplayAltered => {
                 if let Some(m) = self.random_captured_message() {
                     let m = self.alter_message(m);
-                    self.sender.broadcast(self.config.replicas.addresses(), m.data);
+                    self.sender.broadcast(self.config.auth.replicas().addresses(), m.data);
                 }
             }
             Behavior::Spam => {
                 const COUNT: u32 = 25;
                 if let Some(m) = self.random_captured_message() {
                     (0..COUNT).for_each(|_| {
-                        let _ =
-                            self.sender.broadcast(self.config.replicas.addresses(), m.data.clone());
+                        let _ = self
+                            .sender
+                            .broadcast(self.config.auth.replicas().addresses(), m.data.clone());
                     });
                 }
             }
             Behavior::RandomGarbage => {
                 let mut msg = vec![0u8; self.rand.random_range(1..=256)];
                 self.rand.fill(&mut msg[..]);
-                self.sender.broadcast(self.config.replicas.addresses(), Bytes::from(msg));
+                self.sender.broadcast(self.config.auth.replicas().addresses(), Bytes::from(msg));
             }
             Behavior::ForgeStop => {
                 let reg = self.get_regency();
@@ -199,7 +206,9 @@ where
         const ALTER_SEQ_CHANCE: f64 = 0.25;
 
         let client = request.data().client();
-        let Some(client_addr) = self.config.clients.addr_by_public_key(client) else { return };
+        let Some(client_addr) = self.config.auth.clients().addr_by_public_key(client) else {
+            return;
+        };
         let id = if self.rand.random_bool(ALTER_ID_CHANCE) { self.random_id() } else { self.id };
         let seq = request.data().sequence();
         let seq = if self.rand.random_bool(ALTER_SEQ_CHANCE) { seq.wrapping_add(1) } else { seq };
@@ -231,7 +240,8 @@ where
             let req =
                 &self.captured_requests[self.rand.random_range(..self.captured_requests.len())];
             let req = if self.rand.random_bool(RE_SIGN_CHANCE)
-                && let Ok(r) = Signed::with_signer(req.data().clone(), &self.config.private_key)
+                && let Ok(r) =
+                    Signed::with_signer(req.data().clone(), self.config.auth.private_key())
             {
                 r
             } else {
@@ -243,7 +253,7 @@ where
     }
 
     fn forge_log(&mut self) -> Option<Signed<DecisionLog<C::Proof>>> {
-        let key = &self.config.private_key;
+        let key = self.config.auth.private_key();
         if self.captured_logs.is_empty() {
             return Signed::with_signer(DecisionLog::default(), key).ok();
         }
@@ -287,12 +297,12 @@ where
 
     fn serialize_and_broadcast<T: Serialize>(&self, m: &T) {
         if let Ok(b) = serialize(m) {
-            self.sender.broadcast(self.config.replicas.addresses(), Bytes::from(b));
+            self.sender.broadcast(self.config.auth.replicas().addresses(), Bytes::from(b));
         }
     }
 
     fn replica_count(&self) -> usize {
-        self.config.replicas.addresses().len()
+        self.config.auth.replicas().len()
     }
 
     fn random_id(&mut self) -> NodeId {
@@ -300,7 +310,11 @@ where
     }
 
     fn leader_addr(&self, reg: RegencyNumber) -> SocketAddr {
-        self.config.replicas.addr_by_id(common::select_leader(reg, self.replica_count())).unwrap()
+        self.config
+            .auth
+            .replicas()
+            .addr_by_id(common::select_leader(reg, self.replica_count()))
+            .unwrap()
     }
 }
 

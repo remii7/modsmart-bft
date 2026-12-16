@@ -1,53 +1,42 @@
 use std::{error::Error, fmt::Display, sync::Arc};
 
-use network::{crypto::signing::PrivateKey, trust::Trusted};
+use network::crypto::auth::Authenticator;
 
 /// Contains ID and private key.
-pub struct ClientConfig {
-    pub(super) private_key: PrivateKey,
-    pub(super) replicas: Arc<Trusted>,
+pub struct ClientConfig<A: Authenticator> {
+    pub(super) auth: Arc<A>,
 }
 
 /// Builder for [`ClientConfig`].
 #[derive(Default)]
-pub struct ClientConfigBuilder {
-    private_key: Option<PrivateKey>,
-    replicas: Option<Trusted>,
+pub struct ClientConfigBuilder<A: Authenticator> {
+    auth: Option<Arc<A>>,
 }
 
 #[derive(Debug)]
 pub enum ClientConfigError {
-    PrivateKeyMissing,
-    ReplicasMissing,
+    AuthenticatorMissing,
 }
 
-impl ClientConfig {
+impl<A: Authenticator> ClientConfig<A> {
     /// Creates a new builder for constructing a `ReplicaConfig` value.
     #[must_use]
-    pub fn builder() -> ClientConfigBuilder {
+    pub fn builder() -> ClientConfigBuilder<A> {
         ClientConfigBuilder::new()
     }
 }
 
-impl ClientConfigBuilder {
+impl<A: Authenticator> ClientConfigBuilder<A> {
     /// Creates a new `ClientConfigBuilder`.
     #[must_use]
     pub fn new() -> Self {
-        Self { private_key: None, replicas: None }
+        Self { auth: None }
     }
 
-    /// Private key that will be used to sign requests. Trusted replicas need to have access to
-    /// the corresponding public key for validation purposes.
+    /// Authenticator containing this client's private key and the set of trusted replicas.
     #[must_use]
-    pub fn private_key(mut self, key: PrivateKey) -> Self {
-        self.private_key = Some(key);
-        self
-    }
-
-    /// Set of replicas the client will send requests to and receive replies from.
-    #[must_use]
-    pub fn trusted_replicas(mut self, replicas: Trusted) -> Self {
-        self.replicas = Some(replicas);
+    pub fn authenticator(mut self, auth: Arc<A>) -> Self {
+        self.auth = Some(auth);
         self
     }
 
@@ -56,14 +45,11 @@ impl ClientConfigBuilder {
     /// # Errors
     ///
     /// This function will return an error if any of the mandatory parameters are missing.
-    pub fn build(self) -> Result<ClientConfig, ClientConfigError> {
-        let Some(private_key) = self.private_key else {
-            return Err(ClientConfigError::PrivateKeyMissing);
+    pub fn build(self) -> Result<ClientConfig<A>, ClientConfigError> {
+        let Some(auth) = self.auth else {
+            return Err(ClientConfigError::AuthenticatorMissing);
         };
-        let Some(replicas) = self.replicas else {
-            return Err(ClientConfigError::ReplicasMissing);
-        };
-        Ok(ClientConfig { private_key, replicas: Arc::new(replicas) })
+        Ok(ClientConfig { auth })
     }
 }
 
@@ -71,8 +57,7 @@ impl Error for ClientConfigError {}
 impl Display for ClientConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ClientConfigError::PrivateKeyMissing => write!(f, "Private key not set"),
-            ClientConfigError::ReplicasMissing => write!(f, "Trusted replicas not set"),
+            ClientConfigError::AuthenticatorMissing => write!(f, "Authenticator not set"),
         }
     }
 }

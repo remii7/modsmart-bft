@@ -23,7 +23,7 @@ use std::{mem, net::SocketAddr};
 
 use bytes::Bytes;
 use network::{
-    crypto::signing::Signed,
+    crypto::{auth::Authenticator, signing::Signed},
     peer::{PeerReceiver, PeerSender},
     trust::NodeId,
 };
@@ -50,7 +50,7 @@ macro_rules! ctx {
             &$self.regency,
             &mut $self.requests,
             &$self.state,
-            &$self.config,
+            $self.cfg.auth.as_ref(),
             &$self.sender,
         )
     };
@@ -59,13 +59,13 @@ macro_rules! ctx {
 /// Checks if the given log's signature and all its proofs are valid.
 macro_rules! is_log_valid {
     ($self:ident, $from:ident, $log:ident) => {
-        match $self.config.replicas.public_key_by_id($from) {
+        match $self.cfg.auth.replicas().public_key_by_id($from) {
             None => false,
             Some(key) => {
                 let data = $log.data();
                 key.verify(data, $log.signature()).is_ok()
                     && data.all(|(_, (d, p))| {
-                        $self.consensus.verify_proof(d, p, &$self.config.replicas).is_ok()
+                        $self.consensus.verify_proof(d, p, &$self.cfg.auth.replicas()).is_ok()
                     })
             }
         }
@@ -81,7 +81,7 @@ macro_rules! make_m_prime {
             .filter(|&r| {
                 let req_data = r.1.data();
                 let client_key = req_data.client();
-                if !$self.config.clients.is_trusted(client_key) {
+                if !$self.cfg.auth.clients().is_trusted(client_key) {
                     return false;
                 };
                 client_key.verify(req_data, r.1.signature()).is_ok()
@@ -96,15 +96,16 @@ macro_rules! make_m_prime {
 /// a [`PeerSender`] - [`PeerReceiver`] pair for communicating with trusted clients and replicas.
 /// After instantiating `Replica`, call [`Replica::listen`] from inside a new async task to start
 /// listening to incoming messages from clients and replicas in the system.
-pub struct Replica<S, PS, PR, C>
+pub struct Replica<A, S, PS, PR, C>
 where
+    A: Authenticator,
     S: State,
     PS: PeerSender,
     PR: PeerReceiver,
     C: VPConsensus,
 {
     consensus: C,
-    config: ReplicaConfig,
+    cfg: ReplicaConfig<A>,
     state: S,
     sender: PS,
     receiver: PR,
@@ -115,8 +116,9 @@ where
     pending_decisions: DecisionLog<C::Proof>,
 }
 
-impl<S, PS, PR, C> Replica<S, PS, PR, C>
+impl<A, S, PS, PR, C> Replica<A, S, PS, PR, C>
 where
+    A: Authenticator,
     S: State,
     PS: PeerSender,
     PR: PeerReceiver,
@@ -136,16 +138,16 @@ where
     ///
     /// Will panic if the private key in the given `ReplicaConfig` does not have a corresponding
     /// public key in the trusted replica set.
-    pub fn new(consensus: C, config: ReplicaConfig, state: S, peer: (PS, PR)) -> Self {
-        let id = config.replicas.id_by_public_key(&config.private_key.public_key()).expect(
+    pub fn new(consensus: C, cfg: ReplicaConfig<A>, state: S, peer: (PS, PR)) -> Self {
+        let id = cfg.auth.replicas().id_by_public_key(&cfg.auth.private_key().public_key()).expect(
             "This replica's private key has no corresponding public key in the given trusted set",
         );
-        let regency = Regency::new(id, config.replicas.addresses().len());
-        let timer = TimerManager::new(config.timeout_buffer_size, config.request_timeout);
+        let regency = Regency::new(id, cfg.auth.replicas().len());
+        let timer = TimerManager::new(cfg.timeout_buffer_size, cfg.request_timeout);
         let (sender, receiver) = peer;
         Self {
             consensus,
-            config,
+            cfg,
             state,
             sender,
             receiver,
@@ -162,7 +164,7 @@ where
     pub async fn listen(&mut self) {
         log::info!("r{}: now listening", self.regency.my_id());
 
-        let bufsize = self.config.timeout_buffer_size;
+        let bufsize = self.cfg.timeout_buffer_size;
         let mut timeouts = Vec::<Timer>::with_capacity(bufsize);
         loop {
             tokio::select! {
@@ -184,7 +186,7 @@ where
                         continue;
                     }
 
-                    let Some(id) = self.config.replicas.id_by_addr(msg.source) else {
+                    let Some(id) = self.cfg.auth.replicas().id_by_addr(msg.source) else {
                         continue;
                     };
 
@@ -204,7 +206,7 @@ where
     fn handle_request(&mut self, request: Signed<Request>) {
         let request_id = *request.data().id();
         let request_display = request.data().to_string();
-        if let Err(e) = self.requests.try_add(request, &self.config.clients, &self.state) {
+        if let Err(e) = self.requests.try_add(request, self.cfg.auth.clients(), &self.state) {
             log::debug!("{e}");
             return;
         }
@@ -224,7 +226,7 @@ where
             return;
         }
 
-        let batch = self.config.fairness_predicate.select_batch(self.requests.to_order());
+        let batch = self.cfg.fairness_predicate.select_batch(self.requests.to_order());
         if batch.is_empty() {
             log::error!("Selected an empty batch while there are still pending requests");
             return;
@@ -254,7 +256,7 @@ where
         for request in decision.value() {
             let (client, sequence) = (request.data().client(), request.data().sequence());
             self.requests.remove(request.data().id());
-            let Some(client_addr) = self.config.clients.addr_by_public_key(client) else {
+            let Some(client_addr) = self.cfg.auth.clients().addr_by_public_key(client) else {
                 log::error!("Unknown client key in decision!");
                 continue;
             };
@@ -283,7 +285,7 @@ where
         let Ok(msg) = serialize(&Forwarded(to_forward)) else {
             return;
         };
-        self.sender.broadcast(self.config.replicas.addresses(), Bytes::from(msg));
+        self.sender.broadcast(self.cfg.auth.replicas().addresses(), Bytes::from(msg));
         for id in timeouts {
             self.timer.start(Timer::second(*id));
         }
@@ -308,7 +310,7 @@ where
         self.timer.cancel_all(self.requests.ids());
         let stop_message = Synchronization::<C::Proof>::Stop(self.regency.next(), timed_out);
         if let Ok(stop_message) = serialize(&stop_message) {
-            self.sender.broadcast(self.config.replicas.addresses(), Bytes::from(stop_message));
+            self.sender.broadcast(self.cfg.auth.replicas().addresses(), Bytes::from(stop_message));
         }
         log::info!("Beginning synchronization");
     }
@@ -358,7 +360,7 @@ where
                     self.timer.start(Timer::first(*request_id));
                 }
 
-                let key = &self.config.private_key;
+                let key = self.cfg.auth.private_key();
                 let reg = self.regency.current();
                 let Ok(signed_log) = Signed::with_signer(self.decision_log.clone(), key) else {
                     log::error!("Failed to sign log to be included in StopData!");
@@ -395,7 +397,7 @@ where
         };
         let sync_msg = Synchronization::Sync(self.regency.current(), logs);
         if let Ok(sync_msg) = serialize(&sync_msg) {
-            self.sender.broadcast(self.config.replicas.addresses(), Bytes::from(sync_msg));
+            self.sender.broadcast(self.cfg.auth.replicas().addresses(), Bytes::from(sync_msg));
         }
     }
 
@@ -441,7 +443,7 @@ where
 
     /// Returns the address of the current leader.
     fn leader_addr(&self) -> SocketAddr {
-        self.config.replicas.addr_by_id(self.regency.leader_id()).unwrap()
+        self.cfg.auth.replicas().addr_by_id(self.regency.leader_id()).unwrap()
     }
 }
 
@@ -459,7 +461,7 @@ mod tests {
     };
     use serde::Serialize;
     use serialization::{deserialize, serialize};
-    use std::{collections::HashMap, net::SocketAddr, time::Duration};
+    use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
     use tokio::{sync::mpsc, task::JoinHandle};
 
     use crate::{
@@ -473,7 +475,9 @@ mod tests {
         },
         request::{Reply, Request, RequestId},
         state::MockState,
-        tests::common::{MockFair, MockReceiver, MockSender, assert_task_does_not_panic},
+        tests::common::{
+            MockAuthenticator, MockFair, MockReceiver, MockSender, assert_task_does_not_panic,
+        },
     };
 
     const REPLICA_ID_COUNT: usize = 4;
@@ -1000,14 +1004,16 @@ mod tests {
 
         fn create_default_replica(
             &self, id: NodeId,
-        ) -> Replica<MockState, MockSender, MockReceiver, MockVPConsensus> {
+        ) -> Replica<MockAuthenticator, MockState, MockSender, MockReceiver, MockVPConsensus>
+        {
             let config = self.base_config(id).build().unwrap();
             Self::create_replica_with_config(config)
         }
 
         fn create_replica_with_config(
-            config: ReplicaConfig,
-        ) -> Replica<MockState, MockSender, MockReceiver, MockVPConsensus> {
+            config: ReplicaConfig<MockAuthenticator>,
+        ) -> Replica<MockAuthenticator, MockState, MockSender, MockReceiver, MockVPConsensus>
+        {
             Replica::new(
                 MockVPConsensus::new(),
                 config,
@@ -1016,20 +1022,29 @@ mod tests {
             )
         }
 
-        fn base_config(&self, id: NodeId) -> ReplicaConfigBuilder {
+        fn base_config(&self, id: NodeId) -> ReplicaConfigBuilder<MockAuthenticator> {
             let client_info = vec![(self.client_addr, self.client_signer.public_key())];
+            let mut auth = MockAuthenticator::new();
+            auth.expect_clients().return_const(Trusted::new(client_info));
+            auth.expect_replicas().return_const(self.replica_infos.clone());
+            auth.expect_private_key().return_const(self.replica_signers[id].clone());
+
             ReplicaConfig::builder()
-                .private_key(self.replica_signers[id].clone())
+                .authenticator(Arc::new(auth))
                 .request_timeout(DEFAULT_REQUEST_TIMEOUT)
                 .timeout_buffer_size(DEFAULT_TIMEOUT_BUFFER_SIZE)
                 .fairness_predicate(Box::new(MockFair { max_per_batch: DEFAULT_FAIRNESS_BUF_SIZE }))
-                .trusted_replicas(self.replica_infos.clone())
-                .trusted_clients(Trusted::new(client_info))
         }
     }
 
     fn set_default_consensus_expectations(
-        replica: &mut Replica<MockState, MockSender, MockReceiver, MockVPConsensus>,
+        replica: &mut Replica<
+            MockAuthenticator,
+            MockState,
+            MockSender,
+            MockReceiver,
+            MockVPConsensus,
+        >,
     ) {
         replica.consensus.expect_handle_message().return_const(None);
         replica.consensus.expect_verify_proof().returning(|_, p, _| {
@@ -1039,7 +1054,13 @@ mod tests {
     }
 
     fn run_replica(
-        mut replica: Replica<MockState, MockSender, MockReceiver, MockVPConsensus>,
+        mut replica: Replica<
+            MockAuthenticator,
+            MockState,
+            MockSender,
+            MockReceiver,
+            MockVPConsensus,
+        >,
     ) -> (mpsc::Sender<Message>, JoinHandle<()>) {
         (
             replica.receiver.configure_mock_recv(CHANNEL_SIZE),

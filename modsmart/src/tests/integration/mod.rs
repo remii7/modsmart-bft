@@ -59,47 +59,45 @@ impl Fixture {
         }
     }
 
-    pub fn create_client(&mut self) -> Client<TcpSender<StandardAuth>> {
+    pub fn create_client(&mut self) -> Client<StandardAuth, TcpSender> {
         let id = self.get_next_client_id();
         let private_key = self.client_signers[id].clone();
-        let auth = StandardAuth::new(private_key.clone(), vec![self.trusted_replicas.clone()]);
         let addr = self.trusted_clients.addr_by_id(id).unwrap();
-        let peer = TcpPeer::new(addr, Arc::new(auth)).unwrap();
+        let auth =
+            StandardAuth::new(private_key.clone(), Trusted::empty(), self.trusted_replicas.clone());
+        let auth = Arc::new(auth);
+        let peer = TcpPeer::new(addr, &auth).unwrap();
 
-        let client_config = ClientConfig::builder()
-            .private_key(private_key)
-            .trusted_replicas(self.trusted_replicas.clone())
-            .build()
-            .unwrap();
+        let client_config = ClientConfig::builder().authenticator(auth).build().unwrap();
         Client::new(peer.into(), client_config)
     }
 
     pub fn create_replica<S: State, C: VPConsensus>(
         &mut self, state: S, consensus: C,
-    ) -> Replica<S, TcpSender<StandardAuth>, TcpReceiver, C> {
-        self.create_replica_with_config(state, consensus, self.base_config())
+    ) -> Replica<StandardAuth, S, TcpSender, TcpReceiver, C> {
+        self.create_replica_with_config(state, consensus, Self::base_config())
     }
 
     pub fn create_replica_with_config<S: State, C: VPConsensus>(
-        &mut self, state: S, consensus: C, config: ReplicaConfigBuilder,
-    ) -> Replica<S, TcpSender<StandardAuth>, TcpReceiver, C> {
+        &mut self, state: S, consensus: C, config: ReplicaConfigBuilder<StandardAuth>,
+    ) -> Replica<StandardAuth, S, TcpSender, TcpReceiver, C> {
         let id = self.get_next_replica_id();
         let private_key = self.replica_signers[id].clone();
         let auth = StandardAuth::new(
             private_key.clone(),
-            vec![self.trusted_replicas.clone(), self.trusted_clients.clone()],
+            self.trusted_clients.clone(),
+            self.trusted_replicas.clone(),
         );
+        let auth = Arc::new(auth);
         let addr = self.trusted_replicas.addr_by_id(id).unwrap();
-        let peer = TcpPeer::new(addr, Arc::new(auth)).unwrap();
-        let config = config.private_key(private_key).build().unwrap();
+        let peer = TcpPeer::new(addr, &auth).unwrap();
+        let config = config.authenticator(auth).build().unwrap();
 
         Replica::new(consensus, config, state, peer.into())
     }
 
-    pub fn base_config(&self) -> ReplicaConfigBuilder {
+    fn base_config() -> ReplicaConfigBuilder<StandardAuth> {
         ReplicaConfig::builder()
-            .trusted_replicas(self.trusted_replicas.clone())
-            .trusted_clients(self.trusted_clients.clone())
             .request_timeout(DEFAULT_REQUEST_TIMEOUT)
             .timeout_buffer_size(DEFAULT_TIMEOUT_BUFFER_SIZE)
             .fairness_predicate(Box::new(MockFair { max_per_batch: DEFAULT_FAIRNESS_BUF_SIZE }))
