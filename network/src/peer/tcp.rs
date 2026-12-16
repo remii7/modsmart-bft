@@ -1,7 +1,10 @@
 use crate::{
     common::DynError,
     crypto::auth::Authenticator,
-    peer::{BroadcastResultHandle, Message, PeerError, PeerReceiver, PeerSender, SendResultHandle},
+    peer::{
+        BroadcastResultHandle, Message, PeerError, PeerReceiver, PeerSender, SendResultHandle,
+        config::PeerConfig,
+    },
 };
 
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
@@ -17,10 +20,7 @@ use tokio::{
 };
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
-const PEER_CHANNEL_BUFFER: usize = 64;
-const CONNECTION_TIMEOUT: Duration = Duration::from_millis(500);
-
-/// Connection between two TCP peers.
+/// Connection between two TCP peers where frames are length-delimited.
 struct Connection {
     stream: Framed<TcpStream, LengthDelimitedCodec>,
 }
@@ -56,7 +56,7 @@ impl Connection {
 }
 
 impl From<TcpStream> for Connection {
-    /// Creates a `Connection` by wrapping the given `TcpStream` in a [`Framed`] value.
+    /// Wraps the given `TcpStream` in a `Connection`.
     fn from(stream: TcpStream) -> Self {
         Self { stream: Framed::new(stream, LengthDelimitedCodec::new()) }
     }
@@ -81,8 +81,9 @@ pub struct TcpPeer {
 }
 
 impl TcpPeer {
-    /// Creates a new [`TcpPeer`] instance whose listening socket will be bound to `bind_addr`. It
-    /// will use the given [`Authenticator`] to validate incoming and outgoing connections.
+    /// Creates a new [`TcpPeer`] instance with the given config. Its listening socket will be
+    /// bound to the config `bind_addr` value and it will use the [`Authenticator`] in the config
+    /// to validate incoming and outgoing connections.
     /// Needs to be called inside a Tokio runtime.
     ///
     /// Two async tasks will be spawned: a receiver task that listens for incoming connections
@@ -92,24 +93,22 @@ impl TcpPeer {
     /// # Errors
     ///
     /// This function will return an error if the socket configuration fails.
-    pub fn new<A: Authenticator>(
-        bind_addr: SocketAddr, auth_model: &Arc<A>,
-    ) -> Result<Self, DynError> {
-        let (tx_handle, rx_handle) = mpsc::channel(PEER_CHANNEL_BUFFER);
-        let (tx_sender, rx_sender) = mpsc::channel(PEER_CHANNEL_BUFFER);
+    pub fn new<A: Authenticator>(config: &PeerConfig<A>) -> Result<Self, DynError> {
+        let (tx_handle, rx_handle) = mpsc::channel(config.channel_size);
+        let (tx_sender, rx_sender) = mpsc::channel(config.channel_size);
 
         // From the TcpListener::from_std example.
-        let std_listener = std::net::TcpListener::bind(bind_addr)?;
+        let std_listener = std::net::TcpListener::bind(config.bind_addr)?;
         std_listener.set_nonblocking(true)?;
         let listener = TcpListener::from_std(std_listener)?;
-        let auth = auth_model.clone();
+        let cfg = config.clone();
         tokio::spawn(async move {
-            ReceiverActor::new().run(listener, auth, tx_handle).await;
+            ReceiverActor::new().run(listener, tx_handle, cfg).await;
         });
 
-        let auth = auth_model.clone();
+        let cfg = config.clone();
         tokio::spawn(async move {
-            SenderActor::new().run(rx_sender, HashMap::new(), auth).await;
+            SenderActor::new().run(rx_sender, HashMap::new(), cfg).await;
         });
 
         Ok(TcpPeer { sender: TcpSender { tx_sender }, receiver: TcpReceiver { rx_handle } })
@@ -184,8 +183,10 @@ impl SenderActor {
 
     async fn run<A: Authenticator>(
         &mut self, mut rx_handle: mpsc::Receiver<SenderProtocol>,
-        mut connections: HashMap<SocketAddr, mpsc::UnboundedSender<SenderProtocol>>, auth: Arc<A>,
+        mut connections: HashMap<SocketAddr, mpsc::UnboundedSender<SenderProtocol>>,
+        cfg: PeerConfig<A>,
     ) {
+        let (auth, timeout) = (cfg.auth, cfg.connection_timeout);
         while let Some(msg) = rx_handle.recv().await {
             match msg {
                 SenderProtocol::Send { address, data, tx_result } => {
@@ -195,7 +196,7 @@ impl SenderActor {
                     }
                     let tx_conn = connections.entry(address).or_insert_with(|| {
                         let (tx, rx) = mpsc::unbounded_channel();
-                        tokio::spawn(on_outbound_connection(rx, auth.clone()));
+                        tokio::spawn(on_outbound_connection(rx, auth.clone(), timeout));
                         tx
                     });
                     let _ = tx_conn.send(SenderProtocol::Send { address, data, tx_result });
@@ -206,7 +207,7 @@ impl SenderActor {
 }
 
 async fn on_outbound_connection<A: Authenticator>(
-    mut rx: mpsc::UnboundedReceiver<SenderProtocol>, auth: Arc<A>,
+    mut rx: mpsc::UnboundedReceiver<SenderProtocol>, auth: Arc<A>, timeout: Duration,
 ) {
     let mut conn: Option<Connection> = None;
     while let Some(msg) = rx.recv().await {
@@ -220,7 +221,7 @@ async fn on_outbound_connection<A: Authenticator>(
                     }
                 };
                 if conn.is_none() {
-                    conn = Connection::try_establish(address, CONNECTION_TIMEOUT).await.ok();
+                    conn = Connection::try_establish(address, timeout).await.ok();
                 }
                 let send_result = match &mut conn {
                     None => Err(PeerError::ConnectionFailed(address).into()),
@@ -240,13 +241,13 @@ impl ReceiverActor {
     }
 
     async fn run<A: Authenticator>(
-        &mut self, listener: TcpListener, auth: Arc<A>, tx_handle: mpsc::Sender<Message>,
+        &mut self, listener: TcpListener, tx_handle: mpsc::Sender<Message>, cfg: PeerConfig<A>,
     ) {
         loop {
             if let Ok((stream, addr)) = listener.accept().await {
                 log::debug!("Connection attempt from {addr}");
                 let tx_handle = tx_handle.clone();
-                let auth = auth.clone();
+                let auth = cfg.auth.clone();
                 tokio::spawn(on_inbound_connection(
                     Connection::from(stream),
                     addr,
@@ -456,7 +457,7 @@ mod tests {
         use crate::{
             common::DynError,
             crypto::auth::Authenticator,
-            peer::{PeerReceiver, PeerSender, tcp::TcpPeer},
+            peer::{PeerReceiver, PeerSender, config::PeerConfig, tcp::TcpPeer},
         };
 
         pub(crate) fn ips(addrs: &[&str]) -> Vec<SocketAddr> {
@@ -468,7 +469,13 @@ mod tests {
         ) -> Result<impl PeerSender + PeerReceiver, DynError> {
             let _ =
                 env_logger::builder().filter_level(log::LevelFilter::Info).is_test(true).try_init();
-            TcpPeer::new(addr, &Arc::new(auth))
+            TcpPeer::new(
+                &PeerConfig::builder()
+                    .bind_addr(addr)
+                    .authenticator(Arc::new(auth))
+                    .build()
+                    .unwrap(),
+            )
         }
     }
 }

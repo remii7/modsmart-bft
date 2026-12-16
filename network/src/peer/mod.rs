@@ -1,3 +1,4 @@
+pub mod config;
 pub mod tcp;
 
 use core::fmt;

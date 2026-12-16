@@ -2,8 +2,7 @@ use crate::{common::ConsensusInstance, request::RequestId, signing::Signable};
 use network::crypto::digest::Digest;
 use serde::{Deserialize, Serialize};
 
-/// Hash of a batch of requests. The 256-bit array is the actual hash, while `ConsensusInstance`
-/// is the instance number the batch was proposed in.
+/// Hash of a batch of requests. `ConsensusInstance` is the instance the batch was proposed in.
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct BatchDigest(Digest, ConsensusInstance);
 

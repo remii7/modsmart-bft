@@ -8,7 +8,10 @@ use modsmart::{
 
 use network::{
     crypto::auth::standard_auth::StandardAuth,
-    peer::tcp::{TcpPeer, TcpSender},
+    peer::{
+        config::PeerConfig,
+        tcp::{TcpPeer, TcpSender},
+    },
     trust::Trusted,
 };
 use serialization::{deserialize, serialize};
@@ -36,7 +39,10 @@ impl KVClient {
         let auth = Arc::new(auth);
         let public_key = params.private_key.public_key();
         let bind_addr = params.trusted_clients.addr_by_public_key(&public_key).unwrap();
-        let peer = TcpPeer::new(bind_addr, &auth).unwrap_or_else(|e| panic!("{e}"));
+
+        let peer_config =
+            PeerConfig::builder().bind_addr(bind_addr).authenticator(auth.clone()).build().unwrap();
+        let peer = TcpPeer::new(&peer_config).unwrap_or_else(|e| panic!("{e}"));
 
         let client_config =
             ClientConfig::builder().authenticator(auth).build().unwrap_or_else(|e| panic!("{e}"));

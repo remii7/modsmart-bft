@@ -9,7 +9,10 @@ use modsmart::{
 use crate::{config::SetupParams, faulty::FaultyReplica, model::StateWrapper};
 use network::{
     crypto::auth::standard_auth::StandardAuth,
-    peer::tcp::{TcpPeer, TcpReceiver, TcpSender},
+    peer::{
+        config::PeerConfig,
+        tcp::{TcpPeer, TcpReceiver, TcpSender},
+    },
 };
 
 const MAX_BATCH: usize = 10;
@@ -34,9 +37,12 @@ impl KVBackend {
         let auth = Arc::new(auth);
         let public_key = params.private_key.public_key();
         let bind_addr = params.trusted_replicas.addr_by_public_key(&public_key).unwrap();
-        let peer = TcpPeer::new(bind_addr, &auth).unwrap_or_else(|e| panic!("{e}"));
 
-        let config = ReplicaConfig::builder()
+        let peer_config =
+            PeerConfig::builder().bind_addr(bind_addr).authenticator(auth.clone()).build().unwrap();
+        let peer = TcpPeer::new(&peer_config).unwrap_or_else(|e| panic!("{e}"));
+
+        let replica_config = ReplicaConfig::builder()
             .authenticator(auth)
             .fairness_predicate(Box::new(Uniform::new(MAX_BATCH)))
             .request_timeout(Duration::from_millis(600))
@@ -46,12 +52,12 @@ impl KVBackend {
         let stub = match replica_type {
             "replica" => ReplicaType::Correct(Box::new(Replica::new(
                 ConsensusManager::new(),
-                config,
+                replica_config,
                 StateWrapper::new(),
                 peer.into(),
             ))),
             "faulty-replica" => {
-                ReplicaType::Faulty(Box::new(FaultyReplica::new(config, peer.into())))
+                ReplicaType::Faulty(Box::new(FaultyReplica::new(replica_config, peer.into())))
             }
             _ => panic!("Unexpected replica type"),
         };

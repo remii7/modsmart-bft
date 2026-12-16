@@ -10,7 +10,10 @@ use network::{
         keygen::{derive_private_public_keys, generate_key_pair},
         signing::PrivateKey,
     },
-    peer::tcp::{TcpPeer, TcpReceiver, TcpSender},
+    peer::{
+        config::PeerConfig,
+        tcp::{TcpPeer, TcpReceiver, TcpSender},
+    },
     trust::{NodeId, Trusted},
 };
 
@@ -66,7 +69,9 @@ impl Fixture {
         let auth =
             StandardAuth::new(private_key.clone(), Trusted::empty(), self.trusted_replicas.clone());
         let auth = Arc::new(auth);
-        let peer = TcpPeer::new(addr, &auth).unwrap();
+        let peer_config =
+            PeerConfig::builder().bind_addr(addr).authenticator(auth.clone()).build().unwrap();
+        let peer = TcpPeer::new(&peer_config).unwrap();
 
         let client_config = ClientConfig::builder().authenticator(auth).build().unwrap();
         Client::new(peer.into(), client_config)
@@ -90,10 +95,12 @@ impl Fixture {
         );
         let auth = Arc::new(auth);
         let addr = self.trusted_replicas.addr_by_id(id).unwrap();
-        let peer = TcpPeer::new(addr, &auth).unwrap();
-        let config = config.authenticator(auth).build().unwrap();
+        let peer_config =
+            PeerConfig::builder().bind_addr(addr).authenticator(auth.clone()).build().unwrap();
+        let peer = TcpPeer::new(&peer_config).unwrap();
+        let replica_config = config.authenticator(auth).build().unwrap();
 
-        Replica::new(consensus, config, state, peer.into())
+        Replica::new(consensus, replica_config, state, peer.into())
     }
 
     fn base_config() -> ReplicaConfigBuilder<StandardAuth> {
