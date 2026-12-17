@@ -108,7 +108,7 @@ impl TcpPeer {
 
         let cfg = config.clone();
         tokio::spawn(async move {
-            SenderActor::new().run(rx_sender, HashMap::new(), cfg).await;
+            SenderActor::new().run(rx_sender, cfg).await;
         });
 
         Ok(TcpPeer { sender: TcpSender { tx_sender }, receiver: TcpReceiver { rx_handle } })
@@ -182,11 +182,10 @@ impl SenderActor {
     }
 
     async fn run<A: Authenticator>(
-        &mut self, mut rx_handle: mpsc::Receiver<SenderProtocol>,
-        mut connections: HashMap<SocketAddr, mpsc::UnboundedSender<SenderProtocol>>,
-        cfg: PeerConfig<A>,
+        &mut self, mut rx_handle: mpsc::Receiver<SenderProtocol>, cfg: PeerConfig<A>,
     ) {
         let (auth, timeout) = (cfg.auth, cfg.connection_timeout);
+        let mut connections = HashMap::new();
         while let Some(msg) = rx_handle.recv().await {
             match msg {
                 SenderProtocol::Send { address, data, tx_result } => {
