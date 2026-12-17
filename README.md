@@ -51,7 +51,7 @@ Spawning the client:
 $ ./spawn.sh client 0
 ```
 
-Spawning a correct replica (<id> between 0 and 3)
+Spawning a correct replica (\<id\> between 0 and 3)
 ```
 $ ./spawn.sh replica <id>
 ```
