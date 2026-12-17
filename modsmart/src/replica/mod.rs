@@ -79,13 +79,13 @@ macro_rules! make_m_prime {
     ($self:ident, $tmp:ident) => {
         $tmp.iter()
             .filter(|&r| {
-                let req_data = r.1.data();
-                let client_key = req_data.client();
+                let (request, signature) = (r.1.data(), r.1.signature());
+                let client_key = request.client();
                 if !$self.cfg.auth.clients().is_trusted(client_key) {
                     return false;
                 };
-                client_key.verify(req_data, r.1.signature()).is_ok()
-                    && req_data.sequence() > $self.requests.last_sequence(client_key)
+                client_key.verify(request, signature).is_ok()
+                    && request.sequence() > $self.requests.last_sequence(client_key)
             })
             .map(|r| (*r.0, r.1.clone()))
             .collect()
