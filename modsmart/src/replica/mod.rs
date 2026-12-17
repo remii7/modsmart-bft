@@ -425,13 +425,12 @@ where
 
         // self.decision_log can be ignored because all of its decisions have obviously already
         // been processed
-        let declog_highest_instance = self.decision_log.highest_instance();
         for (instance, decision) in largest_sync
             .into_underlying()
             .into_iter()
             .chain(mem::take(&mut self.pending_decisions).into_underlying())
         {
-            if instance > declog_highest_instance {
+            if instance > self.decision_log.highest_instance() {
                 self.handle_decision(decision);
             }
         }
