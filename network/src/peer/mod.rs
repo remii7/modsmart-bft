@@ -34,7 +34,7 @@ pub trait PeerReceiver {
 }
 
 /// Message received from a peer. Its contents are in a serialized format established by the
-/// application and also carry a digital signature. The address uniquely identifies the sender.
+/// application. The address uniquely identifies the sender.
 #[derive(Clone)]
 pub struct Message {
     pub data: Bytes,
@@ -57,7 +57,6 @@ impl Message {
 pub enum PeerError {
     UnknownPeer(SocketAddr),
     ConnectionFailed(SocketAddr),
-    ReceiveFailed(String),
 }
 
 impl Error for PeerError {}
@@ -66,7 +65,6 @@ impl fmt::Display for PeerError {
         match self {
             PeerError::UnknownPeer(addr) => write!(f, "Unknown address: {addr}"),
             PeerError::ConnectionFailed(addr) => write!(f, "Failed to connect to {addr}"),
-            PeerError::ReceiveFailed(e) => write!(f, "Failed to receive message: {e}"),
         }
     }
 }
