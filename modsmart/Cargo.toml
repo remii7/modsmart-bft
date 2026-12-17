@@ -18,7 +18,6 @@ network = { path = "../network/" }
 serialization = { path = "../serialization/" }
 
 [dev-dependencies]
-ed25519-dalek = { version = "2.2.0", features = ["pkcs8"] }
 env_logger = "0.11.10"
 mockall = "0.15.0"
 rcgen = "0.14.8"
@@ -26,7 +25,6 @@ rcgen = "0.14.8"
 # Needed for the kv example
 tokio = { version = "1.52.3", features = ["rt-multi-thread", "time"] }
 toml = "1.1.2"
-rustls = { version = "0.23.41", default-features = false }
 rand = "0.10.2"
 
 [lints]
