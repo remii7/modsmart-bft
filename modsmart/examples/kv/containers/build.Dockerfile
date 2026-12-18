@@ -1,7 +1,8 @@
-FROM rust:1.98-slim
+FROM rust:1.100-slim
 
 WORKDIR /app
-COPY modsmart-rs /app
+ARG root
+COPY $root /app
 
 RUN cargo build --release --features internals --example kv
 
