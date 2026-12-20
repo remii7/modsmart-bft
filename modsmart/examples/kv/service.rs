@@ -23,7 +23,7 @@ enum ReplicaType {
 }
 
 pub struct KVBackend {
-    stub: ReplicaType,
+    service: ReplicaType,
 }
 
 impl KVBackend {
@@ -49,7 +49,7 @@ impl KVBackend {
             .build()
             .unwrap_or_else(|e| panic!("{e}"));
 
-        let stub = match replica_type {
+        let service = match replica_type {
             "replica" => ReplicaType::Correct(Box::new(Replica::new(
                 ConsensusManager::new(),
                 replica_config,
@@ -62,11 +62,11 @@ impl KVBackend {
             _ => panic!("Unexpected replica type"),
         };
 
-        Self { stub }
+        Self { service }
     }
 
     pub async fn run(self) {
-        match self.stub {
+        match self.service {
             ReplicaType::Correct(mut replica) => replica.listen().await,
             ReplicaType::Faulty(mut faulty_replica) => faulty_replica.listen().await,
         }

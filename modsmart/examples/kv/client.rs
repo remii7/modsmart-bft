@@ -18,7 +18,7 @@ use crate::{
 };
 
 pub struct KVClient {
-    stub: Client<StandardAuth, TcpSender>,
+    client: Client<StandardAuth, TcpSender>,
 }
 
 impl KVClient {
@@ -40,7 +40,7 @@ impl KVClient {
         let client_config =
             ClientConfig::builder().authenticator(auth).build().unwrap_or_else(|e| panic!("{e}"));
 
-        Self { stub: Client::new(peer.into(), client_config) }
+        Self { client: Client::new(peer.into(), client_config) }
     }
 
     pub async fn put(
@@ -48,7 +48,7 @@ impl KVClient {
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let command =
             serialize(&KVCommand::Put { key: key.to_string(), value: value.to_string() })?;
-        let result = self.stub.invoke(command)?.await?;
+        let result = self.client.invoke(command)?.await?;
         match deserialize(&result)? {
             KVResult::Ok => Ok(()),
             KVResult::Err(e) => Err(e.into()),
@@ -58,7 +58,7 @@ impl KVClient {
 
     pub async fn get(&mut self, key: &str) -> Result<String, Box<dyn Error + Send + Sync>> {
         let command = serialize(&KVCommand::Get { key: key.to_string() })?;
-        let result = self.stub.invoke(command)?.await?;
+        let result = self.client.invoke(command)?.await?;
         match deserialize(&result)? {
             KVResult::Value(v) => Ok(v),
             KVResult::Err(e) => Err(e.into()),
@@ -68,7 +68,7 @@ impl KVClient {
 
     pub async fn del(&mut self, key: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
         let command = serialize(&KVCommand::Del { key: key.to_string() })?;
-        let result = self.stub.invoke(command)?.await?;
+        let result = self.client.invoke(command)?.await?;
         match deserialize(&result)? {
             KVResult::Ok => Ok(()),
             KVResult::Err(e) => Err(e.into()),
