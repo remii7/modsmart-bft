@@ -1,8 +1,9 @@
 use std::time::Duration;
 
-use tokio::{task::JoinSet, time::timeout};
+use tokio::task::JoinSet;
 
 use crate::{
+    client::config::ClientConfig,
     state::MockState,
     tests::{
         common::assert_tasks_do_not_panic,
@@ -19,36 +20,41 @@ const DEFAULT_ASSERT_WAIT: Duration = Duration::from_millis(750);
 
 #[tokio::test(flavor = "multi_thread")]
 async fn receive_expected_reply_using_only_correct_replicas() {
+    const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
     let (mut fixture, tasks) = setup_correct_replicas_for_echo(DEFAULT_REPLICA_COUNT);
-    let mut client = fixture.create_client();
+    let mut client =
+        fixture.create_client_with_config(ClientConfig::builder().timeout(CLIENT_TIMEOUT));
     let echo_string = b"hi";
 
-    client.invoke(echo_string.to_vec()).expect("Invoke failed");
-    let (_, result) = timeout(Duration::from_secs(5), client.recv_result())
+    let cmd_result = client
+        .invoke(echo_string.to_vec())
+        .expect("Invoke failed")
         .await
-        .expect("Elapsed")
         .expect("Failed to receive reply");
-    assert_eq!(&result, echo_string, "Wrong result");
+    assert_eq!(&cmd_result, echo_string, "Wrong result");
     assert_tasks_do_not_panic(tasks, DEFAULT_ASSERT_WAIT).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn cannot_reach_reply_quorum_with_1_correct_replica_and_3_unresponsive() {
+    const CLIENT_TIMEOUT: Duration = Duration::from_millis(500);
     // Pretending the other 3 are dead
     let (mut fixture, tasks) = setup_correct_replicas_for_echo(1);
-    let mut client = fixture.create_client();
+    let mut client =
+        fixture.create_client_with_config(ClientConfig::builder().timeout(CLIENT_TIMEOUT));
     let echo_string = b"hi";
 
-    client.invoke(echo_string.to_vec()).expect("Invoke failed");
-    let res = timeout(Duration::from_millis(500), client.recv_result()).await;
+    let res = client.invoke(echo_string.to_vec()).expect("Invoke failed").await;
     assert!(res.is_err());
     assert_tasks_do_not_panic(tasks, DEFAULT_ASSERT_WAIT).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn faulty_leader_triggers_a_regency_change_with_3_correct_replicas() {
+    const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
     let mut fixture = Fixture::new(DEFAULT_CLIENT_COUNT, DEFAULT_REPLICA_COUNT);
-    let mut client = fixture.create_client();
+    let mut client =
+        fixture.create_client_with_config(ClientConfig::builder().timeout(CLIENT_TIMEOUT));
     let mut set = JoinSet::new();
 
     // Spawning a faulty leader that prevents all replicas from reaching a consensus
@@ -76,12 +82,12 @@ async fn faulty_leader_triggers_a_regency_change_with_3_correct_replicas() {
     }
 
     let echo_string = b"hi";
-    client.invoke(echo_string.to_vec()).expect("Invoke failed");
-    let (_, result) = timeout(Duration::from_secs(5), client.recv_result())
+    let cmd_result = client
+        .invoke(echo_string.to_vec())
+        .expect("Invoke failed")
         .await
-        .expect("Elapsed")
         .expect("Failed to receive reply");
-    assert_eq!(&result, echo_string, "Wrong result");
+    assert_eq!(&cmd_result, echo_string, "Wrong result");
     assert_tasks_do_not_panic(set, DEFAULT_ASSERT_WAIT).await;
 }
 

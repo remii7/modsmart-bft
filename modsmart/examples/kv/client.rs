@@ -1,10 +1,6 @@
-use std::{error::Error, sync::Arc, time::Duration};
+use std::{error::Error, sync::Arc};
 
-use modsmart::{
-    client::{Client, config::ClientConfig},
-    common::Sequence,
-    state::CommandResult,
-};
+use modsmart::client::{Client, config::ClientConfig};
 
 use network::{
     crypto::auth::standard_auth::StandardAuth,
@@ -15,14 +11,11 @@ use network::{
     trust::Trusted,
 };
 use serialization::{deserialize, serialize};
-use tokio::time::timeout;
 
 use crate::{
     config::SetupParams,
     model::{KVCommand, KVResult},
 };
-
-const RECV_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub struct KVClient {
     stub: Client<StandardAuth, TcpSender>,
@@ -50,22 +43,12 @@ impl KVClient {
         Self { stub: Client::new(peer.into(), client_config) }
     }
 
-    async fn try_send_and_receive(
-        &mut self, command: KVCommand,
-    ) -> Result<(Sequence, CommandResult), Box<dyn Error + Send + Sync>> {
-        self.stub.invoke(serialize(&command)?)?;
-        match timeout(RECV_TIMEOUT, self.stub.recv_result()).await {
-            Ok(Some(v)) => Ok(v),
-            Ok(None) => Err("Closed".into()),
-            Err(_) => Err("Request timed out".into()),
-        }
-    }
-
     pub async fn put(
         &mut self, key: &str, value: &str,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let command = KVCommand::Put { key: key.to_string(), value: value.to_string() };
-        let (_, result) = self.try_send_and_receive(command).await?;
+        let command =
+            serialize(&KVCommand::Put { key: key.to_string(), value: value.to_string() })?;
+        let result = self.stub.invoke(command)?.await?;
         match deserialize(&result)? {
             KVResult::Ok => Ok(()),
             KVResult::Err(e) => Err(e.into()),
@@ -74,8 +57,8 @@ impl KVClient {
     }
 
     pub async fn get(&mut self, key: &str) -> Result<String, Box<dyn Error + Send + Sync>> {
-        let command = KVCommand::Get { key: key.to_string() };
-        let (_, result) = self.try_send_and_receive(command).await?;
+        let command = serialize(&KVCommand::Get { key: key.to_string() })?;
+        let result = self.stub.invoke(command)?.await?;
         match deserialize(&result)? {
             KVResult::Value(v) => Ok(v),
             KVResult::Err(e) => Err(e.into()),
@@ -84,8 +67,8 @@ impl KVClient {
     }
 
     pub async fn del(&mut self, key: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let command = KVCommand::Del { key: key.to_string() };
-        let (_, result) = self.try_send_and_receive(command).await?;
+        let command = serialize(&KVCommand::Del { key: key.to_string() })?;
+        let result = self.stub.invoke(command)?.await?;
         match deserialize(&result)? {
             KVResult::Ok => Ok(()),
             KVResult::Err(e) => Err(e.into()),

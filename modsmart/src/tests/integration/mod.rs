@@ -16,9 +16,13 @@ use network::{
     },
     trust::{NodeId, Trusted},
 };
+use tokio::sync::Semaphore;
 
 use crate::{
-    client::{Client, config::ClientConfig},
+    client::{
+        Client,
+        config::{ClientConfig, ClientConfigBuilder},
+    },
     replica::{
         Replica,
         config::{ReplicaConfig, ReplicaConfigBuilder},
@@ -31,9 +35,11 @@ use crate::{
 const REPLICA_BASE_PORT: usize = 5000;
 const CLIENT_BASE_PORT: usize = 6000;
 
+const DEFAULT_CLIENT_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_millis(500);
 const DEFAULT_TIMEOUT_BUFFER_SIZE: usize = 256;
 const DEFAULT_FAIRNESS_BUF_SIZE: usize = 100;
+const DEFAULT_PEER_CHANNEL_SIZE: usize = Semaphore::MAX_PERMITS;
 
 pub(crate) struct Fixture {
     trusted_replicas: Trusted,
@@ -62,7 +68,15 @@ impl Fixture {
         }
     }
 
+    // Could become useful again in the future
+    #[allow(dead_code)]
     pub fn create_client(&mut self) -> Client<StandardAuth, TcpSender> {
+        self.create_client_with_config(Self::base_client_config())
+    }
+
+    pub fn create_client_with_config(
+        &mut self, config: ClientConfigBuilder<StandardAuth>,
+    ) -> Client<StandardAuth, TcpSender> {
         let id = self.get_next_client_id();
         let private_key = self.client_signers[id].clone();
         let addr = self.trusted_clients.addr_by_id(id).unwrap();
@@ -73,14 +87,14 @@ impl Fixture {
             PeerConfig::builder().bind_addr(addr).authenticator(auth.clone()).build().unwrap();
         let peer = TcpPeer::new(&peer_config).unwrap();
 
-        let client_config = ClientConfig::builder().authenticator(auth).build().unwrap();
+        let client_config = config.authenticator(auth).build().unwrap();
         Client::new(peer.into(), client_config)
     }
 
     pub fn create_replica<S: State, C: VPConsensus>(
         &mut self, state: S, consensus: C,
     ) -> Replica<StandardAuth, S, TcpSender, TcpReceiver, C> {
-        self.create_replica_with_config(state, consensus, Self::base_config())
+        self.create_replica_with_config(state, consensus, Self::base_replica_config())
     }
 
     pub fn create_replica_with_config<S: State, C: VPConsensus>(
@@ -95,15 +109,23 @@ impl Fixture {
         );
         let auth = Arc::new(auth);
         let addr = self.trusted_replicas.addr_by_id(id).unwrap();
-        let peer_config =
-            PeerConfig::builder().bind_addr(addr).authenticator(auth.clone()).build().unwrap();
+        let peer_config = PeerConfig::builder()
+            .bind_addr(addr)
+            .authenticator(auth.clone())
+            .channel_size(DEFAULT_PEER_CHANNEL_SIZE)
+            .build()
+            .unwrap();
         let peer = TcpPeer::new(&peer_config).unwrap();
         let replica_config = config.authenticator(auth).build().unwrap();
 
         Replica::new(consensus, replica_config, state, peer.into())
     }
 
-    fn base_config() -> ReplicaConfigBuilder<StandardAuth> {
+    fn base_client_config() -> ClientConfigBuilder<StandardAuth> {
+        ClientConfig::builder().timeout(DEFAULT_CLIENT_TIMEOUT)
+    }
+
+    fn base_replica_config() -> ReplicaConfigBuilder<StandardAuth> {
         ReplicaConfig::builder()
             .request_timeout(DEFAULT_REQUEST_TIMEOUT)
             .timeout_buffer_size(DEFAULT_TIMEOUT_BUFFER_SIZE)

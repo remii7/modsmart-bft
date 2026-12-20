@@ -2,7 +2,7 @@ pub mod config;
 
 mod aggregator;
 
-use std::{error::Error, sync::Arc};
+use std::{error::Error, pin::Pin, sync::Arc, task::Poll, time::Duration};
 
 use bytes::Bytes;
 use network::{
@@ -13,7 +13,7 @@ use network::{
     peer::{PeerReceiver, PeerSender},
 };
 use serialization::{deserialize, serialize};
-use tokio::sync::mpsc;
+use tokio::time::error::Elapsed;
 
 use crate::{
     client::{aggregator::Aggregator, config::ClientConfig},
@@ -21,6 +21,16 @@ use crate::{
     request::{Reply, Request},
     state::{Command, CommandResult},
 };
+
+type RawPendingResult = Result<CommandResult, tokio::sync::oneshot::error::RecvError>;
+
+/// Future that will contain either the result of the invoked command or an error if the request
+/// times out.
+pub struct PendingRequest {
+    seq: Sequence,
+    aggregator: Arc<Aggregator>,
+    future: Pin<Box<dyn Future<Output = Result<RawPendingResult, Elapsed>> + Send>>,
+}
 
 /// Models a client as described in the Mod-SMaRt paper. Can be used to send a command to all known
 /// replicas via [`Client<S>::invoke`]. Results can be received via [`Client<S>::recv_result`].
@@ -30,7 +40,6 @@ pub struct Client<A: Authenticator, S: PeerSender> {
     sender: S,
     config: ClientConfig<A>,
     aggregator: Arc<Aggregator>,
-    rx_reply: mpsc::UnboundedReceiver<(Sequence, CommandResult)>,
 }
 
 impl<A: Authenticator, S: PeerSender> Client<A, S> {
@@ -43,8 +52,7 @@ impl<A: Authenticator, S: PeerSender> Client<A, S> {
     pub fn new(peer: (S, impl PeerReceiver + Send + 'static), config: ClientConfig<A>) -> Self {
         let reply_threshold = reply_threshold(config.auth.replicas().addresses().len());
         let (sender, receiver) = peer;
-        let (tx_reply, rx_reply) = mpsc::unbounded_channel();
-        let aggregator = Arc::new(Aggregator::new(reply_threshold, tx_reply));
+        let aggregator = Arc::new(Aggregator::new(reply_threshold));
 
         let aggregator_ = aggregator.clone();
         tokio::spawn(async move {
@@ -53,26 +61,27 @@ impl<A: Authenticator, S: PeerSender> Client<A, S> {
 
         let id = config.auth.private_key().public_key();
 
-        Client { id, next_sequence: 0, sender, config, aggregator, rx_reply }
+        Client { id, next_sequence: 1, sender, config, aggregator }
     }
 
-    /// Sends the given serialized command to all trusted replicas. A background task will gather
-    /// `f + 1` identical replies (where `f` is derived from the set of trusted replicas `R` as
-    /// `(|R| - 1) / 3`).
+    /// Sends the given serialized command to all trusted replicas. Returns a future that will
+    /// contain either the result of the invoked command if this client receives `f + 1` identical
+    /// replies (where `f = (n - 1) / 3`) or an error if the request times out.
     ///
     /// # Errors
     ///
-    /// Returns an error if the request cannot be signed or serialized.
-    pub fn invoke(&mut self, cmd: Command) -> Result<(), Box<dyn Error + Send + Sync>> {
-        self.next_sequence += 1;
+    /// Will return an error if the request cannot be signed or serialized.
+    pub fn invoke(&mut self, cmd: Command) -> Result<PendingRequest, Box<dyn Error + Send + Sync>> {
         let request = Request::new(self.id, self.next_sequence, cmd);
-        let request = Signed::<Request>::with_signer(request, self.config.auth.private_key())?;
+        let request = serialize(&Signed::with_signer(request, self.config.auth.private_key())?)?;
         let replicas = self.config.auth.replicas();
+        let future =
+            PendingRequest::new(self.next_sequence, self.aggregator.clone(), self.config.timeout);
 
         log::info!("Broadcasting to {} replicas", replicas.len());
-        self.sender.broadcast(replicas.addresses(), Bytes::from(serialize(&request)?));
-        self.aggregator.track(self.next_sequence);
-        Ok(())
+        self.sender.broadcast(replicas.addresses(), Bytes::from(request));
+        self.next_sequence += 1;
+        Ok(future)
     }
 
     /// Listens for replies from the set of trusted replicas and lets [`Aggregator`] process and
@@ -86,16 +95,40 @@ impl<A: Authenticator, S: PeerSender> Client<A, S> {
             }
         }
     }
-
-    /// Waits indefinitely for results to previously-sent requests. Returns `None` if the receiving
-    /// channel has been closed.
-    pub async fn recv_result(&mut self) -> Option<(Sequence, CommandResult)> {
-        self.rx_reply.recv().await
-    }
 }
 
 fn reply_threshold(n: usize) -> usize {
     derive_f(n) + 1
+}
+
+impl PendingRequest {
+    fn new(seq: Sequence, aggregator: Arc<Aggregator>, timeout: Duration) -> Self {
+        let rx = aggregator.track(seq);
+        let future = Box::pin(async move { tokio::time::timeout(timeout, rx).await });
+        Self { seq, aggregator, future }
+    }
+}
+
+impl Future for PendingRequest {
+    type Output = Result<CommandResult, Box<dyn Error + Send + Sync>>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
+        match self.future.as_mut().poll(cx) {
+            Poll::Ready(Err(e)) => {
+                // Timed out
+                self.aggregator.cancel(self.seq);
+                Poll::Ready(Err(e.into()))
+            }
+            Poll::Ready(Ok(res)) => Poll::Ready(res.map_err(Box::from)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl Drop for PendingRequest {
+    fn drop(&mut self) {
+        self.aggregator.cancel(self.seq);
+    }
 }
 
 #[cfg(test)]
@@ -110,7 +143,7 @@ mod tests {
         trust::Trusted,
     };
     use serialization::serialize;
-    use tokio::{sync::mpsc, time::timeout};
+    use tokio::sync::mpsc;
 
     use std::{sync::Arc, time::Duration};
 
@@ -134,31 +167,8 @@ mod tests {
             let reply = Bytes::from(serialize(&reply).unwrap());
             tx.send(Message::new(reply, *addr)).await.unwrap();
         }
-        client.invoke(Vec::new()).unwrap();
-        let (_, result) = timeout(RECV_TIMEOUT, client.recv_result()).await.unwrap().unwrap();
-        assert_eq!(result, TEST_RESULT.as_bytes().to_vec());
-    }
-
-    #[tokio::test]
-    async fn discard_late_replies_for_already_resolved_requests() {
-        const SEQ: Sequence = 1;
-        let (mut client, tx) = fixture(REPLICA_COUNT);
-        // r0 and r1 send their replies
-        for (id, addr) in client.config.auth.replicas().addresses().iter().take(2).enumerate() {
-            let reply = Reply::new(id, SEQ, TEST_RESULT.as_bytes().to_vec());
-            let reply = Bytes::from(serialize(&reply).unwrap());
-            tx.send(Message::new(reply, *addr)).await.unwrap();
-        }
-        client.invoke(Vec::new()).unwrap();
-        let _ = timeout(RECV_TIMEOUT, client.recv_result()).await.unwrap().unwrap();
-
-        // r2 and r3 send their replies too late
-        for (id, addr) in client.config.auth.replicas().addresses().iter().skip(2).enumerate() {
-            let reply = Reply::new(id, SEQ, TEST_RESULT.as_bytes().to_vec());
-            let reply = Bytes::from(serialize(&reply).unwrap());
-            tx.send(Message::new(reply, *addr)).await.unwrap();
-        }
-        assert!(timeout(RECV_TIMEOUT, client.recv_result()).await.is_err());
+        let future = client.invoke(Vec::new()).unwrap();
+        assert_eq!(future.await.unwrap(), TEST_RESULT.as_bytes().to_vec());
     }
 
     #[tokio::test]
@@ -170,8 +180,8 @@ mod tests {
             let reply = Bytes::from(serialize(&reply).unwrap());
             tx.send(Message::new(reply, *addr)).await.unwrap();
         }
-        client.invoke(Vec::new()).unwrap();
-        assert!(timeout(RECV_TIMEOUT, client.recv_result()).await.is_err());
+        let future = client.invoke(Vec::new()).unwrap();
+        assert!(future.await.is_err());
     }
 
     #[tokio::test]
@@ -185,8 +195,8 @@ mod tests {
         for _ in 0..REPLICA_COUNT {
             tx.send(Message::new(reply.clone(), source)).await.unwrap();
         }
-        client.invoke(Vec::new()).unwrap();
-        assert!(timeout(RECV_TIMEOUT, client.recv_result()).await.is_err());
+        let future = client.invoke(Vec::new()).unwrap();
+        assert!(future.await.is_err());
     }
 
     #[tokio::test]
@@ -196,15 +206,15 @@ mod tests {
         for addr in client.config.auth.replicas().addresses() {
             tx.send(Message::new(wrong_format.clone(), *addr)).await.unwrap();
         }
-        client.invoke(Vec::new()).unwrap();
-        assert!(timeout(RECV_TIMEOUT, client.recv_result()).await.is_err());
+        let future = client.invoke(Vec::new()).unwrap();
+        assert!(future.await.is_err());
     }
 
     #[tokio::test]
-    async fn do_not_return_any_results_if_no_replies_have_been_received() {
+    async fn time_out_if_no_replies_have_been_received() {
         let (mut client, _) = fixture(REPLICA_COUNT);
-        client.invoke(Vec::new()).unwrap();
-        assert!(timeout(RECV_TIMEOUT, client.recv_result()).await.is_err());
+        let future = client.invoke(Vec::new()).unwrap();
+        assert!(future.await.is_err());
     }
 
     fn fixture(
@@ -229,7 +239,11 @@ mod tests {
         auth.expect_private_key().return_const(client_privkey);
         auth.expect_replicas().return_const(Trusted::new(replicas_info));
 
-        let config = ClientConfig::builder().authenticator(Arc::new(auth)).build().unwrap();
+        let config = ClientConfig::builder()
+            .authenticator(Arc::new(auth))
+            .timeout(RECV_TIMEOUT)
+            .build()
+            .unwrap();
         let client = Client::new((sender, receiver), config);
         (client, tx)
     }

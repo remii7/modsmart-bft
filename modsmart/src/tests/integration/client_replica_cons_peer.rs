@@ -3,6 +3,7 @@ use std::time::Duration;
 use tokio::{task::JoinSet, time::timeout};
 
 use crate::{
+    client::config::ClientConfig,
     consensus::ConsensusManager,
     tests::{common::assert_tasks_do_not_panic, integration::Fixture},
 };
@@ -26,14 +27,15 @@ async fn total_order_is_satisfied_across_all_replicas() {
         let mut replica = fixture.create_replica_with_config(
             OpTracker(result),
             ConsensusManager::new(),
-            Fixture::base_config().request_timeout(Duration::from_secs(5)),
+            Fixture::base_replica_config().request_timeout(Duration::from_secs(5)),
         );
         set.spawn(async move {
             replica.listen().await;
         });
     }
 
-    let mut client = fixture.create_client();
+    let mut client =
+        fixture.create_client_with_config(ClientConfig::builder().timeout(Duration::MAX));
 
     let ops = (0..i64::try_from(REQUEST_COUNT).unwrap()).map(Op::Nop);
     for op in ops.clone() {
