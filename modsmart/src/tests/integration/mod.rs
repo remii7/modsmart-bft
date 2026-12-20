@@ -83,8 +83,12 @@ impl Fixture {
         let auth =
             StandardAuth::new(private_key.clone(), Trusted::empty(), self.trusted_replicas.clone());
         let auth = Arc::new(auth);
-        let peer_config =
-            PeerConfig::builder().bind_addr(addr).authenticator(auth.clone()).build().unwrap();
+        let peer_config = PeerConfig::builder()
+            .bind_addr(addr)
+            .authenticator(auth.clone())
+            .channel_size(DEFAULT_PEER_CHANNEL_SIZE)
+            .build()
+            .unwrap();
         let peer = TcpPeer::new(&peer_config).unwrap();
 
         let client_config = config.authenticator(auth).build().unwrap();

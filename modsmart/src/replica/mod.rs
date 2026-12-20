@@ -204,7 +204,7 @@ where
         let request_id = *request.data().id();
         let request_display = request.data().to_string();
         if let Err(e) = self.requests.try_add(request, self.cfg.auth.clients(), &self.state) {
-            log::debug!("{e}");
+            log::warn!("{e}");
             return;
         }
         log::info!("Processing new request: {request_display}");
@@ -335,7 +335,7 @@ where
     fn handle_stop(&mut self, stop: Synchronization<C::Proof>, sender: NodeId) {
         match self.regency.try_gather_stop(stop, sender) {
             Err(RegencyError::OutOfSync(expected, got)) => {
-                log::debug!("Invalid Stop from r{sender}: expected regency {expected}, got {got}");
+                log::warn!("Invalid Stop from r{sender}: expected regency {expected}, got {got}");
             }
             Err(RegencyError::UnexpectedVariant | _) | Ok((StopQuorum::NotReached, _)) => (),
             Ok((StopQuorum::Reached(threshold, tmp), event)) => {
