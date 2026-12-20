@@ -33,7 +33,8 @@ pub struct PendingRequest {
 }
 
 /// Models a client as described in the Mod-SMaRt paper. Can be used to send a command to all known
-/// replicas via [`Client<S>::invoke`]. Results can be received via [`Client<S>::recv_result`].
+/// replicas via `Client::invoke`. Requests will time out if replies take too long to arrive
+/// (defined via `ClientConfigBuilder::timeout`).
 pub struct Client<A: Authenticator, S: PeerSender> {
     id: PublicKey,
     next_sequence: Sequence,
@@ -45,10 +46,10 @@ pub struct Client<A: Authenticator, S: PeerSender> {
 impl<A: Authenticator, S: PeerSender> Client<A, S> {
     /// Creates a new [`Client`].
     ///
-    /// For the system to work correctly, all clients must be provided with an identical set of
-    /// trusted replicas via [`ClientConfig`], which must also carry a valid private key belonging
-    /// to the same pair as this client's public key from the trusted client set passed to all
-    /// replicas.
+    /// For the system to work correctly, all clients must be provided with [`Authenticator`]
+    /// instances via [`ClientConfig`] containing identical sets of trusted replicas and a valid
+    /// private key corresponding to this client's public key from the trusted client set passed to
+    /// all replicas.
     pub fn new(peer: (S, impl PeerReceiver + Send + 'static), config: ClientConfig<A>) -> Self {
         let reply_threshold = reply_threshold(config.auth.replicas().addresses().len());
         let (sender, receiver) = peer;

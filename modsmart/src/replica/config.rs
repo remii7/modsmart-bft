@@ -4,7 +4,7 @@ use network::crypto::auth::Authenticator;
 
 use crate::replica::fair::Fair;
 
-/// Contains data such as ID, private key and fairness predicate implementation.
+/// Contains replica configuration data.
 pub struct ReplicaConfig<A: Authenticator> {
     pub auth: Arc<A>,
     pub request_timeout: Duration,
@@ -28,7 +28,12 @@ pub enum ReplicaConfigError {
 }
 
 impl<A: Authenticator> ReplicaConfig<A> {
-    /// Creates a new builder for constructing a `ReplicaConfig` value.
+    /// Creates a new [`ReplicaConfigBuilder`] for constructing [`ReplicaConfig`] values.
+    ///
+    /// Authenticator and fairness predicate must be provided manually.
+    /// Default values:
+    /// - `request_timeout` (500 ms)
+    /// - `timeout_buffer_size` (256)
     #[must_use]
     pub fn builder() -> ReplicaConfigBuilder<A> {
         ReplicaConfigBuilder::new()
@@ -37,12 +42,6 @@ impl<A: Authenticator> ReplicaConfig<A> {
 
 impl<A: Authenticator> ReplicaConfigBuilder<A> {
     /// Creates a new [`ReplicaConfigBuilder`] for constructing [`ReplicaConfig`] values.
-    ///
-    /// Private key, trusted replicas and clients, and fairness predicate must be provided
-    /// manually.
-    /// Default values:
-    /// - `request_timeout` (500 ms)
-    /// - `timeout_buffer_size` (256)
     #[must_use]
     pub fn new() -> ReplicaConfigBuilder<A> {
         const REQUEST_TIMEOUT: Duration = Duration::from_millis(500);
@@ -56,7 +55,7 @@ impl<A: Authenticator> ReplicaConfigBuilder<A> {
         }
     }
 
-    /// Sets the [`Authenticator`] containing this replica's private key and the sets of trusted
+    /// Sets the [`Authenticator`] containing a replica's private key and the sets of trusted
     /// clients and replicas.
     #[must_use]
     pub fn authenticator(mut self, auth: Arc<A>) -> ReplicaConfigBuilder<A> {

@@ -126,17 +126,15 @@ where
 {
     /// Creates a new [`Replica`].
     ///
-    /// For the system to work correctly, all replicas must be provided with identical sets of
-    /// trusted replicas and clients via [`ReplicaConfig`] and identical [`VPConsensus`] and
-    /// [`State`] implementations.
-    /// `ReplicaConfig` also needs to carry a valid private key, which must belong to the same pair
-    /// as this replica's public key in the replica trusted set. This key will be used to sign
-    /// specific messages for which the "external validity" property described in the paper needs
-    /// to hold.
+    /// For the system to work correctly, all replicas must be provided with [`Authenticator`]
+    /// instances via [`ReplicaConfig`] containing identical sets of trusted replicas and clients,
+    /// and also identical [`VPConsensus`] and [`State`] implementations.
+    /// `Authenticator` also needs to carry a valid private key corresponding to this replica's
+    /// public key in the replica trusted set.
     ///
     /// # Panics
     ///
-    /// Will panic if the private key in the given `ReplicaConfig` does not have a corresponding
+    /// Will panic if the private key in the given `Authenticator` does not have a corresponding
     /// public key in the trusted replica set.
     pub fn new(consensus: C, cfg: ReplicaConfig<A>, state: S, peer: (PS, PR)) -> Self {
         let id = cfg.auth.replicas().id_by_public_key(&cfg.auth.private_key().public_key()).expect(
