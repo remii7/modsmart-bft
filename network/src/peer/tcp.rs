@@ -150,6 +150,7 @@ impl PeerSender for TcpSender {
     fn send(&self, address: SocketAddr, data: Bytes) -> SendResultHandle {
         let (tx_send_result, rx_send_result) = oneshot::channel();
         let send_command_result: Result<(), DynError> = {
+            // TODO Make this channel unbounded?
             self.tx_sender
                 .try_send(SenderProtocol::Send { address, data, tx_result: tx_send_result })
                 .inspect_err(|e| log::error!("{e}"))

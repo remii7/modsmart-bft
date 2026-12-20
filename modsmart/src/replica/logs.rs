@@ -166,6 +166,10 @@ impl RequestLog {
 
     /// Applies the given update returned by [`RequestLog::validate_proposed_batch`].
     pub fn apply_update(&mut self, update: BatchUpdate) {
+        let n = update.delta.len();
+        if n > 0 {
+            log::info!("Adding {n} new request(s) from proposed batch");
+        }
         for request in update.delta {
             self.to_order.insert(*request.data().id(), request);
         }

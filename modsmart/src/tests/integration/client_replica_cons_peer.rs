@@ -43,6 +43,9 @@ async fn total_order_is_satisfied_across_all_replicas() {
         client.invoke(cmd).expect("Invoke failed");
     }
 
+    // If this check succeeds even though logs show messages like "expected seq 79, got 65" where
+    // the expected values are always higher than those of the received requests, it just means
+    // replicas got those requests from the leader first and then from the client.
     timeout(Duration::from_secs(20), async {
         while !results.iter().all(|r| r.op_log.lock().unwrap().len() >= REQUEST_COUNT) {
             tokio::time::sleep(Duration::from_millis(25)).await;

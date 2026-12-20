@@ -203,6 +203,7 @@ impl VPConsensus for ConsensusManager {
                 for messages in to_process {
                     // Keep processing messages even if a decision is made early
                     if let d @ Some(_) = consensus.process(messages, &mut ctx) {
+                        log::info!("Reached a consensus on instance {instance}");
                         decision = d;
                     }
                 }

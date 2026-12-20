@@ -76,7 +76,7 @@ impl<A: Authenticator, S: PeerSender> Client<A, S> {
         let future =
             PendingRequest::new(self.next_sequence, self.aggregator.clone(), self.config.timeout);
 
-        log::info!("Broadcasting to {} replicas", replicas.len());
+        log::debug!("Broadcasting to {} replicas (seq {})", replicas.len(), self.next_sequence);
         self.sender.broadcast(replicas.addresses(), Bytes::from(request));
         self.next_sequence += 1;
         Ok(future)

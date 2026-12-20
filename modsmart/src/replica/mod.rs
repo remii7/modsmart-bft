@@ -204,10 +204,10 @@ where
         let request_id = *request.data().id();
         let request_display = request.data().to_string();
         if let Err(e) = self.requests.try_add(request, self.cfg.auth.clients(), &self.state) {
-            log::warn!("{e}");
+            log::info!("{e}");
             return;
         }
-        log::info!("Processing new request: {request_display}");
+        log::debug!("Processing new request: {request_display}");
         if self.regency.is_changing() {
             log::debug!("VP-Propose delayed due to ongoing regency change");
         } else {

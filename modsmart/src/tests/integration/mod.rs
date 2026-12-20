@@ -52,8 +52,7 @@ pub(crate) struct Fixture {
 
 impl Fixture {
     pub fn new(client_count: usize, replica_count: usize) -> Self {
-        let _ =
-            env_logger::builder().filter_level(log::LevelFilter::Trace).is_test(true).try_init();
+        let _ = env_logger::builder().filter_level(log::LevelFilter::Info).is_test(true).try_init();
 
         let (replica_signers, trusted_replicas) = build_trusted(replica_count, REPLICA_BASE_PORT);
         let (client_signers, trusted_clients) = build_trusted(client_count, CLIENT_BASE_PORT);
