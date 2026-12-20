@@ -96,7 +96,7 @@ impl ConsensusMessage {
         };
         self.regency() == ctx.regency.current()
             && Some(*signed_digest.data()) == current_digest
-            && key.verify(signed_digest.data(), signed_digest.signature()).is_ok()
+            && key.verify(signed_digest).is_ok()
     }
 
     pub(crate) fn is_valid_commit(
@@ -111,7 +111,7 @@ impl ConsensusMessage {
         };
         self.regency() == ctx.regency.current()
             && Some(*signed_digest.data()) == current_digest
-            && key.verify(signed_digest.data(), signed_digest.signature()).is_ok()
+            && key.verify(signed_digest).is_ok()
     }
 }
 

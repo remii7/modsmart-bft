@@ -6,10 +6,7 @@ use std::{error::Error, pin::Pin, sync::Arc, task::Poll, time::Duration};
 
 use bytes::Bytes;
 use network::{
-    crypto::{
-        auth::Authenticator,
-        signing::{PublicKey, Signed},
-    },
+    crypto::{auth::Authenticator, signing::PublicKey},
     peer::{PeerReceiver, PeerSender},
 };
 use serialization::{deserialize, serialize};
@@ -74,7 +71,7 @@ impl<A: Authenticator, S: PeerSender> Client<A, S> {
     /// Will return an error if the request cannot be signed or serialized.
     pub fn invoke(&mut self, cmd: Command) -> Result<PendingRequest, Box<dyn Error + Send + Sync>> {
         let request = Request::new(self.id, self.next_sequence, cmd);
-        let request = serialize(&Signed::with_signer(request, self.config.auth.private_key())?)?;
+        let request = serialize(&self.config.auth.private_key().signed(request)?)?;
         let replicas = self.config.auth.replicas();
         let future =
             PendingRequest::new(self.next_sequence, self.aggregator.clone(), self.config.timeout);

@@ -240,8 +240,7 @@ where
             let req =
                 &self.captured_requests[self.rand.random_range(..self.captured_requests.len())];
             let req = if self.rand.random_bool(RE_SIGN_CHANCE)
-                && let Ok(r) =
-                    Signed::with_signer(req.data().clone(), self.config.auth.private_key())
+                && let Ok(r) = self.config.auth.private_key().signed(req.data().clone())
             {
                 r
             } else {
@@ -255,14 +254,14 @@ where
     fn forge_log(&mut self) -> Option<Signed<DecisionLog<C::Proof>>> {
         let key = self.config.auth.private_key();
         if self.captured_logs.is_empty() {
-            return Signed::with_signer(DecisionLog::default(), key).ok();
+            return key.signed(DecisionLog::default()).ok();
         }
 
         let n = self.captured_logs.len();
         let chosen_log =
             self.captured_logs.values().nth(self.rand.random_range(..n)).cloned().unwrap();
         match self.rand.random_range(..2u32) {
-            0 => Signed::with_signer(chosen_log.data().clone(), key).ok(), // Re-sign log
+            0 => key.signed(chosen_log.data().clone()).ok(), // Re-sign log
             _ => Some(chosen_log),
         }
     }

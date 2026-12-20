@@ -62,9 +62,8 @@ macro_rules! is_log_valid {
         match $self.cfg.auth.replicas().public_key_by_id($from) {
             None => false,
             Some(key) => {
-                let data = $log.data();
-                key.verify(data, $log.signature()).is_ok()
-                    && data.all(|(_, (d, p))| {
+                key.verify($log).is_ok()
+                    && $log.data().all(|(_, (d, p))| {
                         $self.consensus.verify_proof(d, p, &$self.cfg.auth.replicas()).is_ok()
                     })
             }
@@ -79,12 +78,12 @@ macro_rules! make_m_prime {
     ($self:ident, $tmp:ident) => {
         $tmp.iter()
             .filter(|&r| {
-                let (request, signature) = (r.1.data(), r.1.signature());
+                let request = r.1.data();
                 let client_key = request.client();
                 if !$self.cfg.auth.clients().is_trusted(client_key) {
                     return false;
                 };
-                client_key.verify(request, signature).is_ok()
+                client_key.verify(r.1).is_ok()
                     && request.sequence() > $self.requests.last_sequence(client_key)
             })
             .map(|r| (*r.0, r.1.clone()))
@@ -360,7 +359,7 @@ where
 
                 let key = self.cfg.auth.private_key();
                 let reg = self.regency.current();
-                let Ok(signed_log) = Signed::with_signer(self.decision_log.clone(), key) else {
+                let Ok(signed_log) = key.signed(self.decision_log.clone()) else {
                     log::error!("Failed to sign log to be included in StopData!");
                     return;
                 };
@@ -498,7 +497,7 @@ mod tests {
         // Unknown client sends its request
         let (unknown_privkey, unknown_pubkey) = derive_private_public_keys(&generate_key_pair());
         let req = Request::mock(unknown_pubkey, 1);
-        let req = Signed::with_signer(req, &unknown_privkey).unwrap();
+        let req = unknown_privkey.signed(req).unwrap();
         client_to_replica.send(serialize_message(req, fixture.client_addr)).await.unwrap();
         assert_task_does_not_panic(task, DEFAULT_ASSERT_WAIT).await;
     }
@@ -514,7 +513,7 @@ mod tests {
         // A faulty replica signs the request, then wraps it in a FORWARDED message
         let (priv_key, _) = derive_private_public_keys(&generate_key_pair());
         let req = Request::mock(fixture.client_id, 1);
-        let req = Signed::with_signer(req, &priv_key).unwrap();
+        let req = priv_key.signed(req).unwrap();
         let forwarded = Forwarded(vec![req]);
         let addr = fixture.replica_infos.addr_by_id(1).unwrap();
         replica_to_replica.send(serialize_message(forwarded, addr)).await.unwrap();
@@ -558,8 +557,7 @@ mod tests {
         for (i, addr) in
             fixture.replica_infos.addresses().iter().take(SYNCHRONIZATION_QUORUM).enumerate()
         {
-            let signed_log =
-                Signed::with_signer(DecisionLog::new(), &fixture.replica_signers[i]).unwrap();
+            let signed_log = fixture.replica_signers[i].signed(DecisionLog::new()).unwrap();
             let stopdata = Synchronization::<MockProof>::StopData(next_regency, signed_log);
             replica_to_replica.send(serialize_message(stopdata, *addr)).await.unwrap();
         }
@@ -567,19 +565,17 @@ mod tests {
         let my_addr = fixture.replica_infos.addr_by_id(MY_ID).unwrap();
         // Wrong leader
         let leader = fixture.replica_infos.addr_by_id(0).unwrap();
-        let signed_log =
-            Signed::with_signer(DecisionLog::new(), &fixture.replica_signers[0]).unwrap();
+        let signed_log = fixture.replica_signers[0].signed(DecisionLog::new()).unwrap();
         send_sync(next_regency, leader, signed_log).await;
         // Wrong regency number
         let wrong_reg = 0;
-        let signed_log =
-            Signed::with_signer(DecisionLog::new(), &fixture.replica_signers[MY_ID]).unwrap();
+        let signed_log = fixture.replica_signers[MY_ID].signed(DecisionLog::new()).unwrap();
         send_sync(wrong_reg, my_addr, signed_log.clone()).await;
         // Malformed log with a missing sequence number
         let mut log = DecisionLog::new();
         log.insert((Decision::new(vec![], 1), MockProof::Valid));
         log.insert((Decision::new(vec![], 3), MockProof::Valid));
-        let signed_log = Signed::with_signer(log, &fixture.replica_signers[MY_ID]).unwrap();
+        let signed_log = fixture.replica_signers[MY_ID].signed(log).unwrap();
         send_sync(next_regency, my_addr, signed_log).await;
 
         tokio::task::yield_now().await;
@@ -610,7 +606,7 @@ mod tests {
                 let (wrong_priv_key, _) = derive_private_public_keys(&generate_key_pair());
                 let key =
                     if invalid_signatures { &wrong_priv_key } else { &fixture.replica_signers[i] };
-                let signed_log = Signed::with_signer(log.clone(), key).unwrap();
+                let signed_log = key.signed(log.clone()).unwrap();
                 let stopdata = Synchronization::<MockProof>::StopData(next_regency, signed_log);
                 replica_to_replica.send(serialize_message(stopdata, *addr)).await.unwrap();
             }
@@ -664,8 +660,7 @@ mod tests {
         for (i, addr) in
             fixture.replica_infos.addresses().iter().take(SYNCHRONIZATION_QUORUM).enumerate()
         {
-            let signed_log =
-                Signed::with_signer(DecisionLog::new(), &fixture.replica_signers[i]).unwrap();
+            let signed_log = fixture.replica_signers[i].signed(DecisionLog::new()).unwrap();
             let stopdata = Synchronization::<MockProof>::StopData(wrong_regency, signed_log);
             replica_to_replica.send(serialize_message(stopdata, *addr)).await.unwrap();
         }
@@ -695,8 +690,7 @@ mod tests {
 
         send_stops_to_reach_quorum(&fixture, &replica_to_replica, next_regency).await;
         // Send StopData to the wrong leader
-        let signed_log =
-            Signed::with_signer(DecisionLog::new(), &fixture.replica_signers[0]).unwrap();
+        let signed_log = fixture.replica_signers[0].signed(DecisionLog::new()).unwrap();
         let stopdata = Synchronization::<MockProof>::StopData(next_regency, signed_log);
         replica_to_replica.send(serialize_message(stopdata, my_addr)).await.unwrap();
         tokio::task::yield_now().await;
@@ -775,7 +769,7 @@ mod tests {
         let (client_to_replica, task) = run_replica(replica);
 
         let request = Request::mock(fixture.client_id, 1);
-        let request = Signed::with_signer(request, &fixture.client_signer).unwrap();
+        let request = fixture.client_signer.signed(request).unwrap();
         client_to_replica.send(serialize_message(request, fixture.client_addr)).await.unwrap();
         assert_task_does_not_panic(task, DEFAULT_ASSERT_WAIT).await;
     }
@@ -812,7 +806,7 @@ mod tests {
         let (client_to_replica, task) = run_replica(replica);
 
         let request = Request::mock(client_id, 1);
-        let request = Signed::with_signer(request, &fixture.client_signer).unwrap();
+        let request = fixture.client_signer.signed(request).unwrap();
         client_to_replica.send(serialize_message(request, fixture.client_addr)).await.unwrap();
         assert_task_does_not_panic(task, ASSERT_WAIT).await;
     }
@@ -837,7 +831,7 @@ mod tests {
         let (replica_to_replica, task) = run_replica(replica);
 
         let req = Request::mock(client_id, 1);
-        let req = Signed::with_signer(req, &fixture.client_signer).unwrap();
+        let req = fixture.client_signer.signed(req).unwrap();
         let forwarded = Forwarded(vec![req]);
         let source = fixture.replica_infos.addr_by_id(1).unwrap();
         replica_to_replica.send(serialize_message(forwarded, source)).await.unwrap();
@@ -862,7 +856,7 @@ mod tests {
         let (client_to_replica, task) = run_replica(replica);
 
         let request = Request::mock(fixture.client_id, 1);
-        let request = Signed::with_signer(request, &fixture.client_signer).unwrap();
+        let request = fixture.client_signer.signed(request).unwrap();
         client_to_replica.send(serialize_message(request, fixture.client_addr)).await.unwrap();
         assert_task_does_not_panic(task, assert_wait).await;
     }
@@ -887,7 +881,7 @@ mod tests {
         let (client_to_replica, task) = run_replica(replica);
 
         let request = Request::mock(fixture.client_id, 1);
-        let request = Signed::with_signer(request, &fixture.client_signer).unwrap();
+        let request = fixture.client_signer.signed(request).unwrap();
         client_to_replica.send(serialize_message(request, fixture.client_addr)).await.unwrap();
         assert_task_does_not_panic(task, DEFAULT_ASSERT_WAIT).await;
     }
@@ -913,7 +907,7 @@ mod tests {
         let (client_to_replica, task) = run_replica(replica);
 
         let request = Request::mock(client_id, 1);
-        let request = Signed::with_signer(request, &fixture.client_signer).unwrap();
+        let request = fixture.client_signer.signed(request).unwrap();
         client_to_replica.send(serialize_message(request, fixture.client_addr)).await.unwrap();
         assert_task_does_not_panic(task, ASSERT_WAIT).await;
     }
@@ -938,12 +932,12 @@ mod tests {
         let (client_to_replica, task) = run_replica(replica);
 
         // Expecting the first request to be accepted regardless of its seq number
-        let first_req = Signed::with_signer(first_req, &fixture.client_signer).unwrap();
+        let first_req = fixture.client_signer.signed(first_req).unwrap();
         client_to_replica.send(serialize_message(first_req, fixture.client_addr)).await.unwrap();
 
         let wrong_seq = 10;
         let second_req = Request::mock(fixture.client_id, wrong_seq);
-        let second_req = Signed::with_signer(second_req, &fixture.client_signer).unwrap();
+        let second_req = fixture.client_signer.signed(second_req).unwrap();
         client_to_replica.send(serialize_message(second_req, fixture.client_addr)).await.unwrap();
         assert_task_does_not_panic(task, DEFAULT_ASSERT_WAIT).await;
     }

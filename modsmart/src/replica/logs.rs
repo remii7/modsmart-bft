@@ -71,7 +71,7 @@ impl RequestLog {
         if !trusted_clients.is_trusted(client_pub_key) {
             return Err(format!("Unknown client: {client_pub_key}").into());
         }
-        if let Err(e) = client_pub_key.verify(request.data(), request.signature()) {
+        if let Err(e) = client_pub_key.verify(request) {
             return Err(format!("Invalid proof for request {}: {e}", request.data()).into());
         }
         if !request.data().validate_id() {

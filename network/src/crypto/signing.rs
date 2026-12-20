@@ -31,19 +31,6 @@ pub trait Signable {
     fn digest(&self) -> Digest;
 }
 
-impl<T: Signable> Signed<T> {
-    /// Generates a `Signature` for the given data using the given signer, then wraps both data and
-    /// signature in a `Signed<T>` value.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a cryptographic signature could not be generated.
-    pub fn with_signer(data: T, signer: &PrivateKey) -> Result<Self, Box<dyn Error + Send + Sync>> {
-        let signature = signer.sign(&data)?;
-        Ok(Self::new(data, signature))
-    }
-}
-
 impl<T> Signed<T> {
     /// Creates a `Signed<T>` value containing the given data and signature.
     pub fn new(data: T, signature: Signature) -> Self {
@@ -51,11 +38,13 @@ impl<T> Signed<T> {
     }
 
     /// Returns a reference to the data wrapped by this `Signed<T>`.
+    #[inline]
     pub fn data(&self) -> &T {
         &self.data
     }
 
     /// Returns a reference to the signature of this `Signed<T>`.
+    #[inline]
     pub fn signature(&self) -> &Signature {
         &self.signature
     }
@@ -71,22 +60,22 @@ impl PublicKey {
     /// Length in bytes of a public key.
     pub const LENGTH: usize = ed25519_dalek::PUBLIC_KEY_LENGTH;
 
-    /// Verifies the validity of the given signature with respect to the given `Signable` value.
+    /// Validates the signature of the given [`Signed`] against this public key.
     ///
     /// # Errors
     ///
-    /// Returns an error if signature verification against this verifier fails.
+    /// Returns an error if signature verification against this public key fails.
     pub fn verify(
-        &self, signable: &impl Signable, signature: &Signature,
+        &self, signed: &Signed<impl Signable>,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        self.verify_bytes(signable.digest().as_bytes(), signature)
+        self.verify_bytes(signed.data().digest().as_bytes(), &signed.signature)
     }
 
     /// Verifies the validity of the given signature with respect to the given sequence of bytes.
     ///
     /// # Errors
     ///
-    /// Returns an error if signature verification against this verifier fails.
+    /// Returns an error if signature verification against this public key fails.
     pub fn verify_bytes(
         &self, bytes: &[u8], signature: &Signature,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
@@ -113,21 +102,23 @@ impl PublicKey {
 
     /// Returns this `PublicKey` as a byte slice.
     #[must_use]
+    #[inline]
     pub fn as_bytes(&self) -> &[u8; Self::LENGTH] {
         self.0.as_bytes()
     }
 }
 
 impl PrivateKey {
-    /// Produces a cryptographic signature for a `Signable` value.
+    /// Produces a signature for the given `Signable` and wraps both of them in a [`Signed`] value.
     ///
     /// # Errors
     ///
     /// Returns an error if a cryptographic signature could not be generated.
-    pub fn sign(
-        &self, signable: &impl Signable,
-    ) -> Result<Signature, Box<dyn Error + Send + Sync>> {
-        self.sign_bytes(signable.digest().as_bytes())
+    pub fn signed<T: Signable>(
+        &self, signable: T,
+    ) -> Result<Signed<T>, Box<dyn Error + Send + Sync>> {
+        let signature = self.sign_bytes(signable.digest().as_bytes())?;
+        Ok(Signed::new(signable, signature))
     }
 
     /// Produces a cryptographic signature for a sequence of bytes.
@@ -159,6 +150,7 @@ impl PrivateKey {
 
     /// Returns the public key corresponding to this private key.
     #[must_use]
+    #[inline]
     pub fn public_key(&self) -> PublicKey {
         PublicKey(self.0.verifying_key())
     }
@@ -176,6 +168,7 @@ impl Signature {
 
     /// Converts this `Signature` to a byte array.
     #[must_use]
+    #[inline]
     pub fn to_bytes(&self) -> [u8; Self::LENGTH] {
         self.0.to_bytes()
     }
@@ -202,8 +195,8 @@ impl PartialOrd for PublicKey {
 impl<T: Signable> Signable for Signed<T> {
     fn digest(&self) -> Digest {
         Digest::maker()
-            .chain_update(self.data().digest().as_bytes())
-            .chain_update(&self.signature().to_bytes())
+            .chain_update(self.data.digest().as_bytes())
+            .chain_update(&self.signature.to_bytes())
             .finalize()
     }
 }
