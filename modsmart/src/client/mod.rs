@@ -2,7 +2,7 @@ pub mod config;
 
 mod aggregator;
 
-use std::{error::Error, pin::Pin, sync::Arc, task::Poll, time::Duration};
+use std::{error::Error, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use network::{
@@ -10,7 +10,10 @@ use network::{
     peer::{PeerReceiver, PeerSender},
 };
 use serialization::{deserialize, serialize};
-use tokio::time::error::Elapsed;
+use tokio::{
+    sync::oneshot::{self},
+    task::JoinHandle,
+};
 
 use crate::{
     client::{aggregator::Aggregator, config::ClientConfig},
@@ -19,14 +22,13 @@ use crate::{
     state::{Command, CommandResult},
 };
 
-type RawPendingResult = Result<CommandResult, tokio::sync::oneshot::error::RecvError>;
-
-/// Future that will contain either the result of the invoked command or an error if the request
-/// times out.
-pub struct PendingRequest {
+/// Helper type for a future that will either contain the result of the invoked command or panic
+/// if the request times out.
+struct PendingRequest {
     seq: Sequence,
     aggregator: Arc<Aggregator>,
-    future: Pin<Box<dyn Future<Output = Result<RawPendingResult, Elapsed>> + Send>>,
+    timeout: Duration,
+    rx: oneshot::Receiver<CommandResult>,
 }
 
 /// Models a client as described in the Mod-SMaRt paper. Can be used to send a command to all known
@@ -62,24 +64,26 @@ impl<A: Authenticator, S: PeerSender> Client<A, S> {
         Client { id, next_sequence: 1, sender, config, aggregator }
     }
 
-    /// Sends the given serialized command to all trusted replicas. Returns a future that will
-    /// contain either the result of the invoked command if this client receives `f + 1` identical
-    /// replies (where `f = (n - 1) / 3`) or an error if the request times out.
+    /// Sends the given serialized command to all trusted replicas. Returns a [`JoinHandle`] that
+    /// will either contain the result of the invoked command if this client receives `f + 1`
+    /// identical replies (where `f = (n - 1) / 3`) or panic if the request times out.
     ///
     /// # Errors
     ///
     /// Will return an error if the request cannot be signed or serialized.
-    pub fn invoke(&mut self, cmd: Command) -> Result<PendingRequest, Box<dyn Error + Send + Sync>> {
+    pub fn invoke(
+        &mut self, cmd: Command,
+    ) -> Result<JoinHandle<CommandResult>, Box<dyn Error + Send + Sync>> {
         let request = Request::new(self.id, self.next_sequence, cmd);
         let request = serialize(&self.config.auth.private_key().signed(request)?)?;
         let replicas = self.config.auth.replicas();
-        let future =
-            PendingRequest::new(self.next_sequence, self.aggregator.clone(), self.config.timeout);
+        let rx = self.aggregator.track(self.next_sequence);
+        let future = PendingRequest::new(rx, self);
 
         log::debug!("Broadcasting to {} replicas (seq {})", replicas.len(), self.next_sequence);
         self.sender.broadcast(replicas.addresses(), Bytes::from(request));
         self.next_sequence += 1;
-        Ok(future)
+        Ok(tokio::spawn(future.start()))
     }
 
     /// Listens for replies from the set of trusted replicas and lets [`Aggregator`] process and
@@ -100,25 +104,18 @@ fn reply_threshold(n: usize) -> usize {
 }
 
 impl PendingRequest {
-    fn new(seq: Sequence, aggregator: Arc<Aggregator>, timeout: Duration) -> Self {
-        let rx = aggregator.track(seq);
-        let future = Box::pin(async move { tokio::time::timeout(timeout, rx).await });
-        Self { seq, aggregator, future }
+    fn new(
+        rx: oneshot::Receiver<CommandResult>, client: &Client<impl Authenticator, impl PeerSender>,
+    ) -> Self {
+        let aggregator = client.aggregator.clone();
+        Self { seq: client.next_sequence, aggregator, timeout: client.config.timeout, rx }
     }
-}
 
-impl Future for PendingRequest {
-    type Output = Result<CommandResult, Box<dyn Error + Send + Sync>>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
-        match self.future.as_mut().poll(cx) {
-            Poll::Ready(Err(e)) => {
-                // Timed out
-                self.aggregator.cancel(self.seq);
-                Poll::Ready(Err(e.into()))
-            }
-            Poll::Ready(Ok(res)) => Poll::Ready(res.map_err(Box::from)),
-            Poll::Pending => Poll::Pending,
+    async fn start(mut self) -> CommandResult {
+        match tokio::time::timeout(self.timeout, &mut self.rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(e)) => panic!("{e}"),
+            Err(e) => panic!("Not enough replies for seq {} ({e})", self.seq),
         }
     }
 }

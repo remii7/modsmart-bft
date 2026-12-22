@@ -104,7 +104,7 @@ impl AggregatorActor {
             return;
         }
 
-        log::info!("New reply from r{replica_id} (seq {sequence})");
+        log::debug!("New reply from r{replica_id} (seq {sequence})");
 
         let result = reply.into_result();
         let replies = self.replies.get_mut(&sequence).unwrap();
