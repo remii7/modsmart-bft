@@ -85,7 +85,7 @@ impl Fixture {
         let peer_config = PeerConfig::builder()
             .bind_addr(addr)
             .authenticator(auth.clone())
-            .channel_size(DEFAULT_PEER_CHANNEL_SIZE)
+            .recv_channel_size(DEFAULT_PEER_CHANNEL_SIZE)
             .build()
             .unwrap();
         let peer = TcpPeer::new(&peer_config).unwrap();
@@ -115,7 +115,7 @@ impl Fixture {
         let peer_config = PeerConfig::builder()
             .bind_addr(addr)
             .authenticator(auth.clone())
-            .channel_size(DEFAULT_PEER_CHANNEL_SIZE)
+            .recv_channel_size(DEFAULT_PEER_CHANNEL_SIZE)
             .build()
             .unwrap();
         let peer = TcpPeer::new(&peer_config).unwrap();

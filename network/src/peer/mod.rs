@@ -57,6 +57,7 @@ impl Message {
 pub enum PeerError {
     UnknownPeer(SocketAddr),
     ConnectionFailed(SocketAddr),
+    Undelivered(SocketAddr),
 }
 
 impl Error for PeerError {}
@@ -65,6 +66,7 @@ impl fmt::Display for PeerError {
         match self {
             PeerError::UnknownPeer(addr) => write!(f, "Unknown address: {addr}"),
             PeerError::ConnectionFailed(addr) => write!(f, "Failed to connect to {addr}"),
+            PeerError::Undelivered(addr) => write!(f, "Failed to deliver message to {addr}"),
         }
     }
 }

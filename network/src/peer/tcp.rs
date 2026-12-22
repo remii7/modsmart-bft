@@ -13,10 +13,7 @@ use bytes::{Bytes, BytesMut};
 use futures::{SinkExt, StreamExt};
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{
-        mpsc::{self},
-        oneshot,
-    },
+    sync::mpsc::{self},
 };
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
@@ -66,7 +63,7 @@ impl From<TcpStream> for Connection {
 /// TCP sockets.
 #[derive(Clone)]
 pub struct TcpSender {
-    tx_sender: mpsc::Sender<SenderProtocol>,
+    tx_sender: mpsc::UnboundedSender<SenderProtocol>,
 }
 
 /// [`PeerReceiver`] implementation that routes incoming messages through an mpsc channel.
@@ -94,8 +91,8 @@ impl TcpPeer {
     ///
     /// This function will return an error if the socket configuration fails.
     pub fn new<A: Authenticator>(config: &PeerConfig<A>) -> Result<Self, DynError> {
-        let (tx_handle, rx_handle) = mpsc::channel(config.channel_size);
-        let (tx_sender, rx_sender) = mpsc::channel(config.channel_size);
+        let (tx_handle, rx_handle) = mpsc::channel(config.recv_channel_size);
+        let (tx_sender, rx_sender) = mpsc::unbounded_channel();
 
         // From the TcpListener::from_std example.
         let std_listener = std::net::TcpListener::bind(config.bind_addr)?;
@@ -148,18 +145,19 @@ impl PeerReceiver for TcpReceiver {
 
 impl PeerSender for TcpSender {
     fn send(&self, address: SocketAddr, data: Bytes) -> SendResultHandle {
-        let (tx_send_result, rx_send_result) = oneshot::channel();
-        let send_command_result: Result<(), DynError> = {
-            // TODO Make this channel unbounded?
-            self.tx_sender
-                .try_send(SenderProtocol::Send { address, data, tx_result: tx_send_result })
-                .inspect_err(|e| log::error!("{e}"))
-                .map_err(DynError::from)
-        };
+        let (tx_send_result, mut rx_send_result) = mpsc::unbounded_channel();
+        let send_command_result = self
+            .tx_sender
+            .send(SenderProtocol::Send { address, data, tx_result: tx_send_result })
+            .inspect_err(|e| log::error!("{e}"))
+            .map_err(DynError::from);
 
         tokio::spawn(async move {
             send_command_result?;
-            rx_send_result.await?
+            match rx_send_result.recv().await {
+                Some(res) => res,
+                None => Err("Channel closed (bug?)".into()),
+            }
         })
     }
 
@@ -173,7 +171,11 @@ impl PeerSender for TcpSender {
 }
 
 enum SenderProtocol {
-    Send { address: SocketAddr, data: Bytes, tx_result: oneshot::Sender<Result<(), DynError>> },
+    Send {
+        address: SocketAddr,
+        data: Bytes,
+        tx_result: mpsc::UnboundedSender<Result<(), DynError>>,
+    },
 }
 
 struct SenderActor {}
@@ -184,20 +186,19 @@ impl SenderActor {
     }
 
     async fn run<A: Authenticator>(
-        &mut self, mut rx_handle: mpsc::Receiver<SenderProtocol>, cfg: PeerConfig<A>,
+        &mut self, mut rx_handle: mpsc::UnboundedReceiver<SenderProtocol>, cfg: PeerConfig<A>,
     ) {
-        let (auth, timeout) = (cfg.auth, cfg.connection_timeout);
         let mut connections = HashMap::new();
         while let Some(msg) = rx_handle.recv().await {
             match msg {
                 SenderProtocol::Send { address, data, tx_result } => {
-                    if !auth.is_trusted(address) {
+                    if !cfg.auth.is_trusted(address) {
                         let _ = tx_result.send(Err(PeerError::UnknownPeer(address).into()));
                         continue;
                     }
                     let tx_conn = connections.entry(address).or_insert_with(|| {
                         let (tx, rx) = mpsc::unbounded_channel();
-                        tokio::spawn(on_outbound_connection(rx, auth.clone(), timeout));
+                        tokio::spawn(on_outbound_connection(rx, cfg.clone()));
                         tx
                     });
                     let _ = tx_conn.send(SenderProtocol::Send { address, data, tx_result });
@@ -208,29 +209,60 @@ impl SenderActor {
 }
 
 async fn on_outbound_connection<A: Authenticator>(
-    mut rx: mpsc::UnboundedReceiver<SenderProtocol>, auth: Arc<A>, timeout: Duration,
+    mut rx: mpsc::UnboundedReceiver<SenderProtocol>, cfg: PeerConfig<A>,
 ) {
     let mut conn: Option<Connection> = None;
-    while let Some(msg) = rx.recv().await {
-        match msg {
-            SenderProtocol::Send { address, data, tx_result } => {
-                let data = match auth.sign_message(data) {
+    let mut unsent = Vec::<SenderProtocol>::with_capacity(cfg.send_channel_size_per_peer);
+    let mut try_send = async |unsent: &[SenderProtocol]| -> usize {
+        let mut sent_count = 0;
+
+        for msg in unsent {
+            let SenderProtocol::Send { address, data, tx_result } = msg;
+
+            if conn.is_none() {
+                conn = Connection::try_establish(*address, cfg.connection_timeout).await.ok();
+            }
+            let send_result = match &mut conn {
+                None => Err(PeerError::ConnectionFailed(*address).into()),
+                Some(c) => {
+                    c.send(data.clone()).await.map_err(|_| PeerError::Undelivered(*address).into())
+                }
+            };
+
+            let is_ok = send_result.is_ok();
+            let _ = tx_result.send(send_result);
+            if is_ok {
+                sent_count += 1;
+            } else {
+                conn = None;
+                break;
+            }
+        }
+        sent_count
+    };
+
+    loop {
+        let sent_count = tokio::select! {
+            Some(msg) = rx.recv() => {
+                let SenderProtocol::Send { address, data, tx_result } = msg;
+                let data = match cfg.auth.sign_message(data) {
                     Ok(d) => d,
                     Err(e) => {
                         let _ = tx_result.send(Err(e.into()));
-                        continue;
+                        break;
                     }
                 };
-                if conn.is_none() {
-                    conn = Connection::try_establish(address, timeout).await.ok();
+                if unsent.len() < cfg.send_channel_size_per_peer {
+                    unsent.push(SenderProtocol::Send { address, data, tx_result });
+                } else {
+                    log::warn!("Send buffer to {address} is full: new messages will be dropped.");
                 }
-                let send_result = match &mut conn {
-                    None => Err(PeerError::ConnectionFailed(address).into()),
-                    Some(c) => c.send(data).await.inspect_err(|_| conn = None),
-                };
-                let _ = tx_result.send(send_result);
-            }
-        }
+                try_send(&unsent).await
+            },
+            () = tokio::time::sleep(cfg.retry_interval) => try_send(&unsent).await,
+        };
+
+        unsent.drain(..sent_count);
     }
 }
 
@@ -288,21 +320,17 @@ async fn on_inbound_connection<A: Authenticator>(
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        net::{IpAddr, Ipv4Addr, SocketAddr},
-        time::Duration,
-    };
+    use std::{net::SocketAddr, sync::Arc, time::Duration};
 
     use tokio::time::timeout;
     use tokio_util::bytes::Bytes;
 
     use crate::{
         crypto::auth::MockAuthenticator,
-        peer::{PeerReceiver, PeerSender, tcp::tests::helpers::*},
+        peer::{PeerReceiver, PeerSender, config::PeerConfig, tcp::tests::helpers::*},
     };
 
     const TEST_STRING: &str = "test";
-    const MOCK_SOURCE: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4000);
 
     #[tokio::test]
     async fn constructor_fails_if_socket_cannot_be_bound_to_given_address() {
@@ -314,12 +342,7 @@ mod tests {
     #[tokio::test]
     async fn send_fails_if_peer_is_trusted_but_unavailable() {
         let ips = ips(&["127.0.0.1:5000", "127.0.0.1:5001"]);
-        let mut auth = MockAuthenticator::new();
-        auth.expect_is_trusted().return_const(true);
-        auth.expect_sign_message().returning(Ok);
-        auth.expect_verify_message().never();
-
-        let peer1 = make_peer(ips[0], auth).unwrap();
+        let peer1 = make_peer(ips[0], mock_auth(TrustsPeers::Yes)).unwrap();
         let res = peer1.send(ips[1], Bytes::from(TEST_STRING));
         assert!(res.await.unwrap().is_err());
     }
@@ -327,19 +350,8 @@ mod tests {
     #[tokio::test]
     async fn send_fails_if_peer_is_live_but_untrusted() {
         let ips = ips(&["127.0.0.1:5000", "127.0.0.1:5001"]);
-
-        let mut auths: Vec<_> = (0..ips.len())
-            .map(|_| {
-                let mut auth = MockAuthenticator::new();
-                auth.expect_is_trusted().return_const(false);
-                auth.expect_sign_message().never();
-                auth.expect_verify_message().never();
-                auth
-            })
-            .collect();
-
-        let peer1 = make_peer(ips[0], auths.swap_remove(0)).unwrap();
-        let _ = make_peer(ips[1], auths.swap_remove(0)).unwrap();
+        let peer1 = make_peer(ips[0], mock_auth(TrustsPeers::No)).unwrap();
+        let _peer2 = make_peer(ips[1], mock_auth(TrustsPeers::No)).unwrap();
 
         let res = peer1.send(ips[1], Bytes::from(TEST_STRING));
         assert!(res.await.unwrap().is_err());
@@ -348,19 +360,8 @@ mod tests {
     #[tokio::test]
     async fn send_succeeds_if_peer_is_live_and_trusted() {
         let ips = ips(&["127.0.0.1:5000", "127.0.0.1:5001"]);
-
-        let mut auths: Vec<_> = (0..ips.len())
-            .map(|_| {
-                let mut auth = MockAuthenticator::new();
-                auth.expect_is_trusted().return_const(true);
-                auth.expect_sign_message().returning(Ok);
-                auth.expect_verify_message().returning(|msg| Ok((msg, MOCK_SOURCE)));
-                auth
-            })
-            .collect();
-
-        let peer1 = make_peer(ips[0], auths.swap_remove(0)).unwrap();
-        let mut peer2 = make_peer(ips[1], auths.swap_remove(0)).unwrap();
+        let peer1 = make_peer(ips[0], mock_auth(TrustsPeers::Yes)).unwrap();
+        let mut peer2 = make_peer(ips[1], mock_auth(TrustsPeers::Yes)).unwrap();
 
         tokio::task::yield_now().await;
         peer1.send(ips[1], Bytes::from(TEST_STRING));
@@ -372,15 +373,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn send_succeeds_after_retrying_if_peer_eventually_connects() {
+        let ips = ips(&["127.0.0.1:5000", "127.0.0.1:5001"]);
+        let configs: Vec<_> = ips
+            .iter()
+            .map(|addr| {
+                PeerConfig::builder()
+                    .authenticator(Arc::new(mock_auth(TrustsPeers::Yes)))
+                    .bind_addr(*addr)
+                    .retry_interval(Duration::from_millis(10))
+                    .send_channel_size_per_peer(1)
+                    .build()
+                    .unwrap()
+            })
+            .collect();
+
+        let peer1 = make_peer_with_config(&configs[0]).unwrap();
+        peer1.send(ips[1], Bytes::from(TEST_STRING));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let mut peer2 = make_peer_with_config(&configs[1]).unwrap();
+        let res = match timeout(Duration::from_millis(100), peer2.recv()).await {
+            Ok(r) => String::from_utf8(r.unwrap().data.to_vec()).unwrap(),
+            Err(e) => panic!("{e}"),
+        };
+        assert_eq!(res, TEST_STRING);
+        assert!(
+            timeout(Duration::from_millis(100), peer2.recv()).await.is_err(),
+            "Should not have received the same message again"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_buffer_drops_new_messages_if_full() {
+        let ips = ips(&["127.0.0.1:5000", "127.0.0.1:5001"]);
+        let configs: Vec<_> = ips
+            .iter()
+            .map(|addr| {
+                PeerConfig::builder()
+                    .authenticator(Arc::new(mock_auth(TrustsPeers::Yes)))
+                    .bind_addr(*addr)
+                    .retry_interval(Duration::from_millis(10))
+                    .send_channel_size_per_peer(1)
+                    .build()
+                    .unwrap()
+            })
+            .collect();
+
+        let peer1 = make_peer_with_config(&configs[0]).unwrap();
+        peer1.send(ips[1], Bytes::from(TEST_STRING));
+        peer1.send(ips[1], Bytes::from(TEST_STRING));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let mut peer2 = make_peer_with_config(&configs[1]).unwrap();
+        let res = match timeout(Duration::from_millis(100), peer2.recv()).await {
+            Ok(r) => String::from_utf8(r.unwrap().data.to_vec()).unwrap(),
+            Err(e) => panic!("{e}"),
+        };
+        assert_eq!(res, TEST_STRING);
+        assert!(
+            timeout(Duration::from_millis(100), peer2.recv()).await.is_err(),
+            "Should not have received a second message"
+        );
+    }
+
+    #[tokio::test]
     async fn broadcast_fails_if_peers_are_trusted_but_unavailable() {
         let my_ip = "127.0.0.1:5000";
         let others = ips(&["127.0.0.1:5001", "127.0.0.1:6000"]);
-        let mut auth = MockAuthenticator::new();
-        auth.expect_is_trusted().return_const(true);
-        auth.expect_sign_message().returning(Ok);
-        auth.expect_verify_message().never();
-
-        let peer1 = make_peer(my_ip.parse().unwrap(), auth).unwrap();
+        let peer1 = make_peer(my_ip.parse().unwrap(), mock_auth(TrustsPeers::Yes)).unwrap();
         let results = peer1.broadcast(&others, Bytes::from(TEST_STRING));
         for r in results {
             assert!(r.await.unwrap().is_err());
@@ -390,18 +451,8 @@ mod tests {
     #[tokio::test]
     async fn broadcast_fails_if_peers_are_live_but_untrusted() {
         let ips = ips(&["127.0.0.1:5000", "127.0.0.1:5001"]);
-        let mut auths: Vec<_> = (0..ips.len())
-            .map(|_| {
-                let mut auth = MockAuthenticator::new();
-                auth.expect_is_trusted().return_const(false);
-                auth.expect_sign_message().never();
-                auth.expect_verify_message().never();
-                auth
-            })
-            .collect();
-
-        let peer1 = make_peer(ips[0], auths.swap_remove(0)).unwrap();
-        let _ = make_peer(ips[1], auths.swap_remove(0)).unwrap();
+        let peer1 = make_peer(ips[0], mock_auth(TrustsPeers::No)).unwrap();
+        let _peer2 = make_peer(ips[1], mock_auth(TrustsPeers::No)).unwrap();
 
         let results = peer1.broadcast(&ips, Bytes::from(TEST_STRING));
         for r in results {
@@ -412,19 +463,8 @@ mod tests {
     #[tokio::test]
     async fn broadcast_succeeds_if_peers_are_live_and_trusted() {
         let ips = ips(&["127.0.0.1:5000", "127.0.0.1:5001"]);
-
-        let mut auths: Vec<_> = (0..ips.len())
-            .map(|_| {
-                let mut auth = MockAuthenticator::new();
-                auth.expect_is_trusted().return_const(true);
-                auth.expect_sign_message().returning(Ok);
-                auth.expect_verify_message().returning(|msg| Ok((msg, MOCK_SOURCE)));
-                auth
-            })
-            .collect();
-
-        let peer1 = make_peer(ips[0], auths.swap_remove(0)).unwrap();
-        let peer2 = make_peer(ips[1], auths.swap_remove(0)).unwrap();
+        let peer1 = make_peer(ips[0], mock_auth(TrustsPeers::Yes)).unwrap();
+        let peer2 = make_peer(ips[1], mock_auth(TrustsPeers::Yes)).unwrap();
 
         tokio::task::yield_now().await;
         let results = peer1.broadcast(&ips, Bytes::from(TEST_STRING));
@@ -443,21 +483,19 @@ mod tests {
     #[tokio::test]
     async fn recv_waits_indefinitely_if_there_are_no_messages_to_receive() {
         let ip = "127.0.0.1:5000";
-        let mut auth = MockAuthenticator::new();
-        auth.expect_is_trusted().never();
-        auth.expect_sign_message().never();
-        auth.expect_verify_message().never();
-
-        let mut peer1 = make_peer(ip.parse().unwrap(), auth).unwrap();
+        let mut peer1 = make_peer(ip.parse().unwrap(), mock_auth(TrustsPeers::No)).unwrap();
         assert!(timeout(Duration::from_millis(250), peer1.recv()).await.is_err());
     }
 
     mod helpers {
-        use std::{net::SocketAddr, sync::Arc};
+        use std::{
+            net::{IpAddr, Ipv4Addr, SocketAddr},
+            sync::Arc,
+        };
 
         use crate::{
             common::DynError,
-            crypto::auth::Authenticator,
+            crypto::auth::{Authenticator, MockAuthenticator},
             peer::{PeerReceiver, PeerSender, config::PeerConfig, tcp::TcpPeer},
         };
 
@@ -465,11 +503,32 @@ mod tests {
             addrs.iter().map(|addr| addr.parse().unwrap()).collect()
         }
 
+        #[derive(Clone, Copy)]
+        pub(crate) enum TrustsPeers {
+            No,
+            Yes,
+        }
+
+        pub(crate) fn mock_auth(trust: TrustsPeers) -> MockAuthenticator {
+            const MOCK_SOURCE: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4000);
+            let mut auth = MockAuthenticator::new();
+            match trust {
+                TrustsPeers::No => {
+                    auth.expect_is_trusted().return_const(false);
+                }
+                TrustsPeers::Yes => {
+                    auth.expect_is_trusted().return_const(true);
+                    auth.expect_sign_message().returning(Ok);
+                    auth.expect_verify_message().returning(|msg| Ok((msg, MOCK_SOURCE)));
+                }
+            }
+            auth
+        }
+
         pub(crate) fn make_peer(
             addr: SocketAddr, auth: impl Authenticator,
         ) -> Result<impl PeerSender + PeerReceiver, DynError> {
-            let _ =
-                env_logger::builder().filter_level(log::LevelFilter::Info).is_test(true).try_init();
+            init_logger();
             TcpPeer::new(
                 &PeerConfig::builder()
                     .bind_addr(addr)
@@ -477,6 +536,18 @@ mod tests {
                     .build()
                     .unwrap(),
             )
+        }
+
+        pub(crate) fn make_peer_with_config(
+            config: &PeerConfig<impl Authenticator>,
+        ) -> Result<impl PeerSender + PeerReceiver, DynError> {
+            init_logger();
+            TcpPeer::new(config)
+        }
+
+        fn init_logger() {
+            let _ =
+                env_logger::builder().filter_level(log::LevelFilter::Info).is_test(true).try_init();
         }
     }
 }

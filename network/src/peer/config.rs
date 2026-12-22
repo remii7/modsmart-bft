@@ -6,8 +6,10 @@ use crate::crypto::auth::Authenticator;
 pub struct PeerConfig<A: Authenticator> {
     pub bind_addr: SocketAddr,
     pub auth: Arc<A>,
-    pub channel_size: usize,
+    pub send_channel_size_per_peer: usize,
+    pub recv_channel_size: usize,
     pub connection_timeout: Duration,
+    pub retry_interval: Duration,
 }
 
 /// Builder for [`PeerConfig`].
@@ -15,8 +17,10 @@ pub struct PeerConfig<A: Authenticator> {
 pub struct PeerConfigBuilder<A: Authenticator> {
     bind_addr: Option<SocketAddr>,
     auth: Option<Arc<A>>,
-    channel_size: usize,
+    send_channel_size_per_peer: usize,
+    recv_channel_size: usize,
     connection_timeout: Duration,
+    retry_interval: Duration,
 }
 
 #[derive(Debug)]
@@ -27,6 +31,12 @@ pub enum PeerConfigError {
 
 impl<A: Authenticator> PeerConfig<A> {
     /// Creates a new builder for constructing a `PeerConfig` value.
+    ///
+    /// Defaults:
+    /// - `send_channel_size_per_peer`: 50
+    /// - `recv_channel_size`: 100
+    /// - `connection_timeout`: 1s
+    /// - `retry_interval`: 100ms
     #[must_use]
     pub fn builder() -> PeerConfigBuilder<A> {
         PeerConfigBuilder::new()
@@ -36,14 +46,18 @@ impl<A: Authenticator> PeerConfig<A> {
 impl<A: Authenticator> PeerConfigBuilder<A> {
     #[must_use]
     pub fn new() -> Self {
-        const CHANNEL_SIZE: usize = 64;
+        const SEND_CHANNEL_SIZE: usize = 50;
+        const RECV_CHANNEL_SIZE: usize = 100;
         const CONNECTION_TIMEOUT: Duration = Duration::from_secs(1);
+        const RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
         Self {
             bind_addr: None,
             auth: None,
-            channel_size: CHANNEL_SIZE,
+            send_channel_size_per_peer: SEND_CHANNEL_SIZE,
+            recv_channel_size: RECV_CHANNEL_SIZE,
             connection_timeout: CONNECTION_TIMEOUT,
+            retry_interval: RETRY_INTERVAL,
         }
     }
 
@@ -61,17 +75,43 @@ impl<A: Authenticator> PeerConfigBuilder<A> {
         self
     }
 
-    /// Sets the network channel buffer size for backpressure. Defaults to 64.
+    /// Sets the receiver channel size for backpressure.
+    ///
+    /// # Panics
+    ///
+    /// Will panic if the given value is 0.
     #[must_use]
-    pub fn channel_size(mut self, size: usize) -> Self {
-        self.channel_size = size;
+    pub fn recv_channel_size(mut self, size: usize) -> Self {
+        assert!(size > 0);
+        self.recv_channel_size = size;
         self
     }
 
-    /// Sets how long the peer should wait before timing out when establishing a new connnection. Defaults to 1s.
+    /// Sets how long the peer should wait before timing out when establishing a new connnection.
     #[must_use]
     pub fn connection_timeout(mut self, timeout: Duration) -> Self {
         self.connection_timeout = timeout;
+        self
+    }
+
+    /// Sets how often the peer should retry sending undelivered messages.
+    #[must_use]
+    pub fn retry_interval(mut self, interval: Duration) -> Self {
+        self.retry_interval = interval;
+        self
+    }
+
+    /// Sets how big the buffer for sending messages should be for each known peer.
+    /// If the buffer for a peer is full, all new messages will be dropped until the
+    /// buffer is emptied.
+    ///
+    /// # Panics
+    ///
+    /// Will panic if the given value is 0.
+    #[must_use]
+    pub fn send_channel_size_per_peer(mut self, size: usize) -> Self {
+        assert!(size > 0);
+        self.send_channel_size_per_peer = size;
         self
     }
 
@@ -90,8 +130,10 @@ impl<A: Authenticator> PeerConfigBuilder<A> {
         Ok(PeerConfig {
             bind_addr,
             auth,
-            channel_size: self.channel_size,
+            recv_channel_size: self.recv_channel_size,
             connection_timeout: self.connection_timeout,
+            retry_interval: self.retry_interval,
+            send_channel_size_per_peer: self.send_channel_size_per_peer,
         })
     }
 }
@@ -111,8 +153,10 @@ impl<A: Authenticator> Clone for PeerConfig<A> {
         Self {
             bind_addr: self.bind_addr,
             auth: self.auth.clone(),
-            channel_size: self.channel_size,
+            recv_channel_size: self.recv_channel_size,
             connection_timeout: self.connection_timeout,
+            retry_interval: self.retry_interval,
+            send_channel_size_per_peer: self.send_channel_size_per_peer,
         }
     }
 }

@@ -71,8 +71,13 @@ impl<A: Authenticator> ReplicaConfigBuilder<A> {
     }
 
     /// Sets the buffer size for timed-out requests.
+    ///
+    /// # Panics
+    ///
+    /// Will panic if the given value is 0.
     #[must_use]
     pub fn timeout_buffer_size(mut self, size: usize) -> ReplicaConfigBuilder<A> {
+        assert!(size > 0);
         self.timeout_buffer_size = size;
         self
     }
