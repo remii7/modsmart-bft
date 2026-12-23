@@ -1,4 +1,5 @@
 use std::{
+    cmp::Ordering,
     collections::{BTreeMap, HashMap},
     error::Error,
 };
@@ -23,21 +24,65 @@ use crate::{
 /// Signed requests identified by their IDs.
 pub type RequestsById = HashMap<RequestId, Signed<Request>>;
 
+type SequenceByClient = HashMap<PublicKey, Sequence>;
+
+enum SeqValidationResult {
+    Valid,
+    ShouldBuffer(Sequence), // Expected
+}
+
+#[derive(Default)]
+struct RequestBuffer {
+    inner: HashMap<PublicKey, HashMap<Sequence, Signed<Request>>>,
+}
+
+impl RequestBuffer {
+    fn insert(&mut self, request: Signed<Request>) {
+        let (client, seq) = (*request.data().client(), request.data().sequence());
+        self.inner.entry(client).or_default().insert(seq, request);
+    }
+
+    fn remove(&mut self, client: &PublicKey, seq: Sequence) -> Option<Signed<Request>> {
+        if let Some(seqs) = self.inner.get_mut(client) { seqs.remove(&seq) } else { None }
+    }
+
+    fn retain_higher_than_last_seq(&mut self, last_seq: &SequenceByClient) {
+        for (client, seq) in last_seq {
+            if let Some(requests) = self.inner.get_mut(client) {
+                requests.retain(|s, _| s > seq);
+            }
+        }
+    }
+}
+
 /// Holds the `ToOrder` set of requests and keeps track of the last sequence number used by every
 /// client.
-#[derive(Default)]
 pub struct RequestLog {
     to_order: RequestsById,
-    last_sequence: HashMap<PublicKey, Sequence>,
+    last_sequence: SequenceByClient,
+    buffer: RequestBuffer,
+    max_seq_delta: Sequence,
 }
 
 /// Contains signed requests to be applied via [`RequestLog::apply_update`].
 pub struct BatchUpdate {
     delta: Vec<Signed<Request>>,
-    last_seq: HashMap<PublicKey, Sequence>,
+    last_seq: SequenceByClient,
 }
 
 impl RequestLog {
+    /// Creates a new `RequestLog` that will buffer requests with a seq
+    /// `<= lastSeq(c) + 1 + max_seq_delta`.
+    #[must_use]
+    pub fn new(max_seq_delta: Sequence) -> Self {
+        Self {
+            to_order: HashMap::new(),
+            last_sequence: HashMap::new(),
+            buffer: RequestBuffer::default(),
+            max_seq_delta,
+        }
+    }
+
     /// Returns an immutable reference to the `ToOrder` set.
     #[must_use]
     pub fn to_order(&self) -> &RequestsById {
@@ -91,19 +136,28 @@ impl RequestLog {
     }
 
     fn validate_sequence(
-        request: &Signed<Request>, last_seq: &HashMap<PublicKey, Sequence>,
-    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        &self, request: &Signed<Request>, last_seq: &SequenceByClient,
+    ) -> Result<SeqValidationResult, Box<dyn Error + Send + Sync>> {
         let client = request.data().client();
         let seq = request.data().sequence();
-        let last_client_seq = last_seq.get(client).copied().unwrap_or(0);
-        let expected = last_client_seq + 1;
-        if !(last_client_seq == 0 || seq == expected) {
-            return Err(format!(
-                "Invalid request from c{client}: expected seq {expected}, got {seq}",
+        let expected = Self::next_seq(client, last_seq);
+
+        match seq.cmp(&expected) {
+            Ordering::Less => Err(format!(
+                "Invalid request from client {client}: expected seq {expected}, got {seq}"
             )
-            .into());
+            .into()),
+            Ordering::Greater if seq > expected + self.max_seq_delta => {
+                Err(format!("Invalid request from client {client}: seq {seq} too high to buffer")
+                    .into())
+            }
+            Ordering::Equal => Ok(SeqValidationResult::Valid),
+            Ordering::Greater => Ok(SeqValidationResult::ShouldBuffer(expected)),
         }
-        Ok(())
+    }
+
+    fn next_seq(client: &PublicKey, last_seq: &SequenceByClient) -> Sequence {
+        last_seq.get(client).copied().unwrap_or(0) + 1
     }
 
     /// Returns `true` if a request with the given ID exists in the `ToOrder` set, `false`
@@ -114,25 +168,53 @@ impl RequestLog {
     }
 
     /// Checks whether the signature, sequence number, and command of the given request are valid.
-    /// If so, it adds the request to this log and updates the last sequence number used by the
-    /// client that sent it.
+    /// If its sequence number is the expected one for the client that sent it, the request will be
+    /// added to `ToOrder`, and `lastSeq` will be updated; then, previously-buffered requests may be
+    /// added as well, and the IDs of all added requests will be returned.
+    /// On the other hand, if the request has a higher sequence number than expected but
+    /// `<= lastSeq(c) + 1 + delta`, it will be buffered and an error will be returned.
     ///
     /// # Errors
     ///
-    /// Will return an error if the request is not valid.
+    /// Will return an error if the request is not valid or if it has been buffered.
     pub fn try_add(
         &mut self, request: Signed<Request>, trusted_clients: &Trusted, state: &dyn State,
-    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    ) -> Result<Vec<RequestId>, Box<dyn Error + Send + Sync>> {
         if self.is_already_validated(request.data().id()) {
             return Err(format!("Request {} already present", request.data()).into());
         }
+
         Self::validate_signature(&request, trusted_clients)?;
         Self::validate_command(&request, state)?;
-        Self::validate_sequence(&request, &self.last_sequence)?;
-        self.last_sequence.insert(*request.data().client(), request.data().sequence());
+        let (client, seq) = (*request.data().client(), request.data().sequence());
+        let id = match self.validate_sequence(&request, &self.last_sequence)? {
+            SeqValidationResult::ShouldBuffer(expected) => {
+                self.buffer.insert(request);
+                return Err(format!(
+                    "Buffered request from {client} with seq {seq} (expected {expected})"
+                )
+                .into());
+            }
+            SeqValidationResult::Valid => self.add(request),
+        };
+
+        let mut added = Vec::<RequestId>::new();
+        added.push(id);
+        while let Some(buffered) =
+            self.buffer.remove(&client, Self::next_seq(&client, &self.last_sequence))
+        {
+            added.push(self.add(buffered));
+        }
+
+        Ok(added)
+    }
+
+    fn add(&mut self, request: Signed<Request>) -> RequestId {
+        let (client, seq) = (*request.data().client(), request.data().sequence());
         let id = *request.data().id();
+        self.last_sequence.insert(client, seq);
         self.to_order.insert(id, request);
-        Ok(())
+        id
     }
 
     /// Checks whether the signatures, sequence numbers, and commands of all given requests from
@@ -157,7 +239,16 @@ impl RequestLog {
             }
             Self::validate_signature(request, trusted_clients)?;
             Self::validate_command(request, state)?;
-            Self::validate_sequence(request, &temp_last_sequence)?;
+            match self.validate_sequence(request, &temp_last_sequence)? {
+                SeqValidationResult::Valid => (),
+                SeqValidationResult::ShouldBuffer(expected) => {
+                    return Err(format!(
+                        "Unexpected seq gap in proposed batch (expected {expected}, got {})",
+                        request.data().sequence()
+                    )
+                    .into());
+                }
+            }
             delta.push(request.clone());
             temp_last_sequence.insert(*request.data().client(), request.data().sequence());
         }
@@ -194,6 +285,12 @@ impl RequestLog {
         if seq > self.last_sequence(client) {
             self.last_sequence.insert(*client, seq);
         }
+    }
+
+    /// Removes all buffered requests with a sequence number older than the last one seen for
+    /// the client that sent them.
+    pub(crate) fn discard_old_buffered_requests(&mut self) {
+        self.buffer.retain_higher_than_last_seq(&self.last_sequence);
     }
 }
 

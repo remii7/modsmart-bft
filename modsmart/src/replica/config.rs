@@ -2,7 +2,7 @@ use std::{error::Error, fmt::Display, sync::Arc, time::Duration};
 
 use network::crypto::auth::Authenticator;
 
-use crate::replica::fair::Fair;
+use crate::{common::Sequence, replica::fair::Fair};
 
 /// Contains replica configuration data.
 pub struct ReplicaConfig<A: Authenticator> {
@@ -10,6 +10,7 @@ pub struct ReplicaConfig<A: Authenticator> {
     pub request_timeout: Duration,
     pub timeout_buffer_size: usize,
     pub fairness_predicate: Box<dyn Fair>,
+    pub max_request_sequence_delta: Sequence,
 }
 
 /// Builder for [`ReplicaConfig`].
@@ -19,6 +20,7 @@ pub struct ReplicaConfigBuilder<A: Authenticator> {
     request_timeout: Duration,
     timeout_buffer_size: usize,
     fairness_predicate: Option<Box<dyn Fair>>,
+    max_request_sequence_delta: Sequence,
 }
 
 #[derive(Debug)]
@@ -34,6 +36,7 @@ impl<A: Authenticator> ReplicaConfig<A> {
     /// Default values:
     /// - `request_timeout` (500 ms)
     /// - `timeout_buffer_size` (256)
+    /// - `max_request_sequence_delta` (15)
     #[must_use]
     pub fn builder() -> ReplicaConfigBuilder<A> {
         ReplicaConfigBuilder::new()
@@ -46,12 +49,14 @@ impl<A: Authenticator> ReplicaConfigBuilder<A> {
     pub fn new() -> ReplicaConfigBuilder<A> {
         const REQUEST_TIMEOUT: Duration = Duration::from_millis(500);
         const TIMEOUT_BUFFER_SIZE: usize = 256;
+        const MAX_REQUEST_SEQUENCE_DELTA: Sequence = 15;
 
         Self {
             auth: None,
             request_timeout: REQUEST_TIMEOUT,
             timeout_buffer_size: TIMEOUT_BUFFER_SIZE,
             fairness_predicate: None,
+            max_request_sequence_delta: MAX_REQUEST_SEQUENCE_DELTA,
         }
     }
 
@@ -82,6 +87,13 @@ impl<A: Authenticator> ReplicaConfigBuilder<A> {
         self
     }
 
+    /// Requests with a seq number `> lastSeq(c) + 1 + delta` will not be buffered.
+    #[must_use]
+    pub fn max_request_sequence_delta(mut self, delta: Sequence) -> ReplicaConfigBuilder<A> {
+        self.max_request_sequence_delta = delta;
+        self
+    }
+
     /// Sets the [`Fair`] (fair(V)) implementation.
     #[must_use]
     pub fn fairness_predicate(mut self, predicate: Box<dyn Fair>) -> ReplicaConfigBuilder<A> {
@@ -106,6 +118,7 @@ impl<A: Authenticator> ReplicaConfigBuilder<A> {
             request_timeout: self.request_timeout,
             timeout_buffer_size: self.timeout_buffer_size,
             fairness_predicate: predicate,
+            max_request_sequence_delta: self.max_request_sequence_delta,
         })
     }
 }

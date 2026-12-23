@@ -520,6 +520,7 @@ mod tests {
 
     const DEFAULT_ID: NodeId = 0;
     const REPLICA_COUNT: usize = 4;
+    const MAX_SEQ_DELTA: Sequence = 0;
 
     #[test]
     fn buffer_all_early_messages_if_propose_has_not_been_called_yet() {
@@ -1000,7 +1001,7 @@ mod tests {
                 env_logger::builder().filter_level(log::LevelFilter::Info).is_test(true).try_init();
 
             let regency = Regency::<CommitProof>::new(id, n);
-            let request_log = RequestLog::default();
+            let request_log = RequestLog::new(MAX_SEQ_DELTA);
             let state = MockState::new();
 
             let replica_addrs: Vec<SocketAddr> =

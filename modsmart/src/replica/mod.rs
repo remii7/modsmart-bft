@@ -141,6 +141,7 @@ where
         );
         let regency = Regency::new(id, cfg.auth.replicas().len());
         let timer = TimerManager::new(cfg.timeout_buffer_size, cfg.request_timeout);
+        let requests = RequestLog::new(cfg.max_request_sequence_delta);
         let (sender, receiver) = peer;
         Self {
             consensus,
@@ -149,7 +150,7 @@ where
             sender,
             receiver,
             regency,
-            requests: RequestLog::default(),
+            requests,
             timer,
             decision_log: DecisionLog::new(),
             pending_decisions: DecisionLog::new(),
@@ -201,19 +202,21 @@ where
 
     /// Implementation of `RequestReceived` from algorithm 2, line 20.
     fn handle_request(&mut self, request: Signed<Request>) {
-        let request_id = *request.data().id();
-        let request_display = request.data().to_string();
-        if let Err(e) = self.requests.try_add(request, self.cfg.auth.clients(), &self.state) {
-            log::info!("{e}");
-            return;
-        }
-        log::debug!("Processing new request: {request_display}");
+        let added_ids = match self.requests.try_add(request, self.cfg.auth.clients(), &self.state) {
+            Ok(a) => a,
+            Err(e) => {
+                log::info!("{e}");
+                return;
+            }
+        };
         if self.regency.is_changing() {
             log::debug!("VP-Propose delayed due to ongoing regency change");
-        } else {
-            self.timer.start(Timer::first(request_id));
-            self.try_propose();
+            return;
         }
+        for request_id in added_ids {
+            self.timer.start(Timer::first(request_id));
+        }
+        self.try_propose();
     }
 
     /// Implementation of the event handler that may trigger VP-Propose from algorithm 2, line 3.
@@ -267,6 +270,7 @@ where
 
         self.consensus.finalize_instance_of(&decision);
         self.decision_log.insert((decision, proof));
+        self.requests.discard_old_buffered_requests();
         // Calling VP-Propose as there's no active consensus anymore and new requests may have
         // arrived in the meantime.
         self.try_propose();
@@ -457,11 +461,16 @@ mod tests {
     };
     use serde::Serialize;
     use serialization::{deserialize, serialize};
-    use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
+    use std::{
+        collections::{HashMap, HashSet},
+        net::SocketAddr,
+        sync::Arc,
+        time::Duration,
+    };
     use tokio::{sync::mpsc, task::JoinHandle};
 
     use crate::{
-        common::{self, RegencyNumber},
+        common::{self, RegencyNumber, Sequence},
         replica::{
             Replica, Synchronization,
             config::{ReplicaConfig, ReplicaConfigBuilder},
@@ -913,33 +922,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reject_request_with_unexpected_seq_number() {
+    async fn reject_request_with_seq_number_lower_than_expected() {
         let fixture = Fixture::new(REPLICA_ID_COUNT);
         let mut replica = fixture.create_default_replica(0);
         set_default_consensus_expectations(&mut replica);
 
-        let first_seq = 2;
-        let first_req = Request::mock(fixture.client_id, first_seq);
+        let seq = 1;
+        let requests = [1, 2].map(|byte| Request::new(fixture.client_id, seq, vec![byte]));
+        let first_request_id = *requests[0].id();
 
         // Expecting VP-Propose to only be called on the first request
-        let first_request_id = *first_req.id();
         replica.consensus.expect_propose().return_once(move |_, batch, _| {
             assert_eq!(batch[0], first_request_id);
         });
         replica.state.expect_is_command_valid().return_const(true);
         replica.sender.expect_broadcast().return_once(|_, _| vec![]);
 
-        let (client_to_replica, task) = run_replica(replica);
+        for request in requests {
+            replica.handle_request(fixture.client_signer.signed(request).unwrap());
+        }
 
-        // Expecting the first request to be accepted regardless of its seq number
-        let first_req = fixture.client_signer.signed(first_req).unwrap();
-        client_to_replica.send(serialize_message(first_req, fixture.client_addr)).await.unwrap();
-
-        let wrong_seq = 10;
-        let second_req = Request::mock(fixture.client_id, wrong_seq);
-        let second_req = fixture.client_signer.signed(second_req).unwrap();
-        client_to_replica.send(serialize_message(second_req, fixture.client_addr)).await.unwrap();
-        assert_task_does_not_panic(task, DEFAULT_ASSERT_WAIT).await;
+        let to_order = replica.requests.ids().copied().collect::<HashSet<_>>();
+        assert!(to_order.len() == 1 && to_order.contains(&first_request_id));
     }
 
     #[tokio::test]
@@ -955,6 +959,69 @@ mod tests {
         let invalid = Vec::<u8>::new();
         client_to_replica.send(serialize_message(invalid, fixture.client_addr)).await.unwrap();
         assert_task_does_not_panic(task, DEFAULT_ASSERT_WAIT).await;
+    }
+
+    #[tokio::test]
+    async fn add_all_buffered_requests_once_one_with_the_expected_seq_number_arrives() {
+        let fixture = Fixture::new(REPLICA_ID_COUNT);
+        let mut replica = fixture.create_default_replica(0);
+        set_default_consensus_expectations(&mut replica);
+        replica.state.expect_is_command_valid().return_const(true);
+        replica.consensus.expect_propose().returning(|_, _, _| {});
+
+        let requests = [3, 2, 1].map(|seq| Request::mock(fixture.client_id, seq));
+        let ids: HashSet<_> = requests.iter().map(|r| *r.id()).collect();
+        for request in requests {
+            replica.handle_request(fixture.client_signer.signed(request).unwrap());
+        }
+
+        assert_eq!(ids, replica.requests.ids().copied().collect::<HashSet<_>>());
+    }
+
+    #[tokio::test]
+    async fn reject_request_with_a_seq_delta_higher_than_allowed() {
+        const MAX_DELTA: Sequence = 3;
+        let fixture = Fixture::new(REPLICA_ID_COUNT);
+        let mut replica = Fixture::create_replica_with_config(
+            fixture.base_config(0).max_request_sequence_delta(MAX_DELTA).build().unwrap(),
+        );
+        set_default_consensus_expectations(&mut replica);
+        replica.state.expect_is_command_valid().return_const(true);
+        replica.consensus.expect_propose().returning(|_, _, _| {});
+
+        let requests = [1, 3 + MAX_DELTA].map(|seq| Request::mock(fixture.client_id, seq));
+        let expected_id = *requests[0].id();
+        for request in requests {
+            replica.handle_request(fixture.client_signer.signed(request).unwrap());
+        }
+
+        let to_order = replica.requests.ids().copied().collect::<HashSet<_>>();
+        assert!(to_order.len() == 1 && to_order.contains(&expected_id));
+    }
+
+    #[tokio::test]
+    async fn start_timers_for_all_newly_added_requests() {
+        let fixture = Fixture::new(REPLICA_ID_COUNT);
+        let mut replica = Fixture::create_replica_with_config(
+            fixture.base_config(0).request_timeout(DEFAULT_ASSERT_WAIT / 2).build().unwrap(),
+        );
+        set_default_consensus_expectations(&mut replica);
+        replica.state.expect_is_command_valid().return_const(true);
+        replica.consensus.expect_propose().returning(|_, _, _| {});
+
+        let requests = [2, 1].map(|seq| Request::mock(fixture.client_id, seq));
+        let ids: HashSet<_> = requests.iter().map(|r| *r.id()).collect();
+        for request in requests {
+            replica.handle_request(fixture.client_signer.signed(request).unwrap());
+        }
+
+        let mut expired = HashSet::new();
+        while let Ok(Some(timer)) =
+            tokio::time::timeout(DEFAULT_ASSERT_WAIT, replica.timer.rx_timeout.recv()).await
+        {
+            expired.insert(*timer.id());
+        }
+        assert_eq!(expired, ids);
     }
 
     struct Fixture {
