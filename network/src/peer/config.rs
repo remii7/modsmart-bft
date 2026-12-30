@@ -1,11 +1,11 @@
 use std::{error::Error, fmt::Display, net::SocketAddr, sync::Arc, time::Duration};
 
-use crate::crypto::auth::Authenticator;
+use crate::keyring::Keyring;
 
 /// Configuration values for [`PeerSender`] and [`PeerReceiver`] implementations.
-pub struct PeerConfig<A: Authenticator> {
+pub struct PeerConfig<K: Keyring> {
     pub bind_addr: SocketAddr,
-    pub auth: Arc<A>,
+    pub ring: Arc<K>,
     pub send_channel_size_per_peer: usize,
     pub recv_channel_size: usize,
     pub connection_timeout: Duration,
@@ -14,9 +14,9 @@ pub struct PeerConfig<A: Authenticator> {
 
 /// Builder for [`PeerConfig`].
 #[derive(Default)]
-pub struct PeerConfigBuilder<A: Authenticator> {
+pub struct PeerConfigBuilder<K: Keyring> {
     bind_addr: Option<SocketAddr>,
-    auth: Option<Arc<A>>,
+    ring: Option<Arc<K>>,
     send_channel_size_per_peer: usize,
     recv_channel_size: usize,
     connection_timeout: Duration,
@@ -26,10 +26,10 @@ pub struct PeerConfigBuilder<A: Authenticator> {
 #[derive(Debug)]
 pub enum PeerConfigError {
     BindAddressMissing,
-    AuthenticatorMissing,
+    KeyringMissing,
 }
 
-impl<A: Authenticator> PeerConfig<A> {
+impl<K: Keyring> PeerConfig<K> {
     /// Creates a new builder for constructing a `PeerConfig` value.
     ///
     /// Defaults:
@@ -38,12 +38,12 @@ impl<A: Authenticator> PeerConfig<A> {
     /// - `connection_timeout`: 1s
     /// - `retry_interval`: 100ms
     #[must_use]
-    pub fn builder() -> PeerConfigBuilder<A> {
+    pub fn builder() -> PeerConfigBuilder<K> {
         PeerConfigBuilder::new()
     }
 }
 
-impl<A: Authenticator> PeerConfigBuilder<A> {
+impl<K: Keyring> PeerConfigBuilder<K> {
     #[must_use]
     pub fn new() -> Self {
         const SEND_CHANNEL_SIZE: usize = 50;
@@ -53,7 +53,7 @@ impl<A: Authenticator> PeerConfigBuilder<A> {
 
         Self {
             bind_addr: None,
-            auth: None,
+            ring: None,
             send_channel_size_per_peer: SEND_CHANNEL_SIZE,
             recv_channel_size: RECV_CHANNEL_SIZE,
             connection_timeout: CONNECTION_TIMEOUT,
@@ -68,10 +68,10 @@ impl<A: Authenticator> PeerConfigBuilder<A> {
         self
     }
 
-    /// Authenticator containing this peer's private key and the sets of trusted nodes.
+    /// [`Keyring`] containing this peer's private key and the sets of trusted nodes.
     #[must_use]
-    pub fn authenticator(mut self, auth: Arc<A>) -> Self {
-        self.auth = Some(auth);
+    pub fn keyring(mut self, ring: Arc<K>) -> Self {
+        self.ring = Some(ring);
         self
     }
 
@@ -120,16 +120,16 @@ impl<A: Authenticator> PeerConfigBuilder<A> {
     /// # Errors
     ///
     /// This function will return an error if any of the mandatory parameters are missing.
-    pub fn build(self) -> Result<PeerConfig<A>, PeerConfigError> {
+    pub fn build(self) -> Result<PeerConfig<K>, PeerConfigError> {
         let Some(bind_addr) = self.bind_addr else {
             return Err(PeerConfigError::BindAddressMissing);
         };
-        let Some(auth) = self.auth else {
-            return Err(PeerConfigError::AuthenticatorMissing);
+        let Some(ring) = self.ring else {
+            return Err(PeerConfigError::KeyringMissing);
         };
         Ok(PeerConfig {
             bind_addr,
-            auth,
+            ring,
             recv_channel_size: self.recv_channel_size,
             connection_timeout: self.connection_timeout,
             retry_interval: self.retry_interval,
@@ -143,16 +143,16 @@ impl Display for PeerConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             PeerConfigError::BindAddressMissing => write!(f, "Bind address not set"),
-            PeerConfigError::AuthenticatorMissing => write!(f, "Authenticator not set"),
+            PeerConfigError::KeyringMissing => write!(f, "Keyring not set"),
         }
     }
 }
 
-impl<A: Authenticator> Clone for PeerConfig<A> {
+impl<K: Keyring> Clone for PeerConfig<K> {
     fn clone(&self) -> Self {
         Self {
             bind_addr: self.bind_addr,
-            auth: self.auth.clone(),
+            ring: self.ring.clone(),
             recv_channel_size: self.recv_channel_size,
             connection_timeout: self.connection_timeout,
             retry_interval: self.retry_interval,

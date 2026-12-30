@@ -1,9 +1,12 @@
+mod auth;
+
 use crate::{
     common::DynError,
-    crypto::auth::Authenticator,
+    keyring::Keyring,
     peer::{
         BroadcastResultHandle, Message, PeerError, PeerReceiver, PeerSender, SendResultHandle,
         config::PeerConfig,
+        tcp::auth::{Authenticator, StandardAuth},
     },
 };
 
@@ -78,34 +81,43 @@ pub struct TcpPeer {
 }
 
 impl TcpPeer {
-    /// Creates a new [`TcpPeer`] instance with the given config. Its listening socket will be
-    /// bound to the config `bind_addr` value and it will use the [`Authenticator`] in the config
-    /// to validate incoming and outgoing connections.
-    /// Needs to be called inside a Tokio runtime.
+    /// Creates a new [`TcpPeer`] instance. With the given config, it will bind a listening socket
+    /// to `bind_addr` and use [`Keyring`] to authenticate inbound and outbound messages.
+    ///
+    /// Needs to be called from inside a Tokio runtime.
     ///
     /// Two async tasks will be spawned: a receiver task that listens for incoming connections
-    /// and routes received messages to `to_handle`, and a sender task for transmitting messages
-    /// to other peers. Both sender and receiver will spawn a new task for each new connection.
+    /// and routes received messages to [`PeerReceiver::recv`], and a sender task for transmitting
+    /// messages to other peers. Both sender and receiver will spawn a new task for each new
+    /// connection.
     ///
     /// # Errors
     ///
     /// This function will return an error if the socket configuration fails.
-    pub fn new<A: Authenticator>(config: &PeerConfig<A>) -> Result<Self, DynError> {
+    pub fn new<K: Keyring>(config: &PeerConfig<K>) -> Result<Self, DynError> {
+        let auth = StandardAuth::new(config.ring.clone());
+        Self::with_auth(auth, config)
+    }
+
+    fn with_auth<A: Authenticator, K: Keyring>(
+        auth: A, config: &PeerConfig<K>,
+    ) -> Result<Self, DynError> {
         let (tx_handle, rx_handle) = mpsc::channel(config.recv_channel_size);
         let (tx_sender, rx_sender) = mpsc::unbounded_channel();
+        let auth = Arc::new(auth);
 
         // From the TcpListener::from_std example.
         let std_listener = std::net::TcpListener::bind(config.bind_addr)?;
         std_listener.set_nonblocking(true)?;
         let listener = TcpListener::from_std(std_listener)?;
-        let cfg = config.clone();
+        let auth_ = auth.clone();
         tokio::spawn(async move {
-            ReceiverActor::new().run(listener, tx_handle, cfg).await;
+            ReceiverActor::new().run(listener, tx_handle, auth_).await;
         });
 
         let cfg = config.clone();
         tokio::spawn(async move {
-            SenderActor::new().run(rx_sender, cfg).await;
+            SenderActor::new().run(rx_sender, cfg, auth).await;
         });
 
         Ok(TcpPeer { sender: TcpSender { tx_sender }, receiver: TcpReceiver { rx_handle } })
@@ -185,20 +197,21 @@ impl SenderActor {
         SenderActor {}
     }
 
-    async fn run<A: Authenticator>(
-        &mut self, mut rx_handle: mpsc::UnboundedReceiver<SenderProtocol>, cfg: PeerConfig<A>,
+    async fn run<A: Authenticator, K: Keyring>(
+        &mut self, mut rx_handle: mpsc::UnboundedReceiver<SenderProtocol>, cfg: PeerConfig<K>,
+        auth: Arc<A>,
     ) {
         let mut connections = HashMap::new();
         while let Some(msg) = rx_handle.recv().await {
             match msg {
                 SenderProtocol::Send { address, data, tx_result } => {
-                    if !cfg.auth.is_trusted(address) {
+                    if !cfg.ring.is_trusted(address) {
                         let _ = tx_result.send(Err(PeerError::UnknownPeer(address).into()));
                         continue;
                     }
                     let tx_conn = connections.entry(address).or_insert_with(|| {
                         let (tx, rx) = mpsc::unbounded_channel();
-                        tokio::spawn(on_outbound_connection(rx, cfg.clone()));
+                        tokio::spawn(on_outbound_connection(rx, cfg.clone(), auth.clone()));
                         tx
                     });
                     let _ = tx_conn.send(SenderProtocol::Send { address, data, tx_result });
@@ -208,8 +221,8 @@ impl SenderActor {
     }
 }
 
-async fn on_outbound_connection<A: Authenticator>(
-    mut rx: mpsc::UnboundedReceiver<SenderProtocol>, cfg: PeerConfig<A>,
+async fn on_outbound_connection<A: Authenticator, K: Keyring>(
+    mut rx: mpsc::UnboundedReceiver<SenderProtocol>, cfg: PeerConfig<K>, auth: Arc<A>,
 ) {
     let mut conn: Option<Connection> = None;
     let mut unsent = Vec::<SenderProtocol>::with_capacity(cfg.send_channel_size_per_peer);
@@ -245,7 +258,7 @@ async fn on_outbound_connection<A: Authenticator>(
         let sent_count = tokio::select! {
             Some(msg) = rx.recv() => {
                 let SenderProtocol::Send { address, data, tx_result } = msg;
-                let data = match cfg.auth.sign_message(data) {
+                let data = match auth.sign(data) {
                     Ok(d) => d,
                     Err(e) => {
                         let _ = tx_result.send(Err(e.into()));
@@ -274,18 +287,17 @@ impl ReceiverActor {
     }
 
     async fn run<A: Authenticator>(
-        &mut self, listener: TcpListener, tx_handle: mpsc::Sender<Message>, cfg: PeerConfig<A>,
+        &mut self, listener: TcpListener, tx_handle: mpsc::Sender<Message>, auth: Arc<A>,
     ) {
         loop {
             if let Ok((stream, addr)) = listener.accept().await {
                 log::debug!("Connection attempt from {addr}");
                 let tx_handle = tx_handle.clone();
-                let auth = cfg.auth.clone();
                 tokio::spawn(on_inbound_connection(
                     Connection::from(stream),
                     addr,
                     tx_handle,
-                    auth,
+                    auth.clone(),
                 ));
             }
         }
@@ -304,7 +316,7 @@ async fn on_inbound_connection<A: Authenticator>(
                     continue;
                 }
             };
-            match auth.verify_message(data) {
+            match auth.verify(data) {
                 Ok((data, source)) => {
                     let () =
                         tx_handle.send(Message { data, source }).await.map_err(DynError::from)?;
@@ -325,18 +337,15 @@ mod tests {
     use tokio::time::timeout;
     use tokio_util::bytes::Bytes;
 
-    use crate::{
-        crypto::auth::MockAuthenticator,
-        peer::{PeerReceiver, PeerSender, config::PeerConfig, tcp::tests::helpers::*},
-    };
+    use crate::peer::{PeerReceiver, PeerSender, config::PeerConfig, tcp::tests::helpers::*};
 
     const TEST_STRING: &str = "test";
 
     #[tokio::test]
     async fn constructor_fails_if_socket_cannot_be_bound_to_given_address() {
         let ip: SocketAddr = "127.0.0.1:5000".parse().unwrap();
-        let _ = make_peer(ip, MockAuthenticator::new());
-        assert!(make_peer(ip, MockAuthenticator::new()).is_err());
+        let _ = make_peer(ip, mock_auth(TrustsPeers::Yes));
+        assert!(make_peer(ip, mock_auth(TrustsPeers::Yes)).is_err());
     }
 
     #[tokio::test]
@@ -375,11 +384,13 @@ mod tests {
     #[tokio::test]
     async fn send_succeeds_after_retrying_if_peer_eventually_connects() {
         let ips = ips(&["127.0.0.1:5000", "127.0.0.1:5001"]);
+        let (mut rings, mut auths): (Vec<_>, Vec<_>) =
+            ips.iter().map(|_| mock_auth(TrustsPeers::Yes)).unzip();
         let configs: Vec<_> = ips
             .iter()
             .map(|addr| {
                 PeerConfig::builder()
-                    .authenticator(Arc::new(mock_auth(TrustsPeers::Yes)))
+                    .keyring(Arc::new(rings.swap_remove(0)))
                     .bind_addr(*addr)
                     .retry_interval(Duration::from_millis(10))
                     .send_channel_size_per_peer(1)
@@ -388,11 +399,11 @@ mod tests {
             })
             .collect();
 
-        let peer1 = make_peer_with_config(&configs[0]).unwrap();
+        let peer1 = make_peer_with_config(&configs[0], auths.swap_remove(0)).unwrap();
         peer1.send(ips[1], Bytes::from(TEST_STRING));
         tokio::time::sleep(Duration::from_millis(500)).await;
 
-        let mut peer2 = make_peer_with_config(&configs[1]).unwrap();
+        let mut peer2 = make_peer_with_config(&configs[1], auths.swap_remove(0)).unwrap();
         let res = match timeout(Duration::from_millis(100), peer2.recv()).await {
             Ok(r) => String::from_utf8(r.unwrap().data.to_vec()).unwrap(),
             Err(e) => panic!("{e}"),
@@ -407,11 +418,13 @@ mod tests {
     #[tokio::test]
     async fn send_buffer_drops_new_messages_if_full() {
         let ips = ips(&["127.0.0.1:5000", "127.0.0.1:5001"]);
+        let (mut rings, mut auths): (Vec<_>, Vec<_>) =
+            ips.iter().map(|_| mock_auth(TrustsPeers::Yes)).unzip();
         let configs: Vec<_> = ips
             .iter()
             .map(|addr| {
                 PeerConfig::builder()
-                    .authenticator(Arc::new(mock_auth(TrustsPeers::Yes)))
+                    .keyring(Arc::new(rings.swap_remove(0)))
                     .bind_addr(*addr)
                     .retry_interval(Duration::from_millis(10))
                     .send_channel_size_per_peer(1)
@@ -420,12 +433,12 @@ mod tests {
             })
             .collect();
 
-        let peer1 = make_peer_with_config(&configs[0]).unwrap();
+        let peer1 = make_peer_with_config(&configs[0], auths.swap_remove(0)).unwrap();
         peer1.send(ips[1], Bytes::from(TEST_STRING));
         peer1.send(ips[1], Bytes::from(TEST_STRING));
         tokio::time::sleep(Duration::from_millis(500)).await;
 
-        let mut peer2 = make_peer_with_config(&configs[1]).unwrap();
+        let mut peer2 = make_peer_with_config(&configs[1], auths.swap_remove(0)).unwrap();
         let res = match timeout(Duration::from_millis(100), peer2.recv()).await {
             Ok(r) => String::from_utf8(r.unwrap().data.to_vec()).unwrap(),
             Err(e) => panic!("{e}"),
@@ -495,8 +508,16 @@ mod tests {
 
         use crate::{
             common::DynError,
-            crypto::auth::{Authenticator, MockAuthenticator},
-            peer::{PeerReceiver, PeerSender, config::PeerConfig, tcp::TcpPeer},
+            crypto::keygen::{derive_private_public_keys, generate_key_pair},
+            keyring::{Keyring, MockKeyring},
+            peer::{
+                PeerReceiver, PeerSender,
+                config::PeerConfig,
+                tcp::{
+                    TcpPeer,
+                    auth::{Authenticator, MockAuthenticator},
+                },
+            },
         };
 
         pub(crate) fn ips(addrs: &[&str]) -> Vec<SocketAddr> {
@@ -509,40 +530,42 @@ mod tests {
             Yes,
         }
 
-        pub(crate) fn mock_auth(trust: TrustsPeers) -> MockAuthenticator {
+        pub(crate) fn mock_auth(trust: TrustsPeers) -> (MockKeyring, MockAuthenticator) {
             const MOCK_SOURCE: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4000);
+            let mut ring = MockKeyring::new();
             let mut auth = MockAuthenticator::new();
+            let (private_key, public_key) = derive_private_public_keys(&generate_key_pair());
+            ring.expect_private_key().return_const(private_key);
+            ring.expect_public_key().return_const(public_key);
             match trust {
                 TrustsPeers::No => {
-                    auth.expect_is_trusted().return_const(false);
+                    ring.expect_is_trusted().return_const(false);
                 }
                 TrustsPeers::Yes => {
-                    auth.expect_is_trusted().return_const(true);
-                    auth.expect_sign_message().returning(Ok);
-                    auth.expect_verify_message().returning(|msg| Ok((msg, MOCK_SOURCE)));
+                    ring.expect_is_trusted().return_const(true);
+                    auth.expect_sign().returning(Ok);
+                    auth.expect_verify().returning(|msg| Ok((msg, MOCK_SOURCE)));
                 }
             }
-            auth
+            (ring, auth)
         }
 
         pub(crate) fn make_peer(
-            addr: SocketAddr, auth: impl Authenticator,
+            addr: SocketAddr, keyring_and_auth: (impl Keyring, impl Authenticator),
         ) -> Result<impl PeerSender + PeerReceiver, DynError> {
             init_logger();
-            TcpPeer::new(
-                &PeerConfig::builder()
-                    .bind_addr(addr)
-                    .authenticator(Arc::new(auth))
-                    .build()
-                    .unwrap(),
+            let (ring, auth) = keyring_and_auth;
+            TcpPeer::with_auth(
+                auth,
+                &PeerConfig::builder().bind_addr(addr).keyring(Arc::new(ring)).build().unwrap(),
             )
         }
 
         pub(crate) fn make_peer_with_config(
-            config: &PeerConfig<impl Authenticator>,
+            config: &PeerConfig<impl Keyring>, auth: impl Authenticator,
         ) -> Result<impl PeerSender + PeerReceiver, DynError> {
             init_logger();
-            TcpPeer::new(config)
+            TcpPeer::with_auth(auth, config)
         }
 
         fn init_logger() {

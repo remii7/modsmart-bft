@@ -3,7 +3,7 @@ use std::{error::Error, sync::Arc};
 use modsmart::client::{Client, config::ClientConfig};
 
 use network::{
-    crypto::auth::standard_auth::StandardAuth,
+    keyring::{Keyring, SimpleKeyring},
     peer::{
         config::PeerConfig,
         tcp::{TcpPeer, TcpSender},
@@ -18,27 +18,25 @@ use crate::{
 };
 
 pub struct KVClient {
-    client: Client<StandardAuth, TcpSender>,
+    client: Client<SimpleKeyring, TcpSender>,
 }
 
 impl KVClient {
     #[must_use]
     pub fn new(params: &SetupParams) -> Self {
-        let auth = StandardAuth::new(
+        let ring = Arc::new(SimpleKeyring::new(
             params.private_key.clone(),
             Trusted::empty(),
             params.trusted_replicas.clone(),
-        );
-        let auth = Arc::new(auth);
-        let public_key = params.private_key.public_key();
-        let bind_addr = params.trusted_clients.addr_by_public_key(&public_key).unwrap();
+        ));
+        let bind_addr = params.trusted_clients.addr_by_public_key(ring.public_key()).unwrap();
 
         let peer_config =
-            PeerConfig::builder().bind_addr(bind_addr).authenticator(auth.clone()).build().unwrap();
+            PeerConfig::builder().bind_addr(bind_addr).keyring(ring.clone()).build().unwrap();
         let peer = TcpPeer::new(&peer_config).unwrap_or_else(|e| panic!("{e}"));
 
         let client_config =
-            ClientConfig::builder().authenticator(auth).build().unwrap_or_else(|e| panic!("{e}"));
+            ClientConfig::builder().keyring(ring).build().unwrap_or_else(|e| panic!("{e}"));
 
         Self { client: Client::new(peer.into(), client_config) }
     }

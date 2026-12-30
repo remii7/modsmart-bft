@@ -3,10 +3,8 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 use bytes::Bytes;
 use mockall::mock;
 use network::{
-    crypto::{
-        auth::{AuthError, Authenticator},
-        signing::PrivateKey,
-    },
+    crypto::signing::{PrivateKey, PublicKey},
+    keyring::Keyring,
     peer::{BroadcastResultHandle, Message, PeerReceiver, PeerSender, SendResultHandle},
     trust::Trusted,
 };
@@ -29,14 +27,13 @@ mock! {
 }
 
 mock! {
-    pub Authenticator {}
-    impl Authenticator for Authenticator {
+    pub Keyring {}
+    impl Keyring for Keyring {
         fn is_trusted(&self, addr: SocketAddr) -> bool;
-        fn sign_message(&self, data: Bytes) -> Result<Bytes, AuthError>;
-        fn verify_message(&self, data: Bytes) -> Result<(Bytes, SocketAddr), AuthError>;
         fn clients(&self) -> &Trusted;
         fn replicas(&self) -> &Trusted;
         fn private_key(&self) -> &PrivateKey;
+        fn public_key(&self) -> &PublicKey;
     }
 }
 

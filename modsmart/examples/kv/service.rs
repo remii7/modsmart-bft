@@ -8,7 +8,7 @@ use modsmart::{
 
 use crate::{config::SetupParams, faulty::FaultyReplica, model::StateWrapper};
 use network::{
-    crypto::auth::standard_auth::StandardAuth,
+    keyring::{Keyring, SimpleKeyring},
     peer::{
         config::PeerConfig,
         tcp::{TcpPeer, TcpReceiver, TcpSender},
@@ -18,8 +18,8 @@ use network::{
 const MAX_BATCH: usize = 10;
 
 enum ReplicaType {
-    Correct(Box<Replica<StandardAuth, StateWrapper, TcpSender, TcpReceiver, ConsensusManager>>),
-    Faulty(Box<FaultyReplica<StandardAuth, TcpSender, TcpReceiver, ConsensusManager>>),
+    Correct(Box<Replica<SimpleKeyring, StateWrapper, TcpSender, TcpReceiver, ConsensusManager>>),
+    Faulty(Box<FaultyReplica<SimpleKeyring, TcpSender, TcpReceiver, ConsensusManager>>),
 }
 
 pub struct KVBackend {
@@ -29,21 +29,19 @@ pub struct KVBackend {
 impl KVBackend {
     #[must_use]
     pub fn new(params: &SetupParams, replica_type: &str) -> Self {
-        let auth = StandardAuth::new(
+        let ring = Arc::new(SimpleKeyring::new(
             params.private_key.clone(),
             params.trusted_clients.clone(),
             params.trusted_replicas.clone(),
-        );
-        let auth = Arc::new(auth);
-        let public_key = params.private_key.public_key();
-        let bind_addr = params.trusted_replicas.addr_by_public_key(&public_key).unwrap();
+        ));
+        let bind_addr = params.trusted_replicas.addr_by_public_key(ring.public_key()).unwrap();
 
         let peer_config =
-            PeerConfig::builder().bind_addr(bind_addr).authenticator(auth.clone()).build().unwrap();
+            PeerConfig::builder().bind_addr(bind_addr).keyring(ring.clone()).build().unwrap();
         let peer = TcpPeer::new(&peer_config).unwrap_or_else(|e| panic!("{e}"));
 
         let replica_config = ReplicaConfig::builder()
-            .authenticator(auth)
+            .keyring(ring)
             .fairness_predicate(Box::new(Uniform::new(MAX_BATCH)))
             .request_timeout(Duration::from_millis(600))
             .build()

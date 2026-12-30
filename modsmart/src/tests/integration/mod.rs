@@ -6,10 +6,10 @@ use std::{sync::Arc, time::Duration};
 use itertools::Itertools;
 use network::{
     crypto::{
-        auth::standard_auth::StandardAuth,
         keygen::{derive_private_public_keys, generate_key_pair},
         signing::PrivateKey,
     },
+    keyring::SimpleKeyring,
     peer::{
         config::PeerConfig,
         tcp::{TcpPeer, TcpReceiver, TcpSender},
@@ -69,66 +69,67 @@ impl Fixture {
 
     // Could become useful again in the future
     #[allow(dead_code)]
-    pub fn create_client(&mut self) -> Client<StandardAuth, TcpSender> {
+    pub fn create_client(&mut self) -> Client<SimpleKeyring, TcpSender> {
         self.create_client_with_config(Self::base_client_config())
     }
 
     pub fn create_client_with_config(
-        &mut self, config: ClientConfigBuilder<StandardAuth>,
-    ) -> Client<StandardAuth, TcpSender> {
+        &mut self, config: ClientConfigBuilder<SimpleKeyring>,
+    ) -> Client<SimpleKeyring, TcpSender> {
         let id = self.get_next_client_id();
         let private_key = self.client_signers[id].clone();
         let addr = self.trusted_clients.addr_by_id(id).unwrap();
-        let auth =
-            StandardAuth::new(private_key.clone(), Trusted::empty(), self.trusted_replicas.clone());
-        let auth = Arc::new(auth);
+        let ring = Arc::new(SimpleKeyring::new(
+            private_key.clone(),
+            Trusted::empty(),
+            self.trusted_replicas.clone(),
+        ));
         let peer_config = PeerConfig::builder()
             .bind_addr(addr)
-            .authenticator(auth.clone())
+            .keyring(ring.clone())
             .recv_channel_size(DEFAULT_PEER_CHANNEL_SIZE)
             .build()
             .unwrap();
         let peer = TcpPeer::new(&peer_config).unwrap();
 
-        let client_config = config.authenticator(auth).build().unwrap();
+        let client_config = config.keyring(ring).build().unwrap();
         Client::new(peer.into(), client_config)
     }
 
     pub fn create_replica<S: State, C: VPConsensus>(
         &mut self, state: S, consensus: C,
-    ) -> Replica<StandardAuth, S, TcpSender, TcpReceiver, C> {
+    ) -> Replica<SimpleKeyring, S, TcpSender, TcpReceiver, C> {
         self.create_replica_with_config(state, consensus, Self::base_replica_config())
     }
 
     pub fn create_replica_with_config<S: State, C: VPConsensus>(
-        &mut self, state: S, consensus: C, config: ReplicaConfigBuilder<StandardAuth>,
-    ) -> Replica<StandardAuth, S, TcpSender, TcpReceiver, C> {
+        &mut self, state: S, consensus: C, config: ReplicaConfigBuilder<SimpleKeyring>,
+    ) -> Replica<SimpleKeyring, S, TcpSender, TcpReceiver, C> {
         let id = self.get_next_replica_id();
         let private_key = self.replica_signers[id].clone();
-        let auth = StandardAuth::new(
+        let ring = Arc::new(SimpleKeyring::new(
             private_key.clone(),
             self.trusted_clients.clone(),
             self.trusted_replicas.clone(),
-        );
-        let auth = Arc::new(auth);
+        ));
         let addr = self.trusted_replicas.addr_by_id(id).unwrap();
         let peer_config = PeerConfig::builder()
             .bind_addr(addr)
-            .authenticator(auth.clone())
+            .keyring(ring.clone())
             .recv_channel_size(DEFAULT_PEER_CHANNEL_SIZE)
             .build()
             .unwrap();
         let peer = TcpPeer::new(&peer_config).unwrap();
-        let replica_config = config.authenticator(auth).build().unwrap();
+        let replica_config = config.keyring(ring).build().unwrap();
 
         Replica::new(consensus, replica_config, state, peer.into())
     }
 
-    fn base_client_config() -> ClientConfigBuilder<StandardAuth> {
+    fn base_client_config() -> ClientConfigBuilder<SimpleKeyring> {
         ClientConfig::builder().timeout(DEFAULT_CLIENT_TIMEOUT)
     }
 
-    fn base_replica_config() -> ReplicaConfigBuilder<StandardAuth> {
+    fn base_replica_config() -> ReplicaConfigBuilder<SimpleKeyring> {
         ReplicaConfig::builder()
             .request_timeout(DEFAULT_REQUEST_TIMEOUT)
             .timeout_buffer_size(DEFAULT_TIMEOUT_BUFFER_SIZE)

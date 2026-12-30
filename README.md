@@ -12,29 +12,29 @@ progress).
 The VP-Consensus implementation used here is a heavily-modified port of the consensus module
 from the [`bafomet`](https://github.com/sug0/bafomet/) library by Tiago Carvalho (sug0).
 
-### Required Dependencies
-
-- `tokio`
-
 ## Usage
 
 To use `modsmart-bft`, you should first implement the [`State`](modsmart/src/state.rs) trait, which
 replicas depend on to validate commands and forward them to the replicated state.
 
 Client and replica nodes will sign and verify messages via the
-[`Authenticator`](network/src/crypto/auth/mod.rs) trait. Instances of the provided implementation
-([`StandardAuth`](network/src/crypto/auth/standard-auth.rs)) expect a list of trusted
+[`Keyring`](network/src/keyring.rs) trait. Instances of the provided implementation
+([`SimpleKeyring`](network/src/keyring.rs)) expect a list of trusted
 address-public key pairs (one for each client and replica in the system), plus the private key of
-the node that will use the specific instance.
+the node that will use the specific keyring.
 
 Fully-working code that shows how to configure `modsmart-bft` can be found in the
 [`kv`](modsmart/examples/kv) example directory; specifically, see
 [`client.rs`](modsmart/examples/kv/client.rs) and
 [`service.rs`](modsmart/examples/service.rs) for client and replica configuration respectively.
 
+### Required Dependencies
+
+- `tokio`
+
 ## Cargo features
 
-- `keygen`: exposes utility functions for generating ed25519 key pairs and certificates
+- `keygen`: exposes utility functions for generating ed25519 key pairs
 - `internals`: exposes some internal data structures for testing purposes, used in the `kv`
 example
 
@@ -67,6 +67,11 @@ $ ./spawn.sh replica <id>
 Spawning a faulty replica (see [`faulty.rs`](modsmart/examples/kv/faulty.rs))
 ```
 $ ./spawn.sh faulty-replica <id>
+```
+
+(Optional) Delete the Docker network created for the example when you're done
+```
+$ docker network rm kvnet
 ```
 
 ## Running tests

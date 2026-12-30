@@ -246,7 +246,7 @@ impl VPConsensus for ConsensusManager {
 }
 
 impl BafometConsensus {
-    /// Starts a new consensus protocol tracker with the given instance number.
+    /// Starts a new consensus instance tracker with the given instance number.
     /// The given batch will be proposed to other replicas if this replica is the leader, or on
     /// `timeout()` if this replica becomes the new leader after synchronization.
     #[must_use]
@@ -282,7 +282,7 @@ impl BafometConsensus {
                 ConsensusMessageKind::PrePrepare(ctx.requests.clone_by_id(self.batch.iter())),
             );
             if let Ok(message) = serialize(&message) {
-                ctx.sender.broadcast(ctx.auth.replicas().addresses(), Bytes::from(message));
+                ctx.sender.broadcast(ctx.ring.replicas().addresses(), Bytes::from(message));
             }
         // Case where propose() is called after the leader has already sent its PrePrepare message
         } else if let Some(messages) = buffered_preprepares {
@@ -333,14 +333,14 @@ impl BafometConsensus {
         self.batch_digest = Some(digest);
         // leader can't vote for a PREPARE
         if ctx.regency.my_id() != ctx.regency.leader_id() {
-            let signed_digest = ctx.auth.private_key().signed(digest).unwrap();
+            let signed_digest = ctx.ring.private_key().signed(digest).unwrap();
             let prepare = ConsensusMessage::new(
                 self.instance,
                 ctx.regency.current(),
                 ConsensusMessageKind::Prepare(signed_digest),
             );
             if let Ok(prepare) = serialize(&prepare) {
-                ctx.sender.broadcast(ctx.auth.replicas().addresses(), Bytes::from(prepare));
+                ctx.sender.broadcast(ctx.ring.replicas().addresses(), Bytes::from(prepare));
             }
             self.cached_prepare = Some(prepare);
         }
@@ -357,9 +357,9 @@ impl BafometConsensus {
         }
 
         self.prepares.insert(from);
-        if self.prepares.len() >= prepare_quorum(ctx.auth.replicas().len()) {
+        if self.prepares.len() >= prepare_quorum(ctx.ring.replicas().len()) {
             let digest = self.batch_digest.expect("To Committing without a batch digest");
-            let signed_digest = ctx.auth.private_key().signed(digest).unwrap();
+            let signed_digest = ctx.ring.private_key().signed(digest).unwrap();
 
             let commit = ConsensusMessage::new(
                 self.instance,
@@ -367,7 +367,7 @@ impl BafometConsensus {
                 ConsensusMessageKind::Commit(signed_digest),
             );
             if let Ok(msg) = serialize(&commit) {
-                ctx.sender.broadcast(ctx.auth.replicas().addresses(), Bytes::from(msg));
+                ctx.sender.broadcast(ctx.ring.replicas().addresses(), Bytes::from(msg));
             }
             self.cached_commit = Some(commit);
             self.phase = ProtoPhase::Committing;
@@ -385,12 +385,11 @@ impl BafometConsensus {
 
         let ConsensusMessageKind::Commit(signed_digest) = message.kind() else { panic!() };
         if self.commits.contains_key(&from) {
-            let i = self.instance;
-            log::debug!("Ignoring duplicate Commit from {from} (instance {i})");
+            log::debug!("Ignoring duplicate Commit from {from} (instance {})", self.instance);
             return ConsensusStatus::Deciding;
         }
         self.commits.insert(from, signed_digest.clone());
-        if self.commits.len() >= commit_quorum(ctx.auth.replicas().len()) {
+        if self.commits.len() >= commit_quorum(ctx.ring.replicas().len()) {
             let decision =
                 Decision::new(ctx.requests.clone_by_id(self.batch.iter()), self.instance);
             let proof = CommitProof(self.commits.clone());
@@ -430,7 +429,7 @@ impl BafometConsensus {
         };
 
         if let Some(to_send) = to_send
-            && let Some(addr) = ctx.auth.replicas().addr_by_id(from)
+            && let Some(addr) = ctx.ring.replicas().addr_by_id(from)
             && let Ok(msg) = serialize(to_send)
         {
             ctx.sender.send(addr, Bytes::from(msg));
@@ -502,17 +501,17 @@ mod tests {
         request::Request,
         signing::{PrivateKey, Signed},
         state::{Command, CommandResult, State},
-        tests::common::MockAuthenticator,
+        tests::common::MockKeyring,
     };
     use bytes::Bytes;
     use itertools::Itertools;
     use mockall::mock;
     use network::{
         crypto::{
-            auth::Authenticator,
             keygen::{derive_private_public_keys, empty_signature, generate_key_pair},
             signing::PublicKey,
         },
+        keyring::Keyring,
         trust::{NodeId, Trusted},
     };
     use rcgen::KeyPair;
@@ -646,7 +645,7 @@ mod tests {
         consensus.phase = ProtoPhase::Preparing;
         consensus.batch_digest = Some(digest);
 
-        let prepare_quorum = prepare_quorum(fixture.auth.replicas().len());
+        let prepare_quorum = prepare_quorum(fixture.ring.replicas().len());
 
         let replica_signers = fixture.replica_signers.clone();
         let mut send_prepare = |id, cons: &mut BafometConsensus| {
@@ -770,7 +769,7 @@ mod tests {
         consensus.phase = ProtoPhase::Committing;
         consensus.batch_digest = Some(digest);
 
-        let commit_quorum = commit_quorum(fixture.auth.replicas().len());
+        let commit_quorum = commit_quorum(fixture.ring.replicas().len());
 
         let replica_signers = fixture.replica_signers.clone();
         let mut send_commit = |id, cons: &mut BafometConsensus| {
@@ -864,7 +863,7 @@ mod tests {
         let manager = ConsensusManager::new();
         assert!(
             manager
-                .verify_proof(&decision, &CommitProof::default(), fixture.auth.replicas())
+                .verify_proof(&decision, &CommitProof::default(), fixture.ring.replicas())
                 .is_err()
         );
     }
@@ -878,7 +877,7 @@ mod tests {
         let decision = Decision::new(batch, instance);
 
         let mut map = HashMap::default();
-        let quorum = commit_quorum(fixture.auth.replicas().len());
+        let quorum = commit_quorum(fixture.ring.replicas().len());
         for (id, signer) in fixture.replica_signers.iter().take(quorum).enumerate() {
             map.insert(id, signer.signed(digest).unwrap());
         }
@@ -887,7 +886,7 @@ mod tests {
 
         let manager = ConsensusManager::new();
         assert!(
-            manager.verify_proof(&decision, &CommitProof(map), fixture.auth.replicas()).is_err()
+            manager.verify_proof(&decision, &CommitProof(map), fixture.ring.replicas()).is_err()
         );
     }
 
@@ -899,14 +898,14 @@ mod tests {
         let wrong_digest = empty_digest(instance + 1);
 
         let mut map = HashMap::default();
-        let quorum = commit_quorum(fixture.auth.replicas().len());
+        let quorum = commit_quorum(fixture.ring.replicas().len());
         for (id, signer) in fixture.replica_signers.iter().take(quorum).enumerate() {
             map.insert(id, signer.signed(wrong_digest).unwrap());
         }
 
         let manager = ConsensusManager::new();
         assert!(
-            manager.verify_proof(&decision, &CommitProof(map), fixture.auth.replicas()).is_err()
+            manager.verify_proof(&decision, &CommitProof(map), fixture.ring.replicas()).is_err()
         );
     }
 
@@ -919,14 +918,14 @@ mod tests {
         let decision = Decision::new(batch, instance);
 
         let mut map = HashMap::default();
-        let quorum = commit_quorum(fixture.auth.replicas().len());
+        let quorum = commit_quorum(fixture.ring.replicas().len());
         for (id, signer) in fixture.replica_signers.iter().take(quorum).enumerate() {
             map.insert(id, signer.signed(digest).unwrap());
         }
 
         let manager = ConsensusManager::new();
         assert!(
-            manager.verify_proof(&decision, &CommitProof(map), fixture.auth.replicas()).is_ok()
+            manager.verify_proof(&decision, &CommitProof(map), fixture.ring.replicas()).is_ok()
         );
     }
 
@@ -989,7 +988,7 @@ mod tests {
         regency: Regency<CommitProof>,
         request_log: RequestLog,
         state: MockState,
-        auth: MockAuthenticator,
+        ring: MockKeyring,
         replica_signers: Vec<PrivateKey>,
         client_signers: Vec<PrivateKey>,
         sender: MockSender,
@@ -1029,12 +1028,12 @@ mod tests {
             let mut sender = MockSender::new();
             sender.expect_broadcast().returning(|_, _| vec![]);
 
-            let mut auth = MockAuthenticator::new();
-            auth.expect_private_key().return_const(replica_signers[id].clone());
-            auth.expect_clients().return_const(clients);
-            auth.expect_replicas().return_const(replicas);
+            let mut ring = MockKeyring::new();
+            ring.expect_private_key().return_const(replica_signers[id].clone());
+            ring.expect_clients().return_const(clients);
+            ring.expect_replicas().return_const(replicas);
 
-            Self { regency, request_log, state, auth, replica_signers, client_signers, sender }
+            Self { regency, request_log, state, ring, replica_signers, client_signers, sender }
         }
 
         fn ctx(&mut self) -> ReplicaContext<'_, CommitProof> {
@@ -1042,7 +1041,7 @@ mod tests {
                 &self.regency,
                 &mut self.request_log,
                 &self.state,
-                &self.auth,
+                &self.ring,
                 &self.sender,
             )
         }

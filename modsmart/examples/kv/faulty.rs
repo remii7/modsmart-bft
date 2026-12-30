@@ -11,7 +11,7 @@ use modsmart::{
     signing::Signed,
     state::CommandResult,
 };
-use network::{crypto::auth::Authenticator, trust::NodeId};
+use network::{keyring::Keyring, trust::NodeId};
 use serialization::{deserialize, serialize};
 
 use bytes::{Bytes, BytesMut};
@@ -43,15 +43,15 @@ pub enum Behavior {
     ForgeSync,
 }
 
-pub struct FaultyReplica<A, PS, PR, C>
+pub struct FaultyReplica<K, PS, PR, C>
 where
-    A: Authenticator,
+    K: Keyring,
     PS: PeerSender,
     PR: PeerReceiver,
     C: VPConsensus,
 {
     id: NodeId,
-    config: ReplicaConfig<A>,
+    cfg: ReplicaConfig<K>,
     sender: PS,
     receiver: PR,
     captured_messages: VecDeque<Message>,
@@ -61,23 +61,19 @@ where
     rand: ThreadRng,
 }
 
-impl<A, PS, PR, C> FaultyReplica<A, PS, PR, C>
+impl<K, PS, PR, C> FaultyReplica<K, PS, PR, C>
 where
-    A: Authenticator,
+    K: Keyring,
     PS: PeerSender,
     PR: PeerReceiver,
     C: VPConsensus,
 {
-    pub fn new(config: ReplicaConfig<A>, peer: (PS, PR)) -> Self {
-        let id = config
-            .auth
-            .replicas()
-            .id_by_public_key(&config.auth.private_key().public_key())
-            .unwrap();
+    pub fn new(cfg: ReplicaConfig<K>, peer: (PS, PR)) -> Self {
+        let id = cfg.ring.replicas().id_by_public_key(cfg.ring.public_key()).unwrap();
         let (sender, receiver) = peer;
         Self {
             id,
-            config,
+            cfg,
             sender,
             receiver,
             captured_messages: VecDeque::with_capacity(BUFFER_SIZE),
@@ -110,7 +106,7 @@ where
             return;
         }
 
-        let Some(id) = self.config.auth.replicas().id_by_addr(msg.source) else { return };
+        let Some(id) = self.cfg.ring.replicas().id_by_addr(msg.source) else { return };
         if id == self.id {
             return;
         }
@@ -140,13 +136,13 @@ where
         match self.rand.random::<Behavior>() {
             Behavior::Replay => {
                 if let Some(m) = self.random_captured_message() {
-                    self.sender.broadcast(self.config.auth.replicas().addresses(), m.data);
+                    self.sender.broadcast(self.cfg.ring.replicas().addresses(), m.data);
                 }
             }
             Behavior::ReplayAltered => {
                 if let Some(m) = self.random_captured_message() {
                     let m = self.alter_message(m);
-                    self.sender.broadcast(self.config.auth.replicas().addresses(), m.data);
+                    self.sender.broadcast(self.cfg.ring.replicas().addresses(), m.data);
                 }
             }
             Behavior::Spam => {
@@ -155,14 +151,14 @@ where
                     (0..COUNT).for_each(|_| {
                         let _ = self
                             .sender
-                            .broadcast(self.config.auth.replicas().addresses(), m.data.clone());
+                            .broadcast(self.cfg.ring.replicas().addresses(), m.data.clone());
                     });
                 }
             }
             Behavior::RandomGarbage => {
                 let mut msg = vec![0u8; self.rand.random_range(1..=256)];
                 self.rand.fill(&mut msg[..]);
-                self.sender.broadcast(self.config.auth.replicas().addresses(), Bytes::from(msg));
+                self.sender.broadcast(self.cfg.ring.replicas().addresses(), Bytes::from(msg));
             }
             Behavior::ForgeStop => {
                 let reg = self.get_regency();
@@ -206,7 +202,7 @@ where
         const ALTER_SEQ_CHANCE: f64 = 0.25;
 
         let client = request.data().client();
-        let Some(client_addr) = self.config.auth.clients().addr_by_public_key(client) else {
+        let Some(client_addr) = self.cfg.ring.clients().addr_by_public_key(client) else {
             return;
         };
         let id = if self.rand.random_bool(ALTER_ID_CHANCE) { self.random_id() } else { self.id };
@@ -240,7 +236,7 @@ where
             let req =
                 &self.captured_requests[self.rand.random_range(..self.captured_requests.len())];
             let req = if self.rand.random_bool(RE_SIGN_CHANCE)
-                && let Ok(r) = self.config.auth.private_key().signed(req.data().clone())
+                && let Ok(r) = self.cfg.ring.private_key().signed(req.data().clone())
             {
                 r
             } else {
@@ -252,7 +248,7 @@ where
     }
 
     fn forge_log(&mut self) -> Option<Signed<DecisionLog<C::Proof>>> {
-        let key = self.config.auth.private_key();
+        let key = self.cfg.ring.private_key();
         if self.captured_logs.is_empty() {
             return key.signed(DecisionLog::default()).ok();
         }
@@ -296,12 +292,12 @@ where
 
     fn serialize_and_broadcast<T: Serialize>(&self, m: &T) {
         if let Ok(b) = serialize(m) {
-            self.sender.broadcast(self.config.auth.replicas().addresses(), Bytes::from(b));
+            self.sender.broadcast(self.cfg.ring.replicas().addresses(), Bytes::from(b));
         }
     }
 
     fn replica_count(&self) -> usize {
-        self.config.auth.replicas().len()
+        self.cfg.ring.replicas().len()
     }
 
     fn random_id(&mut self) -> NodeId {
@@ -309,8 +305,8 @@ where
     }
 
     fn leader_addr(&self, reg: RegencyNumber) -> SocketAddr {
-        self.config
-            .auth
+        self.cfg
+            .ring
             .replicas()
             .addr_by_id(common::select_leader(reg, self.replica_count()))
             .unwrap()
@@ -326,14 +322,15 @@ fn capture<T>(buffer: &mut VecDeque<T>, v: T) {
 
 impl Distribution<Behavior> for StandardUniform {
     fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> Behavior {
-        match rng.random_range(0..6) {
+        match rng.random_range(0..=6) {
             0 => Behavior::Replay,
             1 => Behavior::ReplayAltered,
             2 => Behavior::Spam,
             3 => Behavior::RandomGarbage,
             4 => Behavior::ForgeStop,
             5 => Behavior::ForgeStopData,
-            _ => Behavior::ForgeSync,
+            6 => Behavior::ForgeSync,
+            i => panic!("Unexpected Behavior variant {i}"),
         }
     }
 }

@@ -1,47 +1,47 @@
 use std::{error::Error, fmt::Display, sync::Arc, time::Duration};
 
-use network::crypto::auth::Authenticator;
+use network::keyring::Keyring;
 
 /// Contains ID and private key.
-pub struct ClientConfig<A: Authenticator> {
-    pub(super) auth: Arc<A>,
+pub struct ClientConfig<K: Keyring> {
+    pub(super) ring: Arc<K>,
     pub(super) timeout: Duration,
 }
 
 /// Builder for [`ClientConfig`].
 #[derive(Default)]
-pub struct ClientConfigBuilder<A: Authenticator> {
-    auth: Option<Arc<A>>,
+pub struct ClientConfigBuilder<K: Keyring> {
+    ring: Option<Arc<K>>,
     timeout: Duration,
 }
 
 #[derive(Debug)]
 pub enum ClientConfigError {
-    AuthenticatorMissing,
+    KeyringMissing,
 }
 
-impl<A: Authenticator> ClientConfig<A> {
+impl<K: Keyring> ClientConfig<K> {
     /// Creates a new builder for constructing a `ClientConfig` value.
     ///
     /// `timeout` defaults to 3 s.
     #[must_use]
-    pub fn builder() -> ClientConfigBuilder<A> {
+    pub fn builder() -> ClientConfigBuilder<K> {
         ClientConfigBuilder::new()
     }
 }
 
-impl<A: Authenticator> ClientConfigBuilder<A> {
+impl<K: Keyring> ClientConfigBuilder<K> {
     /// Creates a new `ClientConfigBuilder`.
     #[must_use]
     pub fn new() -> Self {
         const DEFAULT_TIMEOUT: Duration = Duration::from_secs(3);
-        Self { auth: None, timeout: DEFAULT_TIMEOUT }
+        Self { ring: None, timeout: DEFAULT_TIMEOUT }
     }
 
-    /// Authenticator containing a client's private key and the set of trusted replicas.
+    /// [`Keyring`] instance containing a client's private key and the set of trusted replicas.
     #[must_use]
-    pub fn authenticator(mut self, auth: Arc<A>) -> Self {
-        self.auth = Some(auth);
+    pub fn keyring(mut self, ring: Arc<K>) -> Self {
+        self.ring = Some(ring);
         self
     }
 
@@ -59,11 +59,11 @@ impl<A: Authenticator> ClientConfigBuilder<A> {
     /// # Errors
     ///
     /// This function will return an error if any of the mandatory parameters are missing.
-    pub fn build(self) -> Result<ClientConfig<A>, ClientConfigError> {
-        let Some(auth) = self.auth else {
-            return Err(ClientConfigError::AuthenticatorMissing);
+    pub fn build(self) -> Result<ClientConfig<K>, ClientConfigError> {
+        let Some(ring) = self.ring else {
+            return Err(ClientConfigError::KeyringMissing);
         };
-        Ok(ClientConfig { auth, timeout: self.timeout })
+        Ok(ClientConfig { ring, timeout: self.timeout })
     }
 }
 
@@ -71,7 +71,7 @@ impl Error for ClientConfigError {}
 impl Display for ClientConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ClientConfigError::AuthenticatorMissing => write!(f, "Authenticator not set"),
+            ClientConfigError::KeyringMissing => write!(f, "Keyring not set"),
         }
     }
 }
